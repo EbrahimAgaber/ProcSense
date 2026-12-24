@@ -33,12 +33,29 @@ function buildLimitArray(limit: number | number[], len: number): number[] {
   return Array.isArray(limit) ? limit : new Array(len).fill(limit);
 }
 
+function minMax(...arrays: number[][]): [number, number] {
+  let min = Infinity;
+  let max = -Infinity;
+  for (const arr of arrays) {
+    for (let i = 0; i < arr.length; i++) {
+      const v = arr[i];
+      if (Number.isFinite(v)) {
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
+    }
+  }
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return [0, 1];
+  return [min, max];
+}
+
 export const SPCStatsView: React.FC = () => {
   const dataset = useWorkbenchStore((s) => s.dataset);
   const setDataset = useWorkbenchStore((s) => s.setDataset);
   const autoMapColumns = useWorkbenchStore((s) => s.autoMapColumns);
   const tagRegistry = useWorkbenchStore((s) => s.tagRegistry);
   const splitView = useWorkbenchStore((s) => s.splitView);
+  const replayRows = useWorkbenchStore((s) => s.replayRows);
   const replayIndex = useWorkbenchStore((s) => s.replayIndex);
   const setReplayIndex = useWorkbenchStore((s) => s.setReplayIndex);
 
@@ -53,6 +70,18 @@ export const SPCStatsView: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const autoRanRef = useRef<string | null>(null);
+  const prevDatasetIdRef = useRef<string | undefined>(dataset?.dataset_id);
+
+  const setClampedReplayIndex = useCallback(
+    (rowIdx: number) => {
+      if (replayRows.length === 0) {
+        setReplayIndex(Math.max(0, rowIdx));
+        return;
+      }
+      setReplayIndex(Math.max(0, Math.min(rowIdx, replayRows.length - 1)));
+    },
+    [replayRows.length, setReplayIndex]
+  );
 
   const numericCols = useMemo(
     () =>
@@ -102,6 +131,7 @@ export const SPCStatsView: React.FC = () => {
   const [usl, setUsl] = useState<number>(() => capabilityResult?.usl ?? 70);
   const [target, setTarget] = useState<number>(() => capabilityResult?.target ?? 59);
   const [capNormalOnly, setCapNormalOnly] = useState<boolean>(true);
+  const [limitsAutoPopulated, setLimitsAutoPopulated] = useState<boolean>(false);
 
   // Regression state
   const [responseCol, setResponseCol] = useState<string>(
@@ -121,8 +151,10 @@ export const SPCStatsView: React.FC = () => {
         setLsl(Number(spec.lo.toFixed(3)));
         setUsl(Number(spec.hi.toFixed(3)));
         setTarget(Number(((spec.lo + spec.hi) / 2).toFixed(3)));
+        setLimitsAutoPopulated(true);
         return;
       }
+      setLimitsAutoPopulated(false);
       if (summary && summary.mean !== null && summary.mean !== undefined) {
         const std = Math.max(summary.std ?? 1, 0.05);
         setLsl(Number((summary.mean - 3 * std).toFixed(3)));
@@ -136,6 +168,9 @@ export const SPCStatsView: React.FC = () => {
   // Sync defaults when dataset changes (preserving active selections if valid)
   useEffect(() => {
     if (!dataset || numericCols.length === 0) return;
+    const datasetChanged = prevDatasetIdRef.current !== dataset.dataset_id;
+    prevDatasetIdRef.current = dataset.dataset_id;
+
     if (!numericCols.includes(spcColumn)) {
       setSpcColumn(numericCols.includes('TT-101') ? 'TT-101' : numericCols[0]);
     }
@@ -152,8 +187,11 @@ export const SPCStatsView: React.FC = () => {
         ? 'AT-101'
         : numericCols[numericCols.length - 1];
     if (validResp !== responseCol) setResponseCol(validResp);
-    if (predictorCols.length === 0) {
+    const validPredictors = predictorCols.filter((c) => numericCols.includes(c) && c !== validResp);
+    if (datasetChanged || validPredictors.length === 0) {
       setPredictorCols(numericCols.filter((c) => c !== validResp));
+    } else if (validPredictors.length !== predictorCols.length) {
+      setPredictorCols(validPredictors);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dataset?.dataset_id, numericCols]);
@@ -227,6 +265,10 @@ export const SPCStatsView: React.FC = () => {
 
   const handleRunCapability = async () => {
     if (!dataset || !capColumn) return;
+    if (!Number.isFinite(lsl) || !Number.isFinite(usl) || lsl >= usl) {
+      setError('Lower Spec Limit (LSL) must be strictly less than Upper Spec Limit (USL).');
+      return;
+    }
     setLoading(true);
     setError(null);
     try {
@@ -274,13 +316,37 @@ export const SPCStatsView: React.FC = () => {
     const uclArr = buildLimitArray(series.ucl, n);
     const lclArr = buildLimitArray(series.lcl, n);
     const clArr = new Array(n).fill(series.cl);
+    const hasSecondary = Boolean(series.secondary_values && series.secondary_values.length === n);
 
     const oocX: (string | number)[] = [];
     const oocY: number[] = [];
+    const oocRowIndices: number[] = [];
     for (let i = 0; i < n; i++) {
-      if (series.ooc_mask[i]) {
+      if (!series.ooc_mask[i]) continue;
+      if (hasSecondary && series.secondary_values) {
+        const upperBreach = series.values[i] > uclArr[i];
+        const lowerBreach = series.secondary_values[i] < lclArr[i];
+        if (upperBreach) {
+          oocX.push(series.x[i]);
+          oocY.push(series.values[i]);
+          oocRowIndices.push(series.row_indices[i]);
+        }
+        if (lowerBreach) {
+          oocX.push(series.x[i]);
+          oocY.push(series.secondary_values[i]);
+          oocRowIndices.push(series.row_indices[i]);
+        }
+        if (!upperBreach && !lowerBreach) {
+          const upperDist = Math.abs(series.values[i] - uclArr[i]);
+          const lowerDist = Math.abs(series.secondary_values[i] - lclArr[i]);
+          oocX.push(series.x[i]);
+          oocY.push(upperDist <= lowerDist ? series.values[i] : series.secondary_values[i]);
+          oocRowIndices.push(series.row_indices[i]);
+        }
+      } else {
         oocX.push(series.x[i]);
         oocY.push(series.values[i]);
+        oocRowIndices.push(series.row_indices[i]);
       }
     }
 
@@ -290,12 +356,12 @@ export const SPCStatsView: React.FC = () => {
         y: series.values,
         type: 'scatter',
         mode: 'lines',
-        name: series.secondary_values ? 'Upper CUSUM (C⁺)' : series.y_label,
+        name: hasSecondary ? 'Upper CUSUM (C⁺)' : series.y_label,
         line: { color: '#1D4ED8', width: 1.7 },
       },
     ];
 
-    if (series.secondary_values && series.secondary_values.length === n) {
+    if (hasSecondary && series.secondary_values) {
       traces.push({
         x: series.x,
         y: series.secondary_values,
@@ -333,6 +399,7 @@ export const SPCStatsView: React.FC = () => {
       }
     );
 
+    const oocTraceIndex = oocX.length > 0 ? traces.length : -1;
     if (oocX.length > 0) {
       traces.push({
         x: oocX,
@@ -344,8 +411,14 @@ export const SPCStatsView: React.FC = () => {
       });
     }
 
-    // Highlight active Live P&ID Replay timestamp if present
-    const replayMatch = series.row_indices.findIndex((r) => r >= replayIndex);
+    // Highlight active Live P&ID Replay timestamp if present (last index <= replayIndex for subgroup containment)
+    let replayMatch = -1;
+    for (let i = series.row_indices.length - 1; i >= 0; i--) {
+      if (series.row_indices[i] <= replayIndex) {
+        replayMatch = i;
+        break;
+      }
+    }
     if (replayMatch >= 0) {
       traces.push({
         x: [series.x[replayMatch]],
@@ -389,12 +462,17 @@ export const SPCStatsView: React.FC = () => {
           layout={{
             xaxis: { title: 'Sample / Time (min)' },
             yaxis: { title: series.y_label },
-            showlegend: Boolean(series.secondary_values),
+            showlegend: hasSecondary,
             legend: { orientation: 'h', y: 1.14 },
           }}
           onPointClick={(ptIdx, curveNum) => {
-            if (curveNum === 0 && series.row_indices[ptIdx] !== undefined) {
-              setReplayIndex(series.row_indices[ptIdx]);
+            if (
+              (curveNum === 0 || (hasSecondary && curveNum === 1)) &&
+              series.row_indices[ptIdx] !== undefined
+            ) {
+              setClampedReplayIndex(series.row_indices[ptIdx]);
+            } else if (curveNum === oocTraceIndex && oocRowIndices[ptIdx] !== undefined) {
+              setClampedReplayIndex(oocRowIndices[ptIdx]);
             }
           }}
         />
@@ -744,7 +822,7 @@ export const SPCStatsView: React.FC = () => {
                             {spcResult.violations.slice(0, 60).map((v, idx) => (
                               <tr
                                 key={`${v.row_index}-${v.rule}-${idx}`}
-                                onClick={() => setReplayIndex(v.row_index)}
+                                onClick={() => setClampedReplayIndex(v.row_index)}
                                 className="cursor-pointer transition-colors hover:bg-piw-accentSoft/45"
                               >
                                 <td className="py-1.5 pr-4 tabular-nums text-piw-inkSecondary">
@@ -771,6 +849,11 @@ export const SPCStatsView: React.FC = () => {
                             ))}
                           </tbody>
                         </table>
+                        {spcResult.violations.length > 60 && (
+                          <div className="border-t border-piw-border bg-piw-subtle/50 px-3 py-1.5 text-center font-mono text-[11px] text-piw-inkMuted">
+                            Showing 60 of {spcResult.violations.length.toLocaleString()} violations
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -817,7 +900,10 @@ export const SPCStatsView: React.FC = () => {
                     type="number"
                     step="any"
                     value={lsl}
-                    onChange={(e) => setLsl(Number(e.target.value))}
+                    onChange={(e) => {
+                      setLsl(Number(e.target.value));
+                      setLimitsAutoPopulated(false);
+                    }}
                     className={`w-24 tabular-nums ${LIGHT_INPUT_CLASS}`}
                   />
                 </div>
@@ -831,7 +917,10 @@ export const SPCStatsView: React.FC = () => {
                     type="number"
                     step="any"
                     value={target}
-                    onChange={(e) => setTarget(Number(e.target.value))}
+                    onChange={(e) => {
+                      setTarget(Number(e.target.value));
+                      setLimitsAutoPopulated(false);
+                    }}
                     className={`w-24 tabular-nums ${LIGHT_INPUT_CLASS}`}
                   />
                 </div>
@@ -845,7 +934,10 @@ export const SPCStatsView: React.FC = () => {
                     type="number"
                     step="any"
                     value={usl}
-                    onChange={(e) => setUsl(Number(e.target.value))}
+                    onChange={(e) => {
+                      setUsl(Number(e.target.value));
+                      setLimitsAutoPopulated(false);
+                    }}
                     className={`w-24 tabular-nums ${LIGHT_INPUT_CLASS}`}
                   />
                 </div>
@@ -871,7 +963,7 @@ export const SPCStatsView: React.FC = () => {
                   {loading ? 'Analyzing...' : 'Compute Capability'}
                 </button>
 
-                {capSpec && (
+                {capSpec && limitsAutoPopulated && (
                   <span className="ml-auto font-mono text-[11px] text-piw-inkMuted">
                     Auto-populated from {capSpec.tagId} DCS limits ({capSpec.units})
                   </span>
@@ -1003,7 +1095,8 @@ export const SPCStatsView: React.FC = () => {
                         layout={{
                           xaxis: { title: capabilityResult.column },
                           yaxis: { title: 'Probability Density' },
-                          legend: { orientation: 'h', y: 1.13 },
+                          legend: { orientation: 'h', y: 1.18 },
+                          margin: { t: 44 },
                           shapes: [
                             {
                               type: 'line',
@@ -1031,6 +1124,38 @@ export const SPCStatsView: React.FC = () => {
                               y1: 1,
                               yref: 'paper',
                               line: { color: '#15803D', width: 1.4, dash: 'dot' },
+                            },
+                          ],
+                          annotations: [
+                            {
+                              x: capabilityResult.lsl,
+                              y: 1.02,
+                              yref: 'paper',
+                              text: `LSL (${capabilityResult.lsl})`,
+                              showarrow: false,
+                              xanchor: 'center',
+                              yanchor: 'bottom',
+                              font: { size: 10, color: '#DC2626', family: 'IBM Plex Mono, monospace' },
+                            },
+                            {
+                              x: capabilityResult.target,
+                              y: 1.02,
+                              yref: 'paper',
+                              text: `Target (${capabilityResult.target})`,
+                              showarrow: false,
+                              xanchor: 'center',
+                              yanchor: 'bottom',
+                              font: { size: 10, color: '#15803D', family: 'IBM Plex Mono, monospace' },
+                            },
+                            {
+                              x: capabilityResult.usl,
+                              y: 1.02,
+                              yref: 'paper',
+                              text: `USL (${capabilityResult.usl})`,
+                              showarrow: false,
+                              xanchor: 'center',
+                              yanchor: 'bottom',
+                              font: { size: 10, color: '#DC2626', family: 'IBM Plex Mono, monospace' },
                             },
                           ],
                         }}
@@ -1284,85 +1409,87 @@ export const SPCStatsView: React.FC = () => {
                   </div>
 
                   {/* Actual vs Fitted + Residuals vs Fitted */}
-                  <div className={`grid grid-cols-1 gap-5 ${splitView ? '' : 'xl:grid-cols-2'}`}>
-                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
-                      <h3 className="mb-2 text-[13px] font-semibold text-piw-ink">
-                        Actual vs. Fitted — {regressionResult.response_column}
-                      </h3>
-                      <PlotlyChart
-                        height={280}
-                        data={[
-                          {
-                            x: regressionResult.fitted,
-                            y: regressionResult.actual,
-                            type: 'scatter',
-                            mode: 'markers',
-                            name: 'Observations',
-                            marker: { color: '#1D4ED8', size: 5, opacity: 0.72 },
-                          },
-                          {
-                            x: [
-                              Math.min(...regressionResult.actual, ...regressionResult.fitted),
-                              Math.max(...regressionResult.actual, ...regressionResult.fitted),
-                            ],
-                            y: [
-                              Math.min(...regressionResult.actual, ...regressionResult.fitted),
-                              Math.max(...regressionResult.actual, ...regressionResult.fitted),
-                            ],
-                            type: 'scatter',
-                            mode: 'lines',
-                            name: '45° Ideal',
-                            line: { color: '#DC2626', width: 1.5, dash: 'dash' },
-                          },
-                        ]}
-                        layout={{
-                          xaxis: { title: `Fitted ${regressionResult.response_column}` },
-                          yaxis: { title: `Observed ${regressionResult.response_column}` },
-                          showlegend: false,
-                        }}
-                        onPointClick={(ptIdx, curveNum) => {
-                          if (curveNum === 0 && regressionResult.row_indices[ptIdx] !== undefined) {
-                            setReplayIndex(regressionResult.row_indices[ptIdx]);
-                          }
-                        }}
-                      />
-                    </div>
+                  {(() => {
+                    const [afMin, afMax] = minMax(regressionResult.actual, regressionResult.fitted);
+                    const [fitMin, fitMax] = minMax(regressionResult.fitted);
+                    return (
+                      <div className={`grid grid-cols-1 gap-5 ${splitView ? '' : 'xl:grid-cols-2'}`}>
+                        <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                          <h3 className="mb-2 text-[13px] font-semibold text-piw-ink">
+                            Actual vs. Fitted — {regressionResult.response_column}
+                          </h3>
+                          <PlotlyChart
+                            height={280}
+                            data={[
+                              {
+                                x: regressionResult.fitted,
+                                y: regressionResult.actual,
+                                type: 'scatter',
+                                mode: 'markers',
+                                name: 'Observations',
+                                marker: { color: '#1D4ED8', size: 5, opacity: 0.72 },
+                              },
+                              {
+                                x: [afMin, afMax],
+                                y: [afMin, afMax],
+                                type: 'scatter',
+                                mode: 'lines',
+                                name: '45° Ideal',
+                                line: { color: '#DC2626', width: 1.5, dash: 'dash' },
+                              },
+                            ]}
+                            layout={{
+                              xaxis: { title: `Fitted ${regressionResult.response_column}` },
+                              yaxis: { title: `Observed ${regressionResult.response_column}` },
+                              showlegend: false,
+                            }}
+                            onPointClick={(ptIdx, curveNum) => {
+                              if (curveNum === 0 && regressionResult.row_indices[ptIdx] !== undefined) {
+                                setClampedReplayIndex(regressionResult.row_indices[ptIdx]);
+                              }
+                            }}
+                          />
+                        </div>
 
-                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
-                      <h3 className="mb-2 text-[13px] font-semibold text-piw-ink">
-                        Residuals vs. Fitted Values
-                      </h3>
-                      <PlotlyChart
-                        height={280}
-                        data={[
-                          {
-                            x: regressionResult.fitted,
-                            y: regressionResult.residuals,
-                            type: 'scatter',
-                            mode: 'markers',
-                            name: 'Residuals',
-                            marker: { color: '#475569', size: 5, opacity: 0.72 },
-                          },
-                          {
-                            x: [
-                              Math.min(...regressionResult.fitted),
-                              Math.max(...regressionResult.fitted),
-                            ],
-                            y: [0, 0],
-                            type: 'scatter',
-                            mode: 'lines',
-                            name: 'Zero Line',
-                            line: { color: '#DC2626', width: 1.4, dash: 'dash' },
-                          },
-                        ]}
-                        layout={{
-                          xaxis: { title: `Fitted ${regressionResult.response_column}` },
-                          yaxis: { title: 'Residual (y − ŷ)' },
-                          showlegend: false,
-                        }}
-                      />
-                    </div>
-                  </div>
+                        <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                          <h3 className="mb-2 text-[13px] font-semibold text-piw-ink">
+                            Residuals vs. Fitted Values
+                          </h3>
+                          <PlotlyChart
+                            height={280}
+                            data={[
+                              {
+                                x: regressionResult.fitted,
+                                y: regressionResult.residuals,
+                                type: 'scatter',
+                                mode: 'markers',
+                                name: 'Residuals',
+                                marker: { color: '#475569', size: 5, opacity: 0.72 },
+                              },
+                              {
+                                x: [fitMin, fitMax],
+                                y: [0, 0],
+                                type: 'scatter',
+                                mode: 'lines',
+                                name: 'Zero Line',
+                                line: { color: '#DC2626', width: 1.4, dash: 'dash' },
+                              },
+                            ]}
+                            layout={{
+                              xaxis: { title: `Fitted ${regressionResult.response_column}` },
+                              yaxis: { title: 'Residual (y − ŷ)' },
+                              showlegend: false,
+                            }}
+                            onPointClick={(ptIdx, curveNum) => {
+                              if (curveNum === 0 && regressionResult.row_indices[ptIdx] !== undefined) {
+                                setClampedReplayIndex(regressionResult.row_indices[ptIdx]);
+                              }
+                            }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* Standardized Effects Pareto + Pearson Correlation Heatmap */}
                   <div className={`grid grid-cols-1 gap-5 ${splitView ? '' : 'xl:grid-cols-2'}`}>

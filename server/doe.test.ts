@@ -201,3 +201,75 @@ test('Full factorial 2^k automatically steps down from quadratic to 2FI without 
   assert.ok(Number.isFinite(res.r_squared));
   assert.ok(res.terms.every((t) => t.kind !== 'square'));
 });
+
+test('DOE/RSM rejects fewer than 2 factors cleanly', () => {
+  const oneFactor: DOEFactorSpec[] = [
+    { id: 'A', name: 'Temp', units: 'K', low: 300, high: 350 },
+  ];
+  assert.throws(
+    () =>
+      analyzeRsmModel({
+        factors: oneFactor,
+        runs: [
+          { std_order: 1, run_order: 1, point_type: 'Corner', coded: { A: -1 }, natural: { A: 300 }, response: 80 },
+          { std_order: 2, run_order: 2, point_type: 'Center', coded: { A: 0 }, natural: { A: 325 }, response: 85 },
+          { std_order: 3, run_order: 3, point_type: 'Corner', coded: { A: 1 }, natural: { A: 350 }, response: 90 },
+          { std_order: 4, run_order: 4, point_type: 'Center', coded: { A: 0 }, natural: { A: 325 }, response: 85 },
+        ],
+        model_order: 'linear',
+        goal: 'maximize',
+      }),
+    /At least 2 factors are required for DOE\/RSM analysis/
+  );
+});
+
+test('Perfect-fit RSM marks model and nonzero terms significant, respects spherical axial region, and handles out-of-range target desirability', () => {
+  const design = generateDoeDesign({
+    design_type: 'ccd_rotatable',
+    factors: CSTR_FACTORS,
+    center_points: 3,
+    randomize: false,
+  });
+
+  // Exact noiseless linear + quadratic surface (msErr ~ 0)
+  const runs = design.runs.map((r) => {
+    const a = r.coded.A;
+    const b = r.coded.B;
+    const c = r.coded.C;
+    const exact = 80 + 5 * a - 3 * b + 2 * c - 2 * a * a - 2 * b * b - 2 * c * c;
+    return { ...r, response: exact };
+  });
+
+  const res = analyzeRsmModel({
+    factors: CSTR_FACTORS,
+    runs,
+    model_order: 'quadratic',
+    goal: 'maximize',
+  });
+  assert.equal(res.r_squared, 1);
+  assert.ok(res.f_stat > 1000, `Expected high F-stat for perfect-fit RSM, got ${res.f_stat}`);
+  assert.equal(res.f_pvalue, 0);
+  const termA = res.terms.find((t) => t.term === 'A')!;
+  assert.equal(termA.significant, true);
+  assert.equal(termA.p_value, 0);
+
+  // Spherical region constraint: ||x|| <= alpha (≈ 1.6818)
+  const opt = res.optimization.optimal_coded;
+  const norm = Math.sqrt(opt.A * opt.A + opt.B * opt.B + opt.C * opt.C);
+  assert.ok(norm <= design.alpha + 0.01, `Expected optimal point inside spherical region ||x|| <= ${design.alpha}, got ${norm}`);
+
+  // Target value above yMaxObs should still yield high desirability when predicted response hits target
+  const maxObs = Math.max(...runs.map((r) => r.response!));
+  const targetAbove = Number((maxObs + 1.0).toFixed(2));
+  const targetRes = analyzeRsmModel({
+    factors: CSTR_FACTORS,
+    runs,
+    model_order: 'quadratic',
+    goal: 'target',
+    target_value: targetAbove,
+  });
+  assert.ok(
+    targetRes.optimization.desirability > 0.5,
+    `Expected positive desirability when target lies above observed max, got ${targetRes.optimization.desirability}`
+  );
+});

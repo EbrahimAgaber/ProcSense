@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   flexRender,
   getCoreRowModel,
@@ -9,6 +9,8 @@ import {
   type SortingState,
 } from '@tanstack/react-table';
 import {
+  ArrowDown,
+  ArrowUp,
   ArrowUpDown,
   Database,
   FileSpreadsheet,
@@ -34,6 +36,10 @@ export const WorksheetView: React.FC = () => {
   const [cleanStrategy, setCleanStrategy] = useState<'ffill' | 'mean' | 'median' | 'drop'>('ffill');
   const [showMapper, setShowMapper] = useState(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setSorting([]);
+  }, [dataset?.dataset_id]);
 
   const loadFullRowsAndSet = async (info: Awaited<ReturnType<typeof api.loadSampleCstr>>) => {
     const rowRes = await api.getDatasetRows(info.dataset_id, 0, Math.min(info.rows, 5000));
@@ -140,11 +146,11 @@ export const WorksheetView: React.FC = () => {
             </span>
           );
         }
-        if (col.name.toLowerCase().includes('fault') && s === 'Normal') {
+        if (col.name.toLowerCase().includes('fault') && (s === 'Normal' || s === '0')) {
           return (
             <span className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-piw-nominal">
               <span aria-hidden="true">●</span>
-              Normal
+              {s === '0' ? 'Normal (0)' : 'Normal'}
             </span>
           );
         }
@@ -171,6 +177,9 @@ export const WorksheetView: React.FC = () => {
       ),
     [tagRegistry]
   );
+
+  const pageCount = table.getPageCount();
+  const isTruncated = Boolean(dataset && dataset.rows > replayRows.length);
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-piw-canvas text-xs text-piw-ink">
@@ -259,6 +268,15 @@ export const WorksheetView: React.FC = () => {
         </div>
       )}
 
+      {isTruncated && dataset && (
+        <div className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-[11px] font-medium text-amber-900">
+          Preview capped at the first{' '}
+          <span className="font-mono font-semibold tabular-nums">{replayRows.length.toLocaleString()}</span> of{' '}
+          <span className="font-mono font-semibold tabular-nums">{dataset.rows.toLocaleString()}</span> rows.
+          Statistical, FDD, and cleaning operations still run on the full dataset on the server.
+        </div>
+      )}
+
       {!dataset ? (
         <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
           <div className="max-w-lg rounded-xl border border-piw-border bg-piw-surface p-8 shadow-card">
@@ -272,14 +290,15 @@ export const WorksheetView: React.FC = () => {
               <button
                 onClick={handleLoadSample}
                 disabled={loading}
-                className="flex items-center gap-1.5 rounded-md bg-piw-accent px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover"
+                className="flex items-center gap-1.5 rounded-md bg-piw-accent px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover disabled:opacity-50"
               >
                 <Database className="h-4 w-4" />
                 {loading ? 'Loading...' : 'Load Sample CSTR Dataset'}
               </button>
               <button
                 onClick={() => fileInputRef.current?.click()}
-                className="flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-4 py-2 text-xs font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink"
+                disabled={loading}
+                className="flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-4 py-2 text-xs font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink disabled:opacity-50"
               >
                 <Upload className="h-4 w-4 text-piw-inkMuted" />
                 Upload CSV / XLSX
@@ -299,18 +318,34 @@ export const WorksheetView: React.FC = () => {
                       <th className="w-12 border-b border-r border-piw-border px-2.5 py-2 text-right font-mono text-[10px] font-medium text-piw-inkMuted">
                         #
                       </th>
-                      {hg.headers.map((header) => (
-                        <th
-                          key={header.id}
-                          onClick={header.column.getToggleSortingHandler()}
-                          className="cursor-pointer select-none whitespace-nowrap border-b border-r border-piw-border px-2.5 py-2 transition-colors hover:bg-piw-subtle"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            {flexRender(header.column.columnDef.header, header.getContext())}
-                            <ArrowUpDown className="h-3 w-3 shrink-0 text-piw-borderStrong" />
-                          </div>
-                        </th>
-                      ))}
+                      {hg.headers.map((header) => {
+                        const sortDir = header.column.getIsSorted();
+                        const ariaSort =
+                          sortDir === 'asc'
+                            ? 'ascending'
+                            : sortDir === 'desc'
+                              ? 'descending'
+                              : 'none';
+                        return (
+                          <th
+                            key={header.id}
+                            aria-sort={ariaSort}
+                            onClick={header.column.getToggleSortingHandler()}
+                            className="cursor-pointer select-none whitespace-nowrap border-b border-r border-piw-border px-2.5 py-2 transition-colors hover:bg-piw-subtle"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              {flexRender(header.column.columnDef.header, header.getContext())}
+                              {sortDir === 'asc' ? (
+                                <ArrowUp className="h-3 w-3 shrink-0 text-piw-accent" />
+                              ) : sortDir === 'desc' ? (
+                                <ArrowDown className="h-3 w-3 shrink-0 text-piw-accent" />
+                              ) : (
+                                <ArrowUpDown className="h-3 w-3 shrink-0 text-piw-borderStrong" />
+                              )}
+                            </div>
+                          </th>
+                        );
+                      })}
                     </tr>
                   ))}
                 </thead>
@@ -342,10 +377,10 @@ export const WorksheetView: React.FC = () => {
               <div className="font-mono tabular-nums">
                 Page{' '}
                 <span className="font-semibold text-piw-ink">
-                  {table.getState().pagination.pageIndex + 1}
+                  {pageCount === 0 ? 0 : table.getState().pagination.pageIndex + 1}
                 </span>{' '}
                 of{' '}
-                <span className="font-semibold text-piw-ink">{table.getPageCount()}</span> ·{' '}
+                <span className="font-semibold text-piw-ink">{pageCount}</span> ·{' '}
                 {replayRows.length.toLocaleString()} rows loaded
               </div>
               <div className="flex items-center gap-1.5">

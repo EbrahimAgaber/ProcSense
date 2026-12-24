@@ -290,12 +290,15 @@ function computeDesirability(
     if (y <= yMin) return 1;
     return (yMax - y) / span;
   }
-  // Target goal
-  if (y <= yMin || y >= yMax) return 0;
+  // Target goal — expand bounds if targetVal lies outside observed [yMin, yMax]
+  const margin = Math.max(0.1 * span, 1e-3);
+  const lowBound = targetVal <= yMin ? targetVal - margin : yMin;
+  const highBound = targetVal >= yMax ? targetVal + margin : yMax;
+  if (y <= lowBound || y >= highBound) return 0;
   if (y <= targetVal) {
-    return (y - yMin) / Math.max(targetVal - yMin, 1e-6);
+    return (y - lowBound) / Math.max(targetVal - lowBound, 1e-6);
   }
-  return (yMax - y) / Math.max(yMax - targetVal, 1e-6);
+  return (highBound - y) / Math.max(highBound - targetVal, 1e-6);
 }
 
 /**
@@ -305,6 +308,9 @@ function computeDesirability(
 export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
   const factors = req.factors;
   const k = factors.length;
+  if (k < 2) {
+    throw new Error('At least 2 factors are required for DOE/RSM analysis');
+  }
   const responseName = req.response_name?.trim() || 'Response (Y)';
   const validRuns = req.runs.filter(
     (r) => r.response !== null && r.response !== undefined && Number.isFinite(Number(r.response))
@@ -439,8 +445,9 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
   const r2 = sst > 1e-12 ? Math.max(0, Math.min(1, 1 - sse / sst)) : 0;
   const adjR2 = 1 - ((1 - r2) * (n - 1)) / Math.max(1, dfErr);
   const predR2 = sst > 1e-12 ? Math.max(-1, Math.min(1, 1 - press / sst)) : 0;
-  const fStat = msErr > 1e-12 ? msModel / msErr : 0;
-  const fPval = fUpperPValue(fStat, dfModel, dfErr);
+  const isPerfectFit = msErr <= 1e-12 && msModel > 1e-12;
+  const fStat = msErr > 1e-12 ? msModel / msErr : isPerfectFit ? 1e6 : 0;
+  const fPval = isPerfectFit ? 0 : fUpperPValue(fStat, dfModel, dfErr);
   const tCrit = tCritical(0.05, dfErr);
 
   // Pure Error & Lack-of-Fit decomposition from replicated design points
@@ -475,8 +482,18 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
   const terms: RSMTermResult[] = termDefs.map((td, idx) => {
     const coef = beta[idx];
     const se = Math.sqrt(Math.max(0, msErr * ZtZInv[idx][idx]));
-    const tStat = se > 1e-12 ? coef / se : 0;
-    const pVal = tTwoTailedPValue(tStat, dfErr);
+    let tStat: number;
+    let pVal: number;
+    if (se > 1e-12) {
+      tStat = coef / se;
+      pVal = tTwoTailedPValue(tStat, dfErr);
+    } else if (Math.abs(coef) > 1e-12) {
+      tStat = Math.sign(coef) * 1e6;
+      pVal = 0;
+    } else {
+      tStat = 0;
+      pVal = 1;
+    }
     return {
       term: td.term,
       label: td.label,
@@ -576,12 +593,30 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
       ? req.target_value
       : 0.5 * (yMinObs + yMaxObs);
 
-  // Determine design coded radius per factor
+  // Determine design coded radius per factor without arbitrary 1.5 clamp
   const bounds: Record<string, number> = {};
+  let maxDesignAbs = 1.0;
   for (const f of factors) {
-    const maxAbs = Math.max(...validRuns.map((r) => Math.abs(r.coded[f.id] ?? 0)), 1.0);
-    bounds[f.id] = Math.min(maxAbs, 1.5);
+    let maxAbs = 1.0;
+    for (const r of validRuns) {
+      const a = Math.abs(r.coded[f.id] ?? 0);
+      if (a > maxAbs) maxAbs = a;
+    }
+    bounds[f.id] = maxAbs;
+    if (maxAbs > maxDesignAbs) maxDesignAbs = maxAbs;
   }
+
+  // Constrain optimization to spherical experimental region ||x|| <= maxDesignAbs when axial points exist
+  const useSphericalRegion = maxDesignAbs > 1.01;
+  const isInsideRegion = (coded: Record<string, number>): boolean => {
+    if (!useSphericalRegion) return true;
+    let normSq = 0;
+    for (const f of factors) {
+      const v = coded[f.id] ?? 0;
+      normSq += v * v;
+    }
+    return normSq <= maxDesignAbs * maxDesignAbs + 1e-9;
+  };
 
   const evalObjective = (coded: Record<string, number>): number => {
     const yhat = predictCoded(coded);
@@ -598,6 +633,7 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
   const gridSteps = k <= 2 ? 15 : k === 3 ? 9 : 5;
   const searchRecursive = (dim: number, current: Record<string, number>) => {
     if (dim === k) {
+      if (!isInsideRegion(current)) return;
       const val = evalObjective(current);
       if (val > bestObj) {
         bestObj = val;
@@ -624,6 +660,7 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
       for (const delta of [-stepSize, stepSize]) {
         const candVal = Math.max(-b, Math.min(b, baseVal + delta));
         const cand = { ...bestCoded, [f.id]: candVal };
+        if (!isInsideRegion(cand)) continue;
         const obj = evalObjective(cand);
         if (obj > bestObj + 1e-9) {
           bestObj = obj;

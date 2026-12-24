@@ -11,7 +11,7 @@ export const TagInspector: React.FC = () => {
   const deleteSelectedNode = useWorkbenchStore((s) => s.deleteSelectedNode);
   const faultNodeMap = useWorkbenchStore((s) => s.faultNodeMap);
   const setFaultNodeMap = useWorkbenchStore((s) => s.setFaultNodeMap);
-  const nodes = useWorkbenchStore((s) => s.nodes);
+  const nodeCount = useWorkbenchStore((s) => s.nodes.length);
 
   const selectedEntry = Object.values(tagRegistry).find((t) => t.nodeId === selectedNodeId);
   const columns = dataset?.columns.map((c) => c.name) ?? [];
@@ -61,6 +61,27 @@ export const TagInspector: React.FC = () => {
     const n = Number(val);
     return Number.isNaN(n) ? undefined : n;
   };
+
+  const alarmWarnings: string[] = [];
+  const { lolo, lo, hi, hihi } = selectedEntry;
+  if (lolo !== undefined && lo !== undefined && lolo >= lo) {
+    alarmWarnings.push('LoLo must be < Lo');
+  }
+  if (lo !== undefined && hi !== undefined && lo >= hi) {
+    alarmWarnings.push('Lo must be < Hi');
+  }
+  if (hi !== undefined && hihi !== undefined && hi >= hihi) {
+    alarmWarnings.push('Hi must be < HiHi');
+  }
+  if (lolo !== undefined && hi !== undefined && lolo >= hi) {
+    alarmWarnings.push('LoLo must be < Hi');
+  }
+  if (lolo !== undefined && hihi !== undefined && lolo >= hihi) {
+    alarmWarnings.push('LoLo must be < HiHi');
+  }
+  if (lo !== undefined && hihi !== undefined && lo >= hihi) {
+    alarmWarnings.push('Lo must be < HiHi');
+  }
 
   const inputClass =
     'w-full rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 text-xs text-piw-ink transition-colors focus:border-piw-accent focus:outline-none';
@@ -222,6 +243,14 @@ export const TagInspector: React.FC = () => {
               </div>
             ))}
           </div>
+          {alarmWarnings.length > 0 && (
+            <div
+              role="alert"
+              className="mt-2 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[10px] font-medium text-amber-900"
+            >
+              Out-of-order alarm bounds: {alarmWarnings.join('; ')}.
+            </div>
+          )}
         </div>
 
         {/* Root-Cause Fault Membership */}
@@ -251,7 +280,7 @@ export const TagInspector: React.FC = () => {
             })}
           </div>
           <div className="mt-2.5 text-[10px] text-piw-inkMuted tabular-nums">
-            Canvas nodes: {nodes.length}
+            Canvas nodes: {nodeCount}
           </div>
         </div>
       </div>

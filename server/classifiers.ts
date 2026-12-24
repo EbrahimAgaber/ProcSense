@@ -93,7 +93,15 @@ function computeCandidateThresholds(
   }
   if (!(maxVal > minVal + 1e-12)) return [];
 
-  // Combine linear + sampled quantiles for fast robust split discovery
+  let secondMin = Infinity;
+  let secondMax = -Infinity;
+  for (let i = 0; i < indices.length; i++) {
+    const v = X[indices[i]][feature];
+    if (v > minVal + 1e-12 && v < secondMin) secondMin = v;
+    if (v < maxVal - 1e-12 && v > secondMax) secondMax = v;
+  }
+
+  // Combine sampled quantiles with exact min/max boundary midpoints so minority classes (< 5%) are never missed
   const sampleSize = Math.min(indices.length, 64);
   const step = Math.max(1, Math.floor(indices.length / sampleSize));
   const vals: number[] = [];
@@ -102,12 +110,27 @@ function computeCandidateThresholds(
   }
   vals.sort((a, b) => a - b);
 
-  const thresholds: number[] = [];
+  const candidates: number[] = [];
+  if (secondMin < Infinity) candidates.push(0.5 * (minVal + secondMin));
+  if (secondMax > -Infinity) candidates.push(0.5 * (secondMax + maxVal));
+
   const nBins = Math.min(maxBins, vals.length - 1);
-  let prev = -Infinity;
   for (let b = 1; b <= nBins; b++) {
     const idx = Math.floor((b * vals.length) / (nBins + 1));
     const thr = vals[idx];
+    if (thr >= minVal && thr < maxVal) {
+      candidates.push(thr);
+    }
+  }
+  if (candidates.length === 0) {
+    candidates.push(0.5 * (minVal + maxVal));
+  }
+
+  candidates.sort((a, b) => a - b);
+  const thresholds: number[] = [];
+  let prev = -Infinity;
+  for (let i = 0; i < candidates.length; i++) {
+    const thr = candidates[i];
     if (thr > prev + 1e-12 && thr < maxVal) {
       thresholds.push(thr);
       prev = thr;
@@ -443,6 +466,7 @@ export class GradientBoostedClassifier implements ClassifierModel {
         if (rng.next() < 0.85) subIdx.push(i);
       }
       if (subIdx.length < 4) {
+        subIdx.length = 0;
         for (let i = 0; i < n; i++) subIdx.push(i);
       }
 

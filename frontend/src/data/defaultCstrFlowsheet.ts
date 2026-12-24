@@ -3,7 +3,15 @@ import type { InstrumentClass, PIDEdge, PIDNode, TagSpec } from '../types';
 
 export function inferInstrumentClass(tagId: string): InstrumentClass {
   const upper = tagId.toUpperCase();
-  if (upper.endsWith('.OP') || upper.startsWith('TC-') || upper.startsWith('LC-') || upper.startsWith('FC-')) {
+  if (
+    upper.endsWith('.OP') ||
+    upper.startsWith('TC-') ||
+    upper.startsWith('LC-') ||
+    upper.startsWith('FC-') ||
+    upper.startsWith('PC-') ||
+    upper.startsWith('AC-') ||
+    upper.startsWith('V-')
+  ) {
     return 'OP';
   }
   if (upper.startsWith('TT') || upper.startsWith('TI')) return 'TT';
@@ -229,7 +237,7 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
   {
     id: 's-cstr-tt102',
     source: 'cstr-101',
-    sourceHandle: 'bottom',
+    sourceHandle: 'bottom-out',
     target: 'tt-102',
     type: 'smoothstep',
     style: signalEdgeStyle,

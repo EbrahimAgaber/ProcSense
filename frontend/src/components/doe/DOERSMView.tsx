@@ -70,6 +70,15 @@ function codedToNaturalVal(coded: number, f: DOEFactorSpec): number {
   return center + coded * halfSpan;
 }
 
+function csvEscape(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
 export const DOERSMView: React.FC = () => {
   const splitView = useWorkbenchStore((s) => s.splitView);
 
@@ -100,6 +109,17 @@ export const DOERSMView: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const autoBootedRef = useRef(false);
+  const holdValuesRef = useRef<Record<string, number>>(holdValues);
+  holdValuesRef.current = holdValues;
+  const holdDebounceRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (holdDebounceRef.current !== null) {
+        window.clearTimeout(holdDebounceRef.current);
+      }
+    };
+  }, []);
 
   // Ensure surfaceX & surfaceY stay valid and distinct when factor list changes
   useEffect(() => {
@@ -113,10 +133,31 @@ export const DOERSMView: React.FC = () => {
     }
   }, [factors, surfaceX, surfaceY]);
 
+  const minRuns = factors.length + 2;
+
   const populatedCount = useMemo(
     () => runs.filter((r) => r.response !== null && Number.isFinite(r.response)).length,
     [runs]
   );
+
+  const sliderCodedBound = useMemo(() => {
+    let maxAbs = 1;
+    for (const r of runs) {
+      for (const val of Object.values(r.coded)) {
+        if (Number.isFinite(val)) {
+          maxAbs = Math.max(maxAbs, Math.abs(val));
+        }
+      }
+    }
+    if (rsmResult?.optimization?.optimal_coded) {
+      for (const val of Object.values(rsmResult.optimization.optimal_coded)) {
+        if (Number.isFinite(val)) {
+          maxAbs = Math.max(maxAbs, Math.abs(val));
+        }
+      }
+    }
+    return Math.ceil(maxAbs * 20) / 20;
+  }, [runs, rsmResult]);
 
   const runAnalysis = useCallback(
     async (opts?: {
@@ -168,7 +209,26 @@ export const DOERSMView: React.FC = () => {
         setLoading(false);
       }
     },
-    [factors, goal, holdValues, modelOrder, responseName, runs, setRsmResult, surfaceX, surfaceY, targetValue]
+    [factors, goal, holdValues, modelOrder, responseName, runs, setRsmResult, setTab, surfaceX, surfaceY, targetValue]
+  );
+
+  const triggerHoldAnalysis = useCallback(
+    (nextHold: Record<string, number>, debounceMs = 0) => {
+      if (holdDebounceRef.current !== null) {
+        window.clearTimeout(holdDebounceRef.current);
+        holdDebounceRef.current = null;
+      }
+      if (populatedCount < minRuns) return;
+      if (debounceMs > 0) {
+        holdDebounceRef.current = window.setTimeout(() => {
+          holdDebounceRef.current = null;
+          void runAnalysis({ customHold: nextHold });
+        }, debounceMs);
+      } else {
+        void runAnalysis({ customHold: nextHold });
+      }
+    },
+    [minRuns, populatedCount, runAnalysis]
   );
 
   const handleGenerateDesign = useCallback(
@@ -283,6 +343,23 @@ export const DOERSMView: React.FC = () => {
   const updateFactorField = (idx: number, patch: Partial<DOEFactorSpec>) => {
     const next = factors.map((f, i) => (i === idx ? { ...f, ...patch } : f));
     setFactors(next);
+    if (patch.low !== undefined || patch.high !== undefined) {
+      const updated = next[idx];
+      if (updated && runs.length > 0 && Number.isFinite(updated.low) && Number.isFinite(updated.high)) {
+        setRuns(
+          runs.map((r) => {
+            const cod = r.coded[updated.id] ?? 0;
+            return {
+              ...r,
+              natural: {
+                ...r.natural,
+                [updated.id]: codedToNaturalVal(cod, updated),
+              },
+            };
+          })
+        );
+      }
+    }
   };
 
   const addFactor = () => {
@@ -292,18 +369,53 @@ export const DOERSMView: React.FC = () => {
       C: { id: 'C', name: 'Coolant Flow (FT-102)', units: 'L/min', low: 60, high: 100 },
       D: { id: 'D', name: 'Catalyst Conc (AT-101)', units: 'mol/L', low: 0.4, high: 1.2 },
     };
-    setFactors([
-      ...factors,
-      presets[nextId] ?? { id: nextId, name: `Factor ${nextId}`, units: 'units', low: 10, high: 50 },
-    ]);
+    const newFactor = presets[nextId] ?? {
+      id: nextId,
+      name: `Factor ${nextId}`,
+      units: 'units',
+      low: 10,
+      high: 50,
+    };
+    const midNat = (newFactor.low + newFactor.high) / 2;
+    setFactors([...factors, newFactor]);
+    if (runs.length > 0) {
+      setRuns(
+        runs.map((r) => ({
+          ...r,
+          coded: { ...r.coded, [newFactor.id]: 0 },
+          natural: { ...r.natural, [newFactor.id]: midNat },
+        }))
+      );
+    }
+    setRsmResult(null);
   };
 
   const removeFactor = (idx: number) => {
     if (factors.length <= 2) return;
-    const remaining = factors
-      .filter((_, i) => i !== idx)
-      .map((f, i) => ({ ...f, id: FACTOR_IDS[i] }));
+    const kept = factors.filter((_, i) => i !== idx);
+    const remaining = kept.map((f, i) => ({ ...f, id: FACTOR_IDS[i] }));
     setFactors(remaining);
+    if (runs.length > 0) {
+      setRuns(
+        runs.map((r) => {
+          const nextCoded: Record<string, number> = {};
+          const nextNatural: Record<string, number> = {};
+          kept.forEach((oldFactor, newIdx) => {
+            const newId = FACTOR_IDS[newIdx];
+            const oldCoded = r.coded[oldFactor.id] ?? 0;
+            nextCoded[newId] = oldCoded;
+            nextNatural[newId] =
+              r.natural[oldFactor.id] ?? codedToNaturalVal(oldCoded, remaining[newIdx]);
+          });
+          return {
+            ...r,
+            coded: nextCoded,
+            natural: nextNatural,
+          };
+        })
+      );
+    }
+    setRsmResult(null);
   };
 
   const updateRunResponse = (runOrder: number, raw: string) => {
@@ -323,11 +435,11 @@ export const DOERSMView: React.FC = () => {
       'StdOrder',
       'RunOrder',
       'PointType',
-      ...factors.map((f) => `${f.id}_${f.name.replace(/,/g, '')} (${f.units})`),
-      responseName.replace(/,/g, ''),
+      ...factors.map((f) => `${f.id}_${f.name}${f.units ? ` (${f.units})` : ''}`),
+      responseName,
     ];
     const lines = [
-      headers.join(','),
+      headers.map(csvEscape).join(','),
       ...runs.map((r) =>
         [
           r.std_order,
@@ -335,7 +447,9 @@ export const DOERSMView: React.FC = () => {
           r.point_type,
           ...factors.map((f) => r.natural[f.id] ?? ''),
           r.response ?? '',
-        ].join(',')
+        ]
+          .map(csvEscape)
+          .join(',')
       ),
     ];
     const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
@@ -685,9 +799,15 @@ export const DOERSMView: React.FC = () => {
                           const cod = r.coded[f.id];
                           return (
                             <td key={f.id} className="px-2.5 py-1.5 text-right text-piw-ink">
-                              <span>{nat !== undefined ? nat.toFixed(2) : '—'}</span>
+                              <span>{nat !== undefined && Number.isFinite(nat) ? nat.toFixed(2) : '—'}</span>
                               <span className="ml-1.5 text-[10px] text-piw-inkMuted">
-                                ({cod > 0 ? `+${cod.toFixed(2).replace(/\.00$/, '')}` : cod.toFixed(2).replace(/\.00$/, '')})
+                                (
+                                {cod !== undefined && Number.isFinite(cod)
+                                  ? cod > 0
+                                    ? `+${cod.toFixed(2).replace(/\.00$/, '')}`
+                                    : cod.toFixed(2).replace(/\.00$/, '')
+                                  : '—'}
+                                )
                               </span>
                             </td>
                           );
@@ -724,7 +844,9 @@ export const DOERSMView: React.FC = () => {
                     onChange={(e) => {
                       const next = e.target.value as RSMModelOrder;
                       setModelOrder(next);
-                      void runAnalysis({ customOrder: next });
+                      if (populatedCount >= minRuns) {
+                        void runAnalysis({ customOrder: next });
+                      }
                     }}
                     className={`mt-1 block ${LIGHT_INPUT_CLASS}`}
                   >
@@ -736,7 +858,7 @@ export const DOERSMView: React.FC = () => {
 
                 <button
                   onClick={() => void runAnalysis()}
-                  disabled={loading || populatedCount < factors.length + 2}
+                  disabled={loading || populatedCount < minRuns}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-piw-accent px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover disabled:opacity-50 whitespace-nowrap"
                 >
                   <Play className="h-3.5 w-3.5" />
@@ -759,6 +881,35 @@ export const DOERSMView: React.FC = () => {
                 </button>
               </div>
             </div>
+
+            {!rsmResult && (
+              <div className="rounded-lg border border-piw-border bg-piw-surface p-8 text-center shadow-card">
+                <BarChart3 className="mx-auto mb-2.5 h-8 w-8 text-piw-inkMuted" />
+                <h3 className="text-sm font-semibold text-piw-ink">No RSM Model Fitted Yet</h3>
+                <p className="mx-auto mt-1 max-w-md text-xs text-piw-inkSecondary">
+                  {populatedCount < minRuns
+                    ? `Record at least ${minRuns} experimental responses in the Design Matrix (${populatedCount}/${runs.length} recorded) or simulate CSTR pilot runs to compute ANOVA and regression diagnostics.`
+                    : `${populatedCount}/${runs.length} responses are recorded. Click "Refit RSM Model" above to run ANOVA and regression analysis.`}
+                </p>
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    onClick={() => setTab('design')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-piw-borderStrong bg-piw-surface px-3 py-1.5 text-xs font-medium text-piw-ink transition-colors hover:bg-piw-subtle"
+                  >
+                    <Table2 className="h-3.5 w-3.5" />
+                    Go to Design Matrix
+                  </button>
+                  <button
+                    onClick={() => void handleSimulatePilot()}
+                    disabled={loading}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-piw-accent px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover disabled:opacity-50"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Simulate CSTR Pilot Runs
+                  </button>
+                </div>
+              </div>
+            )}
 
             {rsmResult && (
               <>
@@ -1097,7 +1248,9 @@ export const DOERSMView: React.FC = () => {
                     onChange={(e) => {
                       const nextGoal = e.target.value as OptimizationGoal;
                       setGoal(nextGoal);
-                      void runAnalysis({ customGoal: nextGoal });
+                      if (populatedCount >= minRuns) {
+                        void runAnalysis({ customGoal: nextGoal });
+                      }
                     }}
                     className={`mt-1 block ${LIGHT_INPUT_CLASS}`}
                   >
@@ -1129,7 +1282,9 @@ export const DOERSMView: React.FC = () => {
                       const nextY = nextX === surfaceY ? factors.find((f) => f.id !== nextX)?.id ?? surfaceY : surfaceY;
                       setSurfaceX(nextX);
                       setSurfaceY(nextY);
-                      void runAnalysis({ customX: nextX, customY: nextY });
+                      if (populatedCount >= minRuns) {
+                        void runAnalysis({ customX: nextX, customY: nextY });
+                      }
                     }}
                     className={`mt-1 block ${LIGHT_INPUT_CLASS}`}
                   >
@@ -1150,7 +1305,9 @@ export const DOERSMView: React.FC = () => {
                       const nextX = nextY === surfaceX ? factors.find((f) => f.id !== nextY)?.id ?? surfaceX : surfaceX;
                       setSurfaceX(nextX);
                       setSurfaceY(nextY);
-                      void runAnalysis({ customX: nextX, customY: nextY });
+                      if (populatedCount >= minRuns) {
+                        void runAnalysis({ customX: nextX, customY: nextY });
+                      }
                     }}
                     className={`mt-1 block ${LIGHT_INPUT_CLASS}`}
                   >
@@ -1164,7 +1321,7 @@ export const DOERSMView: React.FC = () => {
 
                 <button
                   onClick={() => void runAnalysis()}
-                  disabled={loading || populatedCount < factors.length + 2}
+                  disabled={loading || populatedCount < minRuns}
                   className="ml-auto inline-flex items-center gap-1.5 rounded-lg bg-piw-accent px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover disabled:opacity-50 whitespace-nowrap"
                 >
                   <Play className="h-3.5 w-3.5" />
@@ -1186,16 +1343,18 @@ export const DOERSMView: React.FC = () => {
                         </span>
                         <input
                           type="range"
-                          min={-1}
-                          max={1}
+                          min={-sliderCodedBound}
+                          max={sliderCodedBound}
                           step={0.05}
                           value={codedVal}
                           onChange={(e) => {
-                            const nextHold = { ...holdValues, [hf.id]: Number(e.target.value) };
+                            const nextHold = { ...holdValuesRef.current, [hf.id]: Number(e.target.value) };
+                            holdValuesRef.current = nextHold;
                             setHoldValues(nextHold);
                           }}
-                          onMouseUp={() => void runAnalysis({ customHold: holdValues })}
-                          onTouchEnd={() => void runAnalysis({ customHold: holdValues })}
+                          onMouseUp={() => triggerHoldAnalysis(holdValuesRef.current)}
+                          onTouchEnd={() => triggerHoldAnalysis(holdValuesRef.current)}
+                          onKeyUp={() => triggerHoldAnalysis(holdValuesRef.current, 180)}
                           className="w-28 accent-piw-accent"
                         />
                         <span className="w-24 font-mono text-[11px] tabular-nums text-piw-ink">
@@ -1207,6 +1366,35 @@ export const DOERSMView: React.FC = () => {
                 </div>
               )}
             </div>
+
+            {!rsmResult && (
+              <div className="rounded-lg border border-piw-border bg-piw-surface p-8 text-center shadow-card">
+                <Layers className="mx-auto mb-2.5 h-8 w-8 text-piw-inkMuted" />
+                <h3 className="text-sm font-semibold text-piw-ink">No Response Surface Available Yet</h3>
+                <p className="mx-auto mt-1 max-w-md text-xs text-piw-inkSecondary">
+                  {populatedCount < minRuns
+                    ? `Record at least ${minRuns} experimental responses in the Design Matrix (${populatedCount}/${runs.length} recorded) or simulate CSTR pilot runs to explore the 2D/3D response surface and Derringer–Suich optimum.`
+                    : `${populatedCount}/${runs.length} responses are recorded. Click "Optimize Surface" above to compute the response surface and optimal operating setpoints.`}
+                </p>
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    onClick={() => setTab('design')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-piw-borderStrong bg-piw-surface px-3 py-1.5 text-xs font-medium text-piw-ink transition-colors hover:bg-piw-subtle"
+                  >
+                    <Table2 className="h-3.5 w-3.5" />
+                    Go to Design Matrix
+                  </button>
+                  <button
+                    onClick={() => void handleSimulatePilot()}
+                    disabled={loading}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-piw-accent px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover disabled:opacity-50"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Simulate CSTR Pilot Runs
+                  </button>
+                </div>
+              </div>
+            )}
 
             {rsmResult && (
               <>
@@ -1455,64 +1643,72 @@ export const DOERSMView: React.FC = () => {
                           : 'md:grid-cols-2'
                     }`}
                   >
-                    {rsmResult.profiler_slices.map((slice, idx) => (
-                      <div
-                        key={slice.factor_id}
-                        className="rounded-md border border-piw-border bg-piw-canvas/40 p-2.5"
-                      >
-                        <div className="mb-1 flex items-center justify-between text-[11px]">
-                          <span className="font-semibold text-piw-ink">
-                            {slice.factor_id}: {slice.factor_name.split('(')[0].trim()}
-                          </span>
-                          <span className="font-mono tabular-nums text-piw-nominal">
-                            x* = {slice.opt_natural.toFixed(1)} {slice.units}
-                          </span>
-                        </div>
-                        <PlotlyChart
-                          height={180}
-                          data={[
-                            {
-                              type: 'scatter',
-                              mode: 'lines',
-                              x: slice.x_natural,
-                              y: slice.y_pred,
-                              line: { color: SERIES_COLORS[idx % SERIES_COLORS.length], width: 2.2 },
-                              fill: 'tozeroy',
-                              fillcolor: SERIES_FILLS[idx % SERIES_FILLS.length],
-                              hovertemplate: `${slice.factor_id}: %{x:.2f} ${slice.units}<br>Ŷ: %{y:.2f}<extra></extra>`,
-                            },
-                            {
-                              type: 'scatter',
-                              mode: 'markers',
-                              x: [slice.opt_natural],
-                              y: [rsmResult.optimization.predicted_response],
-                              marker: { color: '#15803D', size: 8, line: { color: '#FFFFFF', width: 1.5 } },
-                            },
-                          ]}
-                          layout={{
-                            xaxis: { title: { text: slice.units, font: { size: 10 } } },
-                            yaxis: {
-                              range: [
-                                Math.min(...slice.y_pred) - 1.5,
-                                Math.max(...slice.y_pred, rsmResult.optimization.predicted_response) + 1.5,
-                              ],
-                            },
-                            margin: { l: 44, r: 12, t: 10, b: 36 },
-                            showlegend: false,
-                            shapes: [
+                    {rsmResult.profiler_slices.map((slice, idx) => {
+                      const allY = [
+                        ...slice.y_pred,
+                        rsmResult.optimization.predicted_response,
+                      ].filter(Number.isFinite);
+                      const minY = allY.length > 0 ? Math.min(...allY) : 0;
+                      const maxY = allY.length > 0 ? Math.max(...allY) : 1;
+                      const padY = Math.max((maxY - minY) * 0.15, 0.05);
+                      const yLo = minY - padY;
+                      const yHi = maxY + padY;
+                      return (
+                        <div
+                          key={slice.factor_id}
+                          className="rounded-md border border-piw-border bg-piw-canvas/40 p-2.5"
+                        >
+                          <div className="mb-1 flex items-center justify-between text-[11px]">
+                            <span className="font-semibold text-piw-ink">
+                              {slice.factor_id}: {slice.factor_name.split('(')[0].trim()}
+                            </span>
+                            <span className="font-mono tabular-nums text-piw-nominal">
+                              x* = {slice.opt_natural.toFixed(1)} {slice.units}
+                            </span>
+                          </div>
+                          <PlotlyChart
+                            height={180}
+                            data={[
                               {
-                                type: 'line',
-                                x0: slice.opt_natural,
-                                x1: slice.opt_natural,
-                                y0: Math.min(...slice.y_pred) - 1.5,
-                                y1: Math.max(...slice.y_pred, rsmResult.optimization.predicted_response) + 1.5,
-                                line: { color: '#15803D', width: 1.3, dash: 'dash' },
+                                type: 'scatter',
+                                mode: 'lines',
+                                x: slice.x_natural,
+                                y: slice.y_pred,
+                                line: { color: SERIES_COLORS[idx % SERIES_COLORS.length], width: 2.2 },
+                                fill: 'tozeroy',
+                                fillcolor: SERIES_FILLS[idx % SERIES_FILLS.length],
+                                hovertemplate: `${slice.factor_id}: %{x:.2f} ${slice.units}<br>Ŷ: %{y:.2f}<extra></extra>`,
                               },
-                            ],
-                          }}
-                        />
-                      </div>
-                    ))}
+                              {
+                                type: 'scatter',
+                                mode: 'markers',
+                                x: [slice.opt_natural],
+                                y: [rsmResult.optimization.predicted_response],
+                                marker: { color: '#15803D', size: 8, line: { color: '#FFFFFF', width: 1.5 } },
+                              },
+                            ]}
+                            layout={{
+                              xaxis: { title: { text: slice.units, font: { size: 10 } } },
+                              yaxis: {
+                                range: [yLo, yHi],
+                              },
+                              margin: { l: 44, r: 12, t: 10, b: 36 },
+                              showlegend: false,
+                              shapes: [
+                                {
+                                  type: 'line',
+                                  x0: slice.opt_natural,
+                                  x1: slice.opt_natural,
+                                  y0: yLo,
+                                  y1: yHi,
+                                  line: { color: '#15803D', width: 1.3, dash: 'dash' },
+                                },
+                              ],
+                            }}
+                          />
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               </>

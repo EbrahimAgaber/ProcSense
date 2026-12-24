@@ -1,4 +1,4 @@
-import React, { useCallback, useRef } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import {
   Background,
   BackgroundVariant,
@@ -18,12 +18,98 @@ import {
   RotateCcw,
   Sun,
   Upload,
+  X,
 } from 'lucide-react';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
-import type { PIDNodeKind } from '../../types';
+import type { PIDEdge, PIDNode, PIDNodeKind, TagSpec } from '../../types';
 import { PID_NODE_TYPES } from './ISAEquipmentNodes';
 import { PIDPalette } from './PIDPalette';
 import { TagInspector } from './TagInspector';
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function validateFlowsheetPayload(
+  raw: unknown
+):
+  | {
+      ok: true;
+      data: {
+        nodes: PIDNode[];
+        edges: PIDEdge[];
+        tagRegistry: Record<string, TagSpec>;
+        faultNodeMap?: Record<string, string[]>;
+      };
+    }
+  | { ok: false; error: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: 'Flowsheet file must be a JSON object.' };
+  }
+  if (!Array.isArray(raw.nodes)) {
+    return { ok: false, error: 'Invalid flowsheet JSON: "nodes" must be an array.' };
+  }
+  for (let i = 0; i < raw.nodes.length; i += 1) {
+    const n = raw.nodes[i];
+    if (
+      !isPlainObject(n) ||
+      typeof n.id !== 'string' ||
+      !n.id.trim() ||
+      !isPlainObject(n.position) ||
+      typeof n.position.x !== 'number' ||
+      typeof n.position.y !== 'number' ||
+      !isPlainObject(n.data)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid flowsheet JSON: node at index ${i} is missing valid id, position, or data.`,
+      };
+    }
+  }
+  if (!Array.isArray(raw.edges)) {
+    return { ok: false, error: 'Invalid flowsheet JSON: "edges" must be an array.' };
+  }
+  for (let i = 0; i < raw.edges.length; i += 1) {
+    const e = raw.edges[i];
+    if (
+      !isPlainObject(e) ||
+      typeof e.id !== 'string' ||
+      typeof e.source !== 'string' ||
+      typeof e.target !== 'string'
+    ) {
+      return {
+        ok: false,
+        error: `Invalid flowsheet JSON: edge at index ${i} is missing valid id, source, or target.`,
+      };
+    }
+  }
+  if (!isPlainObject(raw.tagRegistry)) {
+    return { ok: false, error: 'Invalid flowsheet JSON: "tagRegistry" must be an object.' };
+  }
+  if (raw.faultNodeMap !== undefined) {
+    if (!isPlainObject(raw.faultNodeMap)) {
+      return { ok: false, error: 'Invalid flowsheet JSON: "faultNodeMap" must be an object.' };
+    }
+    for (const [k, v] of Object.entries(raw.faultNodeMap)) {
+      if (!Array.isArray(v) || !v.every((item) => typeof item === 'string')) {
+        return {
+          ok: false,
+          error: `Invalid flowsheet JSON: faultNodeMap["${k}"] must be an array of node IDs.`,
+        };
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    data: {
+      nodes: raw.nodes as PIDNode[],
+      edges: raw.edges as PIDEdge[],
+      tagRegistry: raw.tagRegistry as Record<string, TagSpec>,
+      faultNodeMap: raw.faultNodeMap as Record<string, string[]> | undefined,
+    },
+  };
+}
 
 const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
   const nodes = useWorkbenchStore((s) => s.nodes);
@@ -40,6 +126,7 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
   const resetToDefaultCstr = useWorkbenchStore((s) => s.resetToDefaultCstr);
   const importFlowsheetJson = useWorkbenchStore((s) => s.importFlowsheetJson);
 
+  const [bannerError, setBannerError] = useState<string | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { screenToFlowPosition } = useReactFlow();
@@ -74,14 +161,20 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
   const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setBannerError(null);
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text);
-      if (Array.isArray(parsed.nodes) && Array.isArray(parsed.edges) && parsed.tagRegistry) {
-        importFlowsheetJson(parsed);
+      const parsed: unknown = JSON.parse(text);
+      const validated = validateFlowsheetPayload(parsed);
+      if (!validated.ok) {
+        setBannerError(validated.error);
+      } else {
+        importFlowsheetJson(validated.data);
       }
     } catch (err) {
-      console.error('Failed to import flowsheet JSON', err);
+      setBannerError(
+        err instanceof Error ? `Failed to import flowsheet JSON: ${err.message}` : 'Failed to parse flowsheet JSON.'
+      );
     }
     e.target.value = '';
   };
@@ -89,10 +182,13 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
   const exportDiagram = async (format: 'png' | 'svg' | 'pdf') => {
     const el = wrapperRef.current?.querySelector('.react-flow') as HTMLElement | null;
     if (!el) return;
+    setBannerError(null);
     const prevTheme = canvasTheme;
     if (prevTheme !== 'blueprint') {
       setCanvasTheme('blueprint');
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
     }
     try {
       const filter = (node: HTMLElement) => {
@@ -116,9 +212,23 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
         const pdf = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
         const w = pdf.internal.pageSize.getWidth();
         const h = pdf.internal.pageSize.getHeight();
-        pdf.addImage(dataUrl, 'PNG', 20, 20, w - 40, h - 40);
+        const rect = el.getBoundingClientRect();
+        const srcW = Math.max(1, rect.width);
+        const srcH = Math.max(1, rect.height);
+        const maxW = w - 40;
+        const maxH = h - 40;
+        const scale = Math.min(maxW / srcW, maxH / srcH);
+        const drawW = srcW * scale;
+        const drawH = srcH * scale;
+        const offsetX = (w - drawW) / 2;
+        const offsetY = (h - drawH) / 2;
+        pdf.addImage(dataUrl, 'PNG', offsetX, offsetY, drawW, drawH);
         pdf.save('pid_flowsheet.pdf');
       }
+    } catch (err) {
+      setBannerError(
+        err instanceof Error ? `Failed to export ${format.toUpperCase()}: ${err.message}` : `Failed to export ${format.toUpperCase()}.`
+      );
     } finally {
       if (prevTheme !== 'blueprint') {
         setCanvasTheme(prevTheme);
@@ -195,6 +305,23 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
             </button>
           </div>
         </div>
+
+        {bannerError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 border-b border-red-200 bg-piw-critSoft px-4 py-2 text-xs font-medium text-piw-crit"
+          >
+            <span>{bannerError}</span>
+            <button
+              type="button"
+              onClick={() => setBannerError(null)}
+              aria-label="Dismiss error"
+              className="rounded p-0.5 text-piw-crit hover:bg-red-100"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* React Flow Drafting Area */}
         <div

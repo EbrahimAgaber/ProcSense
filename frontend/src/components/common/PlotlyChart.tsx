@@ -10,6 +10,9 @@ interface PlotlyChartProps {
   onPointClick?: (pointIndex: number, curveNumber: number, xVal: unknown, yVal: unknown) => void;
 }
 
+const EMPTY_LAYOUT: Record<string, unknown> = {};
+const EMPTY_CONFIG: Record<string, unknown> = {};
+
 const DEFAULT_AXIS_STYLE = {
   gridcolor: '#E2E8F0',
   zerolinecolor: '#CBD5E1',
@@ -20,8 +23,8 @@ const DEFAULT_AXIS_STYLE = {
 
 export const PlotlyChart: React.FC<PlotlyChartProps> = ({
   data,
-  layout = {},
-  config = {},
+  layout = EMPTY_LAYOUT,
+  config = EMPTY_CONFIG,
   className = '',
   height = 300,
   onPointClick,
@@ -29,6 +32,20 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onClickRef = useRef(onPointClick);
   onClickRef.current = onPointClick;
+
+  useEffect(() => {
+    return () => {
+      const el = containerRef.current;
+      if (el) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const plotlyEl = el as any;
+        if (plotlyEl.removeAllListeners) {
+          plotlyEl.removeAllListeners('plotly_click');
+        }
+        Plotly.purge(el);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -74,7 +91,7 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
       ...config,
     };
 
-    Plotly.react(el, data, mergedLayout, mergedConfig);
+    Promise.resolve(Plotly.react(el, data, mergedLayout, mergedConfig)).catch(() => {});
 
     const handleClick = (evt: {
       points?: Array<{ pointIndex: number; curveNumber: number; x: unknown; y: unknown }>;
@@ -103,6 +120,9 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
 
     return () => {
       ro.disconnect();
+      if (plotlyEl.removeAllListeners) {
+        plotlyEl.removeAllListeners('plotly_click');
+      }
     };
   }, [data, layout, config, height]);
 

@@ -1,5 +1,5 @@
 {
-  "name": "Process Intelligence Workbench",
-  "description": "An integrated chemical engineering platform unifying Interactive P&ID Design (ISA-5.1), Data Worksheet & Tag Mapping, and Machine Learning Fault Detection & Diagnosis (FDD) with Live P&ID Replay.",
+  "name": "ProcSense — Process Intelligence Workbench",
+  "description": "An integrated chemical engineering platform unifying Phase 1 Interactive P&ID Design (ISA-5.1), Phase 2 Data Worksheet & Tag Mapping, Machine Learning Fault Detection & Diagnosis (FDD) with Live P&ID Replay, Phase 3 Statistical Process Control (SPC) & Process Capability, and Phase 4 Design of Experiments (DOE) & Response Surface Methodology (RSM).",
   "requestFramePermissions": []
 }

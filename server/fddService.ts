@@ -49,24 +49,43 @@ function prepareNumericMatrix(table: TabularDataset, columns: string[]): number[
         arr[i] = Number.isFinite(parsed) ? parsed : NaN;
       }
     }
-    // Forward fill
+    // Forward fill only (never back-fill across future/fault rows)
     let last = NaN;
     for (let i = 0; i < n; i++) {
       if (!Number.isNaN(arr[i])) last = arr[i];
       else if (!Number.isNaN(last)) arr[i] = last;
-    }
-    // Back fill + zero fallback
-    let next = NaN;
-    for (let i = n - 1; i >= 0; i--) {
-      if (!Number.isNaN(arr[i])) next = arr[i];
-      else if (!Number.isNaN(next)) arr[i] = next;
-      else arr[i] = 0.0;
     }
   }
 
   return Array.from({ length: n }, (_, i) =>
     Array.from({ length: p }, (__, j) => colsData[j][i])
   );
+}
+
+/**
+ * Fill any remaining leading NaNs using only the training/baseline column mean
+ * (or 0.0 if a column has no finite training observations), avoiding future-row leakage.
+ */
+function imputeLeadingNans(X: number[][], trainIndices: number[]): void {
+  const n = X.length;
+  const p = X[0]?.length ?? 0;
+  for (let j = 0; j < p; j++) {
+    let sum = 0;
+    let count = 0;
+    for (let idx = 0; idx < trainIndices.length; idx++) {
+      const v = X[trainIndices[idx]][j];
+      if (Number.isFinite(v)) {
+        sum += v;
+        count++;
+      }
+    }
+    const fillVal = count > 0 ? sum / count : 0.0;
+    for (let i = 0; i < n; i++) {
+      if (!Number.isFinite(X[i][j])) {
+        X[i][j] = fillVal;
+      }
+    }
+  }
 }
 
 export function fitPcaMonitoring(req: PCARequest): PCAResponse {
@@ -79,6 +98,9 @@ export function fitPcaMonitoring(req: PCARequest): PCAResponse {
 
   const varianceThreshold = req.variance_threshold ?? 0.9;
   const confidence = req.confidence ?? 0.99;
+  if (!Number.isFinite(confidence) || confidence <= 0 || confidence >= 1) {
+    throw new Error(`PCA confidence must be strictly between 0 and 1 (got ${confidence}).`);
+  }
   const normalLabel = req.normal_label === undefined ? 'Normal' : req.normal_label;
 
   const xAll = prepareNumericMatrix(table, cols);
@@ -101,17 +123,25 @@ export function fitPcaMonitoring(req: PCARequest): PCAResponse {
     }
   }
 
-  let xTrain: number[][];
+  let trainIndices: number[];
   if (normalCount >= Math.max(10, p + 2)) {
-    xTrain = xAll.filter((_, i) => normalMask[i]);
+    trainIndices = [];
+    for (let i = 0; i < nTotal; i++) {
+      if (normalMask[i]) trainIndices.push(i);
+    }
   } else {
     const nBase = Math.min(req.baseline_rows || Math.max(20, Math.floor(nTotal * 0.25)), nTotal);
-    xTrain = xAll.slice(0, nBase);
+    trainIndices = Array.from({ length: nBase }, (_, i) => i);
   }
+
+  // Impute any leading NaNs strictly from baseline/training rows
+  imputeLeadingNans(xAll, trainIndices);
+  const xTrain = trainIndices.map((i) => xAll[i]);
 
   const nTr = xTrain.length;
   const mean = new Array<number>(p).fill(0);
   const std = new Array<number>(p).fill(1);
+  const isZeroVar = new Array<boolean>(p).fill(false);
 
   for (let i = 0; i < nTr; i++) {
     for (let j = 0; j < p; j++) mean[j] += xTrain[i][j];
@@ -124,12 +154,22 @@ export function fitPcaMonitoring(req: PCARequest): PCAResponse {
       const d = xTrain[i][j] - mean[j];
       sq += d * d;
     }
-    const s = nTr > 1 ? Math.sqrt(sq / (nTr - 1)) : 1.0;
-    std[j] = s < 1e-9 ? 1.0 : s;
+    const s = nTr > 1 ? Math.sqrt(sq / (nTr - 1)) : 0;
+    if (s < 1e-9) {
+      isZeroVar[j] = true;
+      std[j] = 0;
+    } else {
+      std[j] = s;
+    }
   }
 
-  const xTrainScaled = xTrain.map((row) => row.map((v, j) => (v - mean[j]) / std[j]));
-  const xAllScaled = xAll.map((row) => row.map((v, j) => (v - mean[j]) / std[j]));
+  // Zero-variance baseline sensors stay at 0 so unscaled engineering units never corrupt SPE/T^2
+  const xTrainScaled = xTrain.map((row) =>
+    row.map((v, j) => (isZeroVar[j] ? 0 : (v - mean[j]) / std[j]))
+  );
+  const xAllScaled = xAll.map((row) =>
+    row.map((v, j) => (isZeroVar[j] ? 0 : (v - mean[j]) / std[j]))
+  );
 
   // Sample covariance matrix of X_train_scaled (ddof=1)
   const cov: number[][] = Array.from({ length: p }, () => new Array<number>(p).fill(0));
@@ -198,36 +238,41 @@ export function fitPcaMonitoring(req: PCARequest): PCAResponse {
     speValues[i] = spe;
   }
 
-  // Hotelling's T^2 limit (F-distribution)
+  // Hotelling's T^2 limit (F-distribution, with exact training-row quantile fallback)
   let t2Limit: number;
   if (nTr > k) {
     const fCrit = fInv(confidence, k, nTr - k);
     t2Limit = ((k * (nTr - 1) * (nTr + 1)) / (nTr * (nTr - k))) * fCrit;
   } else {
-    const sorted = t2Values.slice(0, nTr).sort((a, b) => a - b);
-    t2Limit = quantileSorted(sorted, confidence);
+    const t2Train = trainIndices.map((i) => t2Values[i]).sort((a, b) => a - b);
+    t2Limit = quantileSorted(t2Train, confidence);
   }
 
-  // Jackson-Mudholkar SPE limit
+  // Jackson-Mudholkar SPE limit (falls back to empirical training quantile when h0 <= 0 or remSum ~ 0)
   const remEigvals = allEigvals.slice(k);
   const remSum = remEigvals.reduce((a, b) => a + b, 0);
   let speLimit: number;
+  const empiricalSpeLimit = () => {
+    const speTrain = trainIndices.map((i) => speValues[i]).sort((a, b) => a - b);
+    return quantileSorted(speTrain, confidence);
+  };
   if (remEigvals.length > 0 && remSum > 1e-12) {
     const theta1 = remSum;
     const theta2 = remEigvals.reduce((a, v) => a + v * v, 0);
     const theta3 = remEigvals.reduce((a, v) => a + v * v * v, 0);
-    const h0 = Math.max(0.05, 1.0 - (2.0 * theta1 * theta3) / (3.0 * theta2 * theta2 + 1e-12));
-    const cAlpha = normInv(confidence);
-    const term =
-      (cAlpha * Math.sqrt(2.0 * theta2 * h0 * h0)) / theta1 +
-      1.0 +
-      (theta2 * h0 * (h0 - 1.0)) / (theta1 * theta1);
-    speLimit = theta1 * Math.pow(Math.max(term, 1e-6), 1.0 / h0);
+    const h0 = 1.0 - (2.0 * theta1 * theta3) / (3.0 * theta2 * theta2 + 1e-12);
+    if (h0 > 0) {
+      const cAlpha = normInv(confidence);
+      const term =
+        (cAlpha * Math.sqrt(2.0 * theta2 * h0 * h0)) / theta1 +
+        1.0 +
+        (theta2 * h0 * (h0 - 1.0)) / (theta1 * theta1);
+      speLimit = theta1 * Math.pow(Math.max(term, 1e-6), 1.0 / h0);
+    } else {
+      speLimit = empiricalSpeLimit();
+    }
   } else {
-    const speTrain = (normalCount > 0 ? speValues.filter((_, i) => normalMask[i]) : speValues.slice(0, nTr))
-      .slice()
-      .sort((a, b) => a - b);
-    speLimit = quantileSorted(speTrain, confidence);
+    speLimit = empiricalSpeLimit();
   }
 
   const t2Alarms = t2Values.map((v) => v > t2Limit);
@@ -369,6 +414,21 @@ function splitIndices(
   testSize: number,
   seed = 42
 ): { trainIdx: number[]; testIdx: number[] } {
+  if (strategy === 'chronological' && y.length >= 2) {
+    const cutoff = Math.max(1, Math.min(y.length - 1, Math.floor(y.length * (1.0 - testSize))));
+    const trainClasses = new Set<number>();
+    const testClasses = new Set<number>();
+    for (let i = 0; i < cutoff; i++) trainClasses.add(y[i]);
+    for (let i = cutoff; i < y.length; i++) testClasses.add(y[i]);
+    // Use pure non-interleaved global chronological cutoff whenever every class is represented on both sides
+    if (trainClasses.size === nClasses && testClasses.size === nClasses) {
+      return {
+        trainIdx: Array.from({ length: cutoff }, (_, i) => i),
+        testIdx: Array.from({ length: y.length - cutoff }, (_, i) => cutoff + i),
+      };
+    }
+  }
+
   const perClass: number[][] = Array.from({ length: nClasses }, () => []);
   for (let i = 0; i < y.length; i++) {
     perClass[y[i]].push(i);
@@ -502,7 +562,8 @@ function computeDetectionDelays(
   trueLabels: string[],
   predLabels: string[],
   normalLabel: string,
-  alarmLimits: TagAlarmLimit[]
+  alarmLimits: TagAlarmLimit[],
+  testIdxSet: Set<number>
 ): EpisodeDetectionDelay[] {
   const n = trueLabels.length;
   const plantAlarm = new Array<boolean>(n).fill(false);
@@ -529,13 +590,20 @@ function computeDetectionDelays(
       while (i < n && trueLabels[i] === lbl) i++;
       const end = i;
 
-      let mlDet: number | null = null;
+      // Evaluate ML detection strictly on held-out test rows to avoid memorized-train zero delays
+      const epTestIndices: number[] = [];
       for (let t = start; t < end; t++) {
+        if (testIdxSet.has(t)) epTestIndices.push(t);
+      }
+
+      let mlDet: number | null = null;
+      for (let idx = 0; idx < epTestIndices.length; idx++) {
+        const t = epTestIndices[idx];
         if (predLabels[t] !== normalLabel) {
-          if (t + 1 < end && predLabels[t + 1] !== normalLabel) {
+          if (idx + 1 < epTestIndices.length && predLabels[epTestIndices[idx + 1]] !== normalLabel) {
             mlDet = t;
             break;
-          } else if (t === end - 1) {
+          } else if (idx === epTestIndices.length - 1) {
             mlDet = t;
             break;
           }
@@ -585,6 +653,9 @@ export function trainSupervisedFdd(req: SupervisedFDDRequest): SupervisedFDDResp
   const modelType: SupervisedModelType = req.model_type ?? 'random_forest';
   const splitStrategy: SplitStrategy = req.split_strategy ?? 'chronological';
   const testSize = req.test_size ?? 0.3;
+  if (!Number.isFinite(testSize) || testSize < 0.05 || testSize > 0.5) {
+    throw new Error(`test_size must be between 0.05 and 0.5 (got ${testSize}).`);
+  }
   const normalLabel = req.normal_label ?? 'Normal';
   const alarmLimits = req.alarm_limits ?? [];
 
@@ -598,6 +669,7 @@ export function trainSupervisedFdd(req: SupervisedFDDRequest): SupervisedFDDResp
   const y = yStr.map((lbl) => classToIdx.get(lbl)!);
 
   const { trainIdx, testIdx } = splitIndices(y, classes.length, splitStrategy, testSize, 42);
+  imputeLeadingNans(X, trainIdx);
 
   const scaler = new StandardScaler();
   const xTr = scaler.fitTransform(trainIdx.map((i) => X[i]));
@@ -628,7 +700,8 @@ export function trainSupervisedFdd(req: SupervisedFDDRequest): SupervisedFDDResp
   const featImp = computeFeatureImportance(model, xTe, yTe, cols);
 
   const predLabels = allPredIdx.map((idx) => classes[idx]);
-  const delays = computeDetectionDelays(table, yStr, predLabels, normalLabel, alarmLimits);
+  const testIdxSet = new Set<number>(testIdx);
+  const delays = computeDetectionDelays(table, yStr, predLabels, normalLabel, alarmLimits, testIdxSet);
 
   const modelId = `fdd_${crypto.randomBytes(5).toString('hex')}`;
   store.putSupervisedModel({
@@ -694,6 +767,9 @@ export function runNoiseStressTest(req: NoiseStressTestRequest): NoiseStressTest
   const modelType: SupervisedModelType = req.model_type ?? 'random_forest';
   const splitStrategy: SplitStrategy = req.split_strategy ?? 'stratified';
   const testSize = req.test_size ?? 0.3;
+  if (!Number.isFinite(testSize) || testSize < 0.05 || testSize > 0.5) {
+    throw new Error(`test_size must be between 0.05 and 0.5 (got ${testSize}).`);
+  }
   const normalLabel = req.normal_label ?? 'Normal';
   const noiseMultiplier = req.noise_multiplier ?? 1.0;
   const augmentationCopies = Math.max(1, Math.min(8, req.augmentation_copies ?? 3));
@@ -709,6 +785,7 @@ export function runNoiseStressTest(req: NoiseStressTestRequest): NoiseStressTest
   const normalIdx = classes.includes(normalLabel) ? classes.indexOf(normalLabel) : null;
 
   const { trainIdx, testIdx } = splitIndices(y, classes.length, splitStrategy, testSize, 42);
+  imputeLeadingNans(X, trainIdx);
   const xTrClean = trainIdx.map((i) => X[i]);
   const yTr = trainIdx.map((i) => y[i]);
   const xTeClean = testIdx.map((i) => X[i]);

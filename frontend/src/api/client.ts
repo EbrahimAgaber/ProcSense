@@ -22,17 +22,40 @@ import type {
 const API_BASE = '/api';
 
 async function handleResponse<T>(res: Response): Promise<T> {
-  if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
+  const rawText = await res.text();
+  let parsed: unknown = undefined;
+  if (rawText) {
     try {
-      const err = await res.json();
-      detail = err.detail || JSON.stringify(err);
+      parsed = JSON.parse(rawText);
     } catch {
-      detail = await res.text();
+      // Non-JSON response body
+    }
+  }
+
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`;
+    if (parsed && typeof parsed === 'object') {
+      const errObj = parsed as { detail?: unknown };
+      if (typeof errObj.detail === 'string' && errObj.detail.trim()) {
+        detail = errObj.detail;
+      } else if (errObj.detail !== undefined) {
+        detail = JSON.stringify(errObj.detail);
+      } else {
+        detail = JSON.stringify(parsed);
+      }
+    } else if (rawText.trim()) {
+      detail = `${detail}: ${rawText.trim().slice(0, 300)}`;
     }
     throw new Error(detail);
   }
-  return res.json() as Promise<T>;
+
+  if (parsed !== undefined) {
+    return parsed as T;
+  }
+  if (!rawText) {
+    return undefined as T;
+  }
+  throw new Error(`HTTP ${res.status}: Expected JSON response, received: ${rawText.trim().slice(0, 200)}`);
 }
 
 export const api = {
@@ -83,6 +106,7 @@ export const api = {
     feature_columns: string[];
     label_column?: string;
     normal_label?: string;
+    baseline_rows?: number;
     n_components?: number | null;
     variance_threshold?: number;
     confidence?: number;

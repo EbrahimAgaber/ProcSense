@@ -7,14 +7,30 @@ import {
   runNoiseStressTest,
   trainSupervisedFdd,
 } from './fddService.ts';
-import { fInv, jacobiEigenSymmetric, normInv } from './mathStats.ts';
+import { fInv, invertMatrix, jacobiEigenSymmetric, normInv, tCritical } from './mathStats.ts';
 import { SAMPLE_DATA_PATH, store } from './store.ts';
 
-test('statistical quantiles match standard tables', () => {
+test('statistical quantiles match standard tables and stay finite at boundary probabilities', () => {
   assert.ok(Math.abs(normInv(0.975) - 1.959964) < 1e-4);
   assert.ok(Math.abs(normInv(0.99) - 2.326348) < 1e-4);
   // F(0.95, 3, 20) ≈ 3.0984
   assert.ok(Math.abs(fInv(0.95, 3, 20) - 3.0984) < 1e-2);
+
+  // Guard p <= 0 and p >= 1 so quantiles never return Infinity or NaN
+  for (const badP of [-0.5, 0, 1, 1.5, Number.NaN]) {
+    assert.ok(Number.isFinite(normInv(badP)), `normInv(${badP}) must be finite`);
+    assert.ok(Number.isFinite(fInv(badP, 3, 20)), `fInv(${badP}) must be finite`);
+    assert.ok(Number.isFinite(tCritical(badP, 20)), `tCritical(${badP}) must be finite`);
+  }
+});
+
+test('invertMatrix throws clear error on singular or rank-deficient matrices', () => {
+  const singular = [
+    [1, 2, 3],
+    [2, 4, 6],
+    [1, 1, 1],
+  ];
+  assert.throws(() => invertMatrix(singular), /Matrix is singular or rank-deficient/);
 });
 
 test('jacobi eigendecomposition recovers exact eigenvalues of symmetric matrix', () => {
@@ -26,6 +42,16 @@ test('jacobi eigendecomposition recovers exact eigenvalues of symmetric matrix',
   // eigenvalues of [[4,1],[1,3]] are (7 ± sqrt(5))/2 ≈ 4.618034, 2.381966
   assert.ok(Math.abs(eigenvalues[0] - 4.618034) < 1e-5);
   assert.ok(Math.abs(eigenvalues[1] - 2.381966) < 1e-5);
+
+  // Larger 10x10 diagonal-dominant symmetric matrix trace preservation
+  const p = 10;
+  const big: number[][] = Array.from({ length: p }, (_, i) =>
+    Array.from({ length: p }, (__, j) => (i === j ? i + 2 : 0.1 / (1 + Math.abs(i - j))))
+  );
+  const res = jacobiEigenSymmetric(big);
+  const traceMat = big.reduce((s, row, i) => s + row[i], 0);
+  const traceEig = res.eigenvalues.reduce((s, v) => s + v, 0);
+  assert.ok(Math.abs(traceMat - traceEig) < 1e-6, 'Cyclic Jacobi should preserve matrix trace');
 });
 
 test('CSV parsing and cleaning handle missing values', () => {
@@ -39,6 +65,66 @@ test('CSV parsing and cleaning handle missing values', () => {
 
   const cleanedDrop = cleanTable(table, 'drop');
   assert.equal(cleanedDrop.rows.length, 1);
+});
+
+test('PCA rejects invalid confidence values and handles zero-variance baseline sensors safely', () => {
+  const rows = [];
+  for (let i = 0; i < 60; i++) {
+    const isFault = i >= 40;
+    rows.push({
+      t: i,
+      s1: (i % 5) * 0.4 + 10 + (isFault ? 5 : 0),
+      s2: (i % 7) * 0.3 + 20,
+      const_sensor: isFault ? 500 : 100, // zero variance during baseline
+      fault_label: isFault ? 'FaultA' : 'Normal',
+    });
+  }
+  store.putDataset('pca_edge.csv', { columns: ['t', 's1', 's2', 'const_sensor', 'fault_label'], rows }, 'pca_edge_v1');
+
+  assert.throws(
+    () =>
+      fitPcaMonitoring({
+        dataset_id: 'pca_edge_v1',
+        feature_columns: ['s1', 's2', 'const_sensor'],
+        label_column: 'fault_label',
+        normal_label: 'Normal',
+        confidence: 99,
+      }),
+    /confidence/i
+  );
+
+  assert.throws(
+    () =>
+      fitPcaMonitoring({
+        dataset_id: 'pca_edge_v1',
+        feature_columns: ['s1', 's2'],
+        confidence: 0,
+      }),
+    /confidence/i
+  );
+
+  const pca = fitPcaMonitoring({
+    dataset_id: 'pca_edge_v1',
+    feature_columns: ['s1', 's2', 'const_sensor'],
+    label_column: 'fault_label',
+    normal_label: 'Normal',
+    confidence: 0.99,
+  });
+  // Zero-variance baseline sensor jumping by +400 must NOT explode SPE to 160000
+  const maxSpe = Math.max(...pca.spe_values);
+  assert.ok(maxSpe < 1000, `Expected zero-variance baseline sensor not to explode SPE, got ${maxSpe}`);
+
+  // Invalid test_size rejected in supervised FDD
+  assert.throws(
+    () =>
+      trainSupervisedFdd({
+        dataset_id: 'pca_edge_v1',
+        feature_columns: ['s1', 's2'],
+        label_column: 'fault_label',
+        test_size: 0.9,
+      }),
+    /test_size/i
+  );
 });
 
 test('sample CSTR dataset loads and runs PCA + contributions + supervised FDD + noise stress test', () => {

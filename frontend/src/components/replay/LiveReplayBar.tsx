@@ -11,6 +11,7 @@ import { api } from '../../api/client';
 import { computeLiveOverlays, useWorkbenchStore } from '../../store/useWorkbenchStore';
 
 export const LiveReplayBar: React.FC = () => {
+  const dataset = useWorkbenchStore((s) => s.dataset);
   const replayRows = useWorkbenchStore((s) => s.replayRows);
   const replayIndex = useWorkbenchStore((s) => s.replayIndex);
   const setReplayIndex = useWorkbenchStore((s) => s.setReplayIndex);
@@ -46,14 +47,17 @@ export const LiveReplayBar: React.FC = () => {
   useEffect(() => {
     if (!pcaResult || isPlaying) return;
     let cancelled = false;
-    api
-      .getPCAContributions(pcaResult.model_id, replayIndex)
-      .then((c) => {
-        if (!cancelled) setPcaContribution(c);
-      })
-      .catch(() => {});
+    const timer = window.setTimeout(() => {
+      api
+        .getPCAContributions(pcaResult.model_id, replayIndex)
+        .then((c) => {
+          if (!cancelled) setPcaContribution(c);
+        })
+        .catch(() => {});
+    }, 150);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [pcaResult, replayIndex, isPlaying, setPcaContribution]);
 
@@ -84,8 +88,16 @@ export const LiveReplayBar: React.FC = () => {
   const actualFault = typeof row.fault_label === 'string' ? row.fault_label : '—';
   const mlFault = supervisedResult?.predictions[replayIndex];
   const mlConf = supervisedResult?.prediction_confidence[replayIndex];
-  const isFaulted =
-    (mlFault && mlFault !== 'Normal') || (!mlFault && actualFault !== 'Normal' && actualFault !== '—');
+  const isNormalLabel = (lbl: string | undefined) => !lbl || lbl === 'Normal' || lbl === '0' || lbl === '—';
+  const isFaulted = mlFault ? !isNormalLabel(mlFault) : !isNormalLabel(actualFault);
+  const isTruncated = Boolean(dataset && dataset.rows > replayRows.length);
+
+  const handleTogglePlay = () => {
+    if (!isPlaying && replayIndex >= replayRows.length - 1) {
+      setReplayIndex(0);
+    }
+    setIsPlaying(!isPlaying);
+  };
 
   return (
     <div className="border-t border-piw-border bg-piw-surface text-xs">
@@ -104,6 +116,14 @@ export const LiveReplayBar: React.FC = () => {
           <span className="font-mono tabular-nums text-[11px] text-piw-inkSecondary whitespace-nowrap">
             t = {String(timestampVal)} min · Row {replayIndex.toLocaleString()} / {(replayRows.length - 1).toLocaleString()}
           </span>
+          {isTruncated && dataset && (
+            <span
+              className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-medium text-amber-900 whitespace-nowrap"
+              title="Live replay buffers up to the first 5,000 rows; backend models still run on the full dataset"
+            >
+              First {replayRows.length.toLocaleString()} of {dataset.rows.toLocaleString()} rows
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-3 font-mono tabular-nums text-[11px] whitespace-nowrap shrink-0">
@@ -140,7 +160,7 @@ export const LiveReplayBar: React.FC = () => {
               <SkipBack className="h-3.5 w-3.5" />
             </button>
             <button
-              onClick={() => setIsPlaying(!isPlaying)}
+              onClick={handleTogglePlay}
               className="inline-flex items-center gap-1.5 rounded-md bg-piw-accent px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover whitespace-nowrap shrink-0"
             >
               {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}

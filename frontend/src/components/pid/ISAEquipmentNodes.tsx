@@ -93,13 +93,31 @@ const AlarmBadge: React.FC<{ overlay?: LiveNodeOverlay }> = ({ overlay }) => {
   return null;
 };
 
+function splitTagId(tagId: string): [string, string] {
+  const idx = tagId.indexOf('-');
+  if (idx === -1) return [tagId, ''];
+  return [tagId.slice(0, idx), tagId.slice(idx + 1)];
+}
+
 const PortHandles: React.FC = () => (
   <>
     <Handle type="target" position={Position.Left} id="left" className="!h-2.5 !w-2.5 !border-2 !border-white !bg-[#0369a1]" />
     <Handle type="source" position={Position.Right} id="right" className="!h-2.5 !w-2.5 !border-2 !border-white !bg-[#0369a1]" />
     <Handle type="source" position={Position.Top} id="top" className="!h-2 !w-2 !border !border-white !bg-[#b45309]" />
-    <Handle type="target" position={Position.Bottom} id="bottom" className="!h-2 !w-2 !border !border-white !bg-[#b45309]" />
-    <Handle type="source" position={Position.Bottom} id="bottom" className="!h-2 !w-2 !border !border-white !bg-[#b45309]" />
+    <Handle
+      type="target"
+      position={Position.Bottom}
+      id="bottom"
+      style={{ left: '38%' }}
+      className="!h-2 !w-2 !border !border-white !bg-[#0369a1]"
+    />
+    <Handle
+      type="source"
+      position={Position.Bottom}
+      id="bottom-out"
+      style={{ left: '62%' }}
+      className="!h-2 !w-2 !border !border-white !bg-[#b45309]"
+    />
   </>
 );
 
@@ -298,7 +316,7 @@ export const SensorBubbleNode: React.FC<NodeProps<PIDNode>> = ({ id, data, selec
     Boolean(selected)
   );
 
-  const [prefix, num] = data.tagId.includes('-') ? data.tagId.split('-', 2) : [data.tagId, ''];
+  const [prefix, num] = splitTagId(data.tagId);
   const heatPct = Math.round((overlay?.pcaHeat ?? 0) * 100);
 
   return (
@@ -309,7 +327,7 @@ export const SensorBubbleNode: React.FC<NodeProps<PIDNode>> = ({ id, data, selec
         className={`flex h-[62px] w-[62px] flex-col items-center justify-center rounded-full border-2 shadow-card transition-colors ${ring} ${pulseClass}`}
         style={{
           backgroundColor: fill,
-          borderColor: isCritical ? '#B91C1C' : isWarning ? '#B45309' : stroke,
+          borderColor: isCritical ? '#B91C1C' : isWarning ? '#B45309' : selected ? '#1D4ED8' : stroke,
         }}
       >
         <span className={`font-mono text-[11px] font-semibold leading-none ${isBlueprint ? 'text-slate-900' : 'text-slate-100'}`}>
@@ -333,7 +351,7 @@ export const SensorBubbleNode: React.FC<NodeProps<PIDNode>> = ({ id, data, selec
                   : 'border-slate-700 bg-slate-800 text-sky-300'
           }`}
         >
-          {overlay.value.toFixed(overlay.value < 10 ? 3 : 1)} {overlay.units}
+          {overlay.value.toFixed(Math.abs(overlay.value) < 10 ? 3 : 1)} {overlay.units}
         </div>
       ) : (
         <div className={`mt-0.5 text-[10px] font-medium ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>
@@ -358,7 +376,7 @@ export const ControllerNode: React.FC<NodeProps<PIDNode>> = ({ id, data, selecte
     Boolean(selected)
   );
 
-  const [prefix, num] = data.tagId.includes('-') ? data.tagId.split('-', 2) : [data.tagId, ''];
+  const [prefix, num] = splitTagId(data.tagId);
 
   return (
     <div className="relative flex flex-col items-center">
@@ -368,7 +386,7 @@ export const ControllerNode: React.FC<NodeProps<PIDNode>> = ({ id, data, selecte
         className={`flex h-[62px] w-[62px] items-center justify-center rounded-md border-2 shadow-card transition-colors ${ring} ${pulseClass}`}
         style={{
           backgroundColor: fill,
-          borderColor: isCritical ? '#B91C1C' : isWarning ? '#B45309' : stroke,
+          borderColor: isCritical ? '#B91C1C' : isWarning ? '#B45309' : selected ? '#1D4ED8' : stroke,
         }}
       >
         <div

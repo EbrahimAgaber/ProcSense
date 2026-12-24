@@ -196,3 +196,138 @@ test('Phase 3 endpoints execute cleanly on real CSTR historian dataset', () => {
   assert.ok(reg.r_squared > 0.3, `Expected meaningful R^2 for AT-101, got ${reg.r_squared}`);
   assert.equal(reg.correlation_matrix.length, 7);
 });
+
+test('Anderson-Darling handles large bimodal non-normal data (n=2000) without p-value overflow', () => {
+  const rng = new SeededRandom(55);
+  const bimodal: number[] = [];
+  for (let i = 0; i < 1000; i++) bimodal.push(10 + rng.normal(0, 0.5));
+  for (let i = 0; i < 1000; i++) bimodal.push(30 + rng.normal(0, 0.5));
+
+  const cap = computeCapability({
+    column: 'BIMODAL',
+    values: bimodal,
+    lsl: 0,
+    usl: 40,
+  });
+  assert.ok(cap.ad_pvalue < 0.01, `Expected p < 0.01 for large bimodal data, got ${cap.ad_pvalue}`);
+  assert.equal(cap.is_normal, false);
+});
+
+test('Capability handles n=150000 without call-stack overflow and rejects zero-variance series', () => {
+  const rng = new SeededRandom(17);
+  const large = new Array<number>(150000);
+  for (let i = 0; i < large.length; i++) {
+    large[i] = 50 + rng.normal(0, 1);
+  }
+  const cap = computeCapability({
+    column: 'LARGE_TAG',
+    values: large,
+    lsl: 44,
+    usl: 56,
+    target: 50,
+  });
+  assert.equal(cap.n, 150000);
+  assert.ok(Number.isFinite(cap.cp) && cap.cp > 1.5);
+  assert.ok(cap.min < 48 && cap.max > 52);
+
+  assert.throws(
+    () =>
+      computeCapability({
+        column: 'CONST_TAG',
+        values: new Array<number>(50).fill(42),
+        lsl: 40,
+        usl: 45,
+      }),
+    /zero variance/i
+  );
+});
+
+test('Nelson Rules 2 & 3 flag all subsequent points beyond 9/6 and secondary chart OOC is counted', () => {
+  // Rule 2: 12 consecutive points above CL -> indices 8, 9, 10, 11 must all be flagged
+  const runVals = Array.from({ length: 12 }, () => 101);
+  const runTs = Array.from({ length: 12 }, (_, i) => i);
+  const spcRun = computeSpcChart({
+    column: 'RUN',
+    values: [99, 101, 99, 101, ...runVals],
+    timestamps: Array.from({ length: 16 }, (_, i) => i),
+    rowIndices: Array.from({ length: 16 }, (_, i) => i),
+    baselineMask: [true, true, true, true, ...new Array(12).fill(false)],
+    chartType: 'imr',
+  });
+  const rule2Indices = spcRun.violations
+    .filter((v) => v.rule.includes('Rule 2'))
+    .map((v) => v.index);
+  assert.ok(rule2Indices.length >= 4, `Expected >= 4 Rule 2 violations for 12-point run, got ${rule2Indices.length}`);
+
+  // Rule 3: 8 consecutive strictly increasing points -> indices 5, 6, 7 (3 points) must be flagged
+  const trendVals = [100, 100.1, 100.2, 100.3, 100.4, 100.5, 100.6, 100.7];
+  const spcTrend = computeSpcChart({
+    column: 'TREND',
+    values: [100, 102, 98, 100, ...trendVals],
+    timestamps: Array.from({ length: 12 }, (_, i) => i),
+    rowIndices: Array.from({ length: 12 }, (_, i) => i),
+    baselineMask: [true, true, true, true, ...new Array(8).fill(false)],
+    chartType: 'imr',
+  });
+  const rule3Count = spcTrend.violations.filter((v) => v.rule.includes('Rule 3')).length;
+  assert.ok(rule3Count >= 3, `Expected >= 3 Rule 3 violations for 8-point trend, got ${rule3Count}`);
+  void runTs;
+
+  // Secondary chart OOC (MR spike within I-chart 3-sigma limits)
+  // Baseline alternates 100.0, 100.1 -> MR_bar = 0.1, sigma_w = 0.0886, UCL_I = 100.316, UCL_MR = 0.3267
+  // Jump from 99.85 to 100.25 has MR = 0.40 > UCL_MR (0.3267) while both points are within I-chart limits [99.78, 100.32]
+  const mrVals = [
+    100.0, 100.1, 100.0, 100.1, 100.0, 100.1, 100.0, 100.1,
+    99.85, 100.25, 100.05, 100.05,
+  ];
+  const mrSpc = computeSpcChart({
+    column: 'MR_SPIKE',
+    values: mrVals,
+    timestamps: mrVals.map((_, i) => i),
+    rowIndices: mrVals.map((_, i) => i),
+    baselineMask: mrVals.map((_, i) => i < 8),
+    chartType: 'imr',
+  });
+  assert.ok(mrSpc.secondary_chart!.ooc_mask.some(Boolean), 'Expected MR secondary chart OOC');
+  assert.ok(mrSpc.ooc_count >= 1, `Expected secondary MR OOC counted in ooc_count, got ${mrSpc.ooc_count}`);
+  assert.ok(mrSpc.violations.some((v) => v.rule.includes('MR Chart')), 'Expected MR violation entry');
+});
+
+test('Perfect-fit regression reports significant F/t p-values and rejects constant predictors', () => {
+  const X: number[][] = [];
+  const y: number[] = [];
+  const rowIndices: number[] = [];
+  for (let i = 0; i < 30; i++) {
+    const x1 = i + 1;
+    const x2 = (i % 5) - 2;
+    X.push([x1, x2]);
+    y.push(5 + 2 * x1 - 3 * x2); // exact noiseless linear fit
+    rowIndices.push(i);
+  }
+  const reg = computeRegression({
+    responseName: 'Y_EXACT',
+    predictorNames: ['X1', 'X2'],
+    y,
+    X,
+    rowIndices,
+  });
+  assert.equal(reg.r_squared, 1);
+  assert.ok(reg.f_stat > 1000, `Expected high F-stat for perfect fit, got ${reg.f_stat}`);
+  assert.equal(reg.f_pvalue, 0);
+  assert.equal(reg.coefficients[1].significant, true);
+  assert.equal(reg.coefficients[1].p_value, 0);
+  assert.equal(reg.coefficients[2].significant, true);
+
+  // Constant predictor must be rejected cleanly
+  assert.throws(
+    () =>
+      computeRegression({
+        responseName: 'Y_EXACT',
+        predictorNames: ['X1', 'CONST'],
+        y,
+        X: X.map(([x1]) => [x1, 7]),
+        rowIndices,
+      }),
+    /constant/i
+  );
+});

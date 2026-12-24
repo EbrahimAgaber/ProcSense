@@ -71,9 +71,17 @@ function calcSampleStd(arr: number[], meanVal?: number): number {
   return Math.sqrt(ss / (arr.length - 1));
 }
 
-function calcMeanMovingRange(arr: number[]): number {
+function calcMeanMovingRange(arr: number[], indices?: number[]): number {
   if (arr.length <= 1) return 0;
   let sum = 0;
+  let count = 0;
+  for (let i = 1; i < arr.length; i++) {
+    if (!indices || indices[i] === indices[i - 1] + 1) {
+      sum += Math.abs(arr[i] - arr[i - 1]);
+      count++;
+    }
+  }
+  if (count > 0) return sum / count;
   for (let i = 1; i < arr.length; i++) {
     sum += Math.abs(arr[i] - arr[i - 1]);
   }
@@ -123,7 +131,7 @@ export function evaluateControlRules(
       });
     }
 
-    // Rule 2: 9 consecutive points on same side of center line
+    // Rule 2: 9 or more consecutive points on same side of center line
     if (v > cl) {
       aboveRun += 1;
       belowRun = 0;
@@ -134,7 +142,7 @@ export function evaluateControlRules(
       aboveRun = 0;
       belowRun = 0;
     }
-    if (aboveRun === 9 || belowRun === 9) {
+    if (aboveRun >= 9 || belowRun >= 9) {
       oocMask[i] = true;
       violations.push({
         index: i,
@@ -143,14 +151,14 @@ export function evaluateControlRules(
         value: roundTo(v, 4),
         rule: 'Rule 2 (Run)',
         description:
-          aboveRun === 9
-            ? '9 consecutive points above centerline (mean shift)'
-            : '9 consecutive points below centerline (mean shift)',
+          aboveRun >= 9
+            ? `${aboveRun} consecutive points above centerline (mean shift)`
+            : `${belowRun} consecutive points below centerline (mean shift)`,
         severity: 'warn',
       });
     }
 
-    // Rule 3: 6 consecutive points steadily increasing or decreasing
+    // Rule 3: 6 or more consecutive points steadily increasing or decreasing
     if (i > 0) {
       if (v > values[i - 1]) {
         incRun += 1;
@@ -162,7 +170,7 @@ export function evaluateControlRules(
         incRun = 1;
         decRun = 1;
       }
-      if (incRun === 6 || decRun === 6) {
+      if (incRun >= 6 || decRun >= 6) {
         oocMask[i] = true;
         violations.push({
           index: i,
@@ -171,9 +179,9 @@ export function evaluateControlRules(
           value: roundTo(v, 4),
           rule: 'Rule 3 (Trend)',
           description:
-            incRun === 6
-              ? '6 consecutive points steadily increasing (drift)'
-              : '6 consecutive points steadily decreasing (drift)',
+            incRun >= 6
+              ? `${incRun} consecutive points steadily increasing (drift)`
+              : `${decRun} consecutive points steadily decreasing (drift)`,
           severity: 'warn',
         });
       }
@@ -239,15 +247,23 @@ export function computeSpcChart(params: {
     throw new Error(`Column '${column}' requires at least 4 valid numeric samples for SPC.`);
   }
 
-  const baselineVals =
-    baselineMask && baselineMask.some(Boolean)
-      ? values.filter((_, i) => baselineMask[i])
-      : values;
-  const effectiveBaseline = baselineVals.length >= 4 ? baselineVals : values;
+  const baselineVals: number[] = [];
+  const baselineRowIndices: number[] = [];
+  if (baselineMask && baselineMask.some(Boolean)) {
+    for (let i = 0; i < values.length; i++) {
+      if (baselineMask[i]) {
+        baselineVals.push(values[i]);
+        baselineRowIndices.push(rowIndices[i]);
+      }
+    }
+  }
+  const useFilteredBaseline = baselineVals.length >= 4;
+  const effectiveBaseline = useFilteredBaseline ? baselineVals : values;
+  const effectiveBaselineIndices = useFilteredBaseline ? baselineRowIndices : rowIndices;
 
   const mean = calcMean(effectiveBaseline);
   const sigmaOverall = calcSampleStd(effectiveBaseline, mean);
-  const mrBarBaseline = calcMeanMovingRange(effectiveBaseline);
+  const mrBarBaseline = calcMeanMovingRange(effectiveBaseline, effectiveBaselineIndices);
   const sigmaWithin = Math.max(mrBarBaseline / D2_INDIVIDUALS, 1e-9);
 
   if (chartType === 'imr') {
@@ -266,16 +282,32 @@ export function computeSpcChart(params: {
     const mrRowIndices: number[] = [];
     const mrUcl = D4_INDIVIDUALS * mrBarBaseline;
     const mrOoc: boolean[] = [];
+    const combinedOoc = oocMask.slice();
 
     for (let i = 1; i < values.length; i++) {
+      if (rowIndices[i] !== rowIndices[i - 1] + 1) continue;
       const mr = Math.abs(values[i] - values[i - 1]);
+      const isMrOoc = mr > mrUcl;
       mrValues.push(roundTo(mr, 5));
       mrX.push(timestamps[i]);
       mrRowIndices.push(rowIndices[i]);
-      mrOoc.push(mr > mrUcl);
+      mrOoc.push(isMrOoc);
+      if (isMrOoc) {
+        combinedOoc[i] = true;
+        violations.push({
+          index: i,
+          row_index: rowIndices[i],
+          timestamp: timestamps[i],
+          value: roundTo(mr, 4),
+          rule: 'MR Chart (UCL)',
+          description: 'Moving range exceeded upper control limit (dispersion spike)',
+          severity: 'crit',
+        });
+      }
     }
 
-    const oocCount = oocMask.filter(Boolean).length;
+    violations.sort((a, b) => a.index - b.index);
+    const oocCount = combinedOoc.filter(Boolean).length;
     return {
       column,
       chart_type: 'imr',
@@ -330,15 +362,26 @@ export function computeSpcChart(params: {
       const start = g * k;
       const slice = values.slice(start, start + k);
       const gm = calcMean(slice);
-      const gr = Math.max(...slice) - Math.min(...slice);
+      let sMin = slice[0];
+      let sMax = slice[0];
+      for (let j = 1; j < slice.length; j++) {
+        if (slice[j] < sMin) sMin = slice[j];
+        if (slice[j] > sMax) sMax = slice[j];
+      }
+      const gr = sMax - sMin;
       xbars.push(gm);
       ranges.push(gr);
       groupX.push(timestamps[start]);
       groupRowIndices.push(rowIndices[start]);
       if (baselineMask) {
-        let baseVotes = 0;
-        for (let j = start; j < start + k; j++) if (baselineMask[j]) baseVotes++;
-        groupIsBaseline.push(baseVotes >= Math.ceil(k / 2));
+        let allBase = true;
+        for (let j = start; j < start + k; j++) {
+          if (!baselineMask[j]) {
+            allBase = false;
+            break;
+          }
+        }
+        groupIsBaseline.push(allBase);
       } else {
         groupIsBaseline.push(true);
       }
@@ -367,7 +410,26 @@ export function computeSpcChart(params: {
       sigmaXbar
     );
     const rOoc = ranges.map((r) => r > rUcl || r < rLcl);
-    const oocCount = oocMask.filter(Boolean).length;
+    const combinedOoc = oocMask.slice();
+    for (let g = 0; g < nGroups; g++) {
+      if (rOoc[g]) {
+        combinedOoc[g] = true;
+        violations.push({
+          index: g,
+          row_index: groupRowIndices[g],
+          timestamp: groupX[g],
+          value: roundTo(ranges[g], 4),
+          rule: 'R Chart (Range)',
+          description:
+            ranges[g] > rUcl
+              ? 'Subgroup range exceeded upper control limit (dispersion spike)'
+              : 'Subgroup range fell below lower control limit',
+          severity: 'crit',
+        });
+      }
+    }
+    violations.sort((a, b) => a.index - b.index);
+    const oocCount = combinedOoc.filter(Boolean).length;
 
     return {
       column,
@@ -539,7 +601,7 @@ export function andersonDarlingNormality(values: number[]): {
 } {
   const n = values.length;
   if (n < 5) return { statistic: 0, pValue: 1 };
-  const sorted = [...values].sort((a, b) => a - b);
+  const sorted = values.slice().sort((a, b) => a - b);
   const mean = calcMean(sorted);
   const std = calcSampleStd(sorted, mean);
   if (std <= 1e-12) return { statistic: 99, pValue: 0 };
@@ -556,7 +618,9 @@ export function andersonDarlingNormality(values: number[]): {
   const a2Star = a2 * (1 + 0.75 / n + 2.25 / (n * n));
 
   let p: number;
-  if (a2Star >= 0.6) {
+  if (a2Star > 13) {
+    p = 0;
+  } else if (a2Star >= 0.6) {
     p = Math.exp(1.2937 - 5.709 * a2Star + 0.0186 * a2Star * a2Star);
   } else if (a2Star >= 0.34) {
     p = Math.exp(0.9177 - 4.279 * a2Star - 1.38 * a2Star * a2Star);
@@ -580,8 +644,9 @@ export function computeCapability(params: {
   lsl: number;
   usl: number;
   target?: number | null;
+  rowIndices?: number[];
 }): CapabilityResponse {
-  const { column, values, lsl, usl } = params;
+  const { column, values, lsl, usl, rowIndices } = params;
   if (values.length < 5) {
     throw new Error(`Column '${column}' requires at least 5 numeric observations for capability.`);
   }
@@ -596,9 +661,16 @@ export function computeCapability(params: {
 
   const n = values.length;
   const mean = calcMean(values);
-  const stdOverall = Math.max(calcSampleStd(values, mean), 1e-12);
-  const mrBar = calcMeanMovingRange(values);
-  const stdWithin = Math.max(mrBar / D2_INDIVIDUALS, 1e-12);
+  const rawStdOverall = calcSampleStd(values, mean);
+  if (rawStdOverall <= 1e-12) {
+    throw new Error(
+      `Column '${column}' has zero variance (constant values); process capability indices cannot be computed.`
+    );
+  }
+  const stdOverall = rawStdOverall;
+  const mrBar = calcMeanMovingRange(values, rowIndices);
+  const rawStdWithin = mrBar / D2_INDIVIDUALS;
+  const stdWithin = rawStdWithin <= 1e-12 ? stdOverall : rawStdWithin;
 
   const cp = (usl - lsl) / (6 * stdWithin);
   const cpu = (usl - mean) / (3 * stdWithin);
@@ -623,8 +695,12 @@ export function computeCapability(params: {
 
   const ad = andersonDarlingNormality(values);
 
-  const minVal = Math.min(...values);
-  const maxVal = Math.max(...values);
+  let minVal = values[0];
+  let maxVal = values[0];
+  for (let i = 1; i < n; i++) {
+    if (values[i] < minVal) minVal = values[i];
+    if (values[i] > maxVal) maxVal = values[i];
+  }
   const loX = Math.min(minVal, lsl) - 0.5 * stdOverall;
   const hiX = Math.max(maxVal, usl) + 0.5 * stdOverall;
   const nCurve = 90;
@@ -643,7 +719,7 @@ export function computeCapability(params: {
   }
 
   // Q-Q Normal Probability coordinates (downsample smoothly to <= 250 points for snappy rendering)
-  const sorted = [...values].sort((a, b) => a - b);
+  const sorted = values.slice().sort((a, b) => a - b);
   const qqCount = Math.min(n, 250);
   const qqTheoretical: number[] = [];
   const qqObserved: number[] = [];
@@ -734,6 +810,16 @@ export function computeRegression(params: {
     throw new Error(`Not enough valid observations (${n}) for ${k} predictors.`);
   }
 
+  // Reject constant (zero-variance) predictors before inverting XtX
+  const predCols: number[][] = Array.from({ length: k }, (_, j) => X.map((row) => row[j]));
+  for (let j = 0; j < k; j++) {
+    if (calcSampleStd(predCols[j]) <= 1e-12) {
+      throw new Error(
+        `Predictor column '${predictorNames[j]}' is constant (zero variance) and cannot be used in regression.`
+      );
+    }
+  }
+
   // Design matrix Z = [1, x_1, ..., x_k] (n x p)
   const XtX: number[][] = Array.from({ length: p }, () => new Array<number>(p).fill(0));
   const Xty: number[] = new Array<number>(p).fill(0);
@@ -787,22 +873,26 @@ export function computeRegression(params: {
   const rmse = Math.sqrt(Math.max(0, msErr));
   const r2 = sst > 1e-12 ? Math.max(0, Math.min(1, 1 - sse / sst)) : 0;
   const adjR2 = 1 - ((1 - r2) * (n - 1)) / dfErr;
-  const fStat = msErr > 1e-12 ? msReg / msErr : 0;
-  const fPval = fUpperPValue(fStat, dfReg, dfErr);
+  const isPerfectFit = msErr <= 1e-12 && msReg > 1e-12;
+  const fStat = msErr > 1e-12 ? msReg / msErr : isPerfectFit ? 1e6 : 0;
+  const fPval = isPerfectFit ? 0 : fUpperPValue(fStat, dfReg, dfErr);
   const tCrit = tCritical(0.05, dfErr);
 
   // Predictor correlation matrix for VIF = diag(R_xx^{-1})
-  const predCols: number[][] = Array.from({ length: k }, (_, j) => X.map((row) => row[j]));
   let vifs: (number | null)[] = new Array(k).fill(1);
   if (k >= 2) {
     const rMat: number[][] = Array.from({ length: k }, (_, a) =>
       Array.from({ length: k }, (__, b) => (a === b ? 1 : pearsonCorr(predCols[a], predCols[b])))
     );
-    const rInv = invertMatrix(rMat);
-    vifs = Array.from({ length: k }, (_, j) => {
-      const val = rInv[j][j];
-      return Number.isFinite(val) && val > 0 ? roundTo(Math.min(val, 9999), 2) : null;
-    });
+    try {
+      const rInv = invertMatrix(rMat);
+      vifs = Array.from({ length: k }, (_, j) => {
+        const val = rInv[j][j];
+        return Number.isFinite(val) && val > 0 ? roundTo(Math.min(val, 9999), 2) : null;
+      });
+    } catch {
+      vifs = new Array(k).fill(null);
+    }
   }
 
   const terms = ['Intercept', ...predictorNames];
@@ -810,8 +900,18 @@ export function computeRegression(params: {
     const est = beta[idx];
     const variance = Math.max(0, msErr * XtXInv[idx][idx]);
     const se = Math.sqrt(variance);
-    const tStat = se > 1e-12 ? est / se : 0;
-    const pVal = tTwoTailedPValue(tStat, dfErr);
+    let tStat: number;
+    let pVal: number;
+    if (se > 1e-12) {
+      tStat = est / se;
+      pVal = tTwoTailedPValue(tStat, dfErr);
+    } else if (Math.abs(est) > 1e-12) {
+      tStat = Math.sign(est) * 1e6;
+      pVal = 0;
+    } else {
+      tStat = 0;
+      pVal = 1;
+    }
     return {
       term,
       estimate: roundTo(est, 5),
@@ -968,12 +1068,16 @@ export function runCapabilityAnalysis(req: CapabilityRequest): CapabilityRespons
   const normalOnly = req.normal_only ?? false;
 
   const values: number[] = [];
+  const rowIndices: number[] = [];
   for (let i = 0; i < rows.length; i++) {
     if (normalOnly && labelCol && String(rows[i][labelCol] ?? '') !== normalLabel) {
       continue;
     }
     const v = parseNumeric(rows[i][req.column]);
-    if (!Number.isNaN(v)) values.push(v);
+    if (!Number.isNaN(v)) {
+      values.push(v);
+      rowIndices.push(i);
+    }
   }
 
   return computeCapability({
@@ -982,6 +1086,7 @@ export function runCapabilityAnalysis(req: CapabilityRequest): CapabilityRespons
     lsl: Number(req.lsl),
     usl: Number(req.usl),
     target: req.target,
+    rowIndices,
   });
 }
 
@@ -991,8 +1096,12 @@ export function runRegressionAnalysis(req: RegressionRequest): RegressionRespons
   if (!columns.includes(req.response_column)) {
     throw new Error(`Response column '${req.response_column}' not found in dataset.`);
   }
-  const preds = (req.predictor_columns ?? []).filter(
-    (c) => c !== req.response_column && columns.includes(c)
+  const preds = Array.from(
+    new Set(
+      (req.predictor_columns ?? []).filter(
+        (c) => c !== req.response_column && columns.includes(c)
+      )
+    )
   );
   if (preds.length === 0) {
     throw new Error('Select at least 1 valid predictor column.');

@@ -70,9 +70,10 @@ export function quantileSorted(sorted: number[], q: number): number {
  * Acklam's inverse normal CDF approximation (accuracy < 1.15e-9).
  */
 export function normInv(p: number): number {
-  if (p <= 0) return -Infinity;
-  if (p >= 1) return Infinity;
-  if (p === 0.5) return 0;
+  if (!Number.isFinite(p)) return 0;
+  const clamped = Math.max(1e-12, Math.min(1 - 1e-12, p));
+  if (clamped === 0.5) return 0;
+  p = clamped;
 
   const a1 = -3.969683028665376e1;
   const a2 = 2.209460984245205e2;
@@ -192,14 +193,16 @@ function regIncompleteBeta(x: number, a: number, b: number): number {
 }
 
 function regIncompleteBetaInv(p: number, a: number, b: number): number {
-  if (p <= 0) return 0;
-  if (p >= 1) return 1;
+  if (!Number.isFinite(p) || !Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) {
+    return 0.5;
+  }
+  const clamped = Math.max(1e-12, Math.min(1 - 1e-12, p));
   let lo = 0;
   let hi = 1;
   for (let i = 0; i < 80; i++) {
     const mid = 0.5 * (lo + hi);
     const val = regIncompleteBeta(mid, a, b);
-    if (val < p) lo = mid;
+    if (val < clamped) lo = mid;
     else hi = mid;
     if (hi - lo < 1e-11) break;
   }
@@ -210,13 +213,16 @@ function regIncompleteBetaInv(p: number, a: number, b: number): number {
  * Inverse CDF (quantile) of the F-distribution F(d1, d2).
  */
 export function fInv(p: number, d1: number, d2: number): number {
-  const x = regIncompleteBetaInv(p, d1 / 2, d2 / 2);
-  if (x >= 1) return Infinity;
+  if (!Number.isFinite(p) || !Number.isFinite(d1) || !Number.isFinite(d2) || d1 <= 0 || d2 <= 0) {
+    return 0;
+  }
+  const clampedP = Math.max(1e-12, Math.min(1 - 1e-12, p));
+  const x = Math.max(1e-12, Math.min(1 - 1e-12, regIncompleteBetaInv(clampedP, d1 / 2, d2 / 2)));
   return (d2 * x) / (d1 * (1 - x));
 }
 
 /**
- * Exact symmetric matrix eigendecomposition using cyclic Jacobi rotations.
+ * Exact symmetric matrix eigendecomposition using cyclic Jacobi rotations (O(p^3)).
  * Returns eigenvalues sorted descending and corresponding row-major eigenvectors (k x p).
  */
 export function jacobiEigenSymmetric(matrix: number[][]): {
@@ -224,57 +230,61 @@ export function jacobiEigenSymmetric(matrix: number[][]): {
   eigenvectors: number[][];
 } {
   const n = matrix.length;
+  if (n === 0) return { eigenvalues: [], eigenvectors: [] };
   const A = matrix.map((row) => row.slice());
   const V: number[][] = Array.from({ length: n }, (_, i) =>
     Array.from({ length: n }, (_, j) => (i === j ? 1 : 0))
   );
 
-  const maxSweeps = Math.max(60, n * n * 5);
-  for (let iter = 0; iter < maxSweeps; iter++) {
+  const maxSweeps = 60;
+  for (let sweep = 0; sweep < maxSweeps; sweep++) {
     let maxOff = 0;
-    let p = 0;
-    let q = 1;
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < n - 1; i++) {
       for (let j = i + 1; j < n; j++) {
         const absVal = Math.abs(A[i][j]);
-        if (absVal > maxOff) {
-          maxOff = absVal;
-          p = i;
-          q = j;
-        }
+        if (absVal > maxOff) maxOff = absVal;
       }
     }
     if (maxOff < 1e-13) break;
 
-    const app = A[p][p];
-    const aqq = A[q][q];
-    const apq = A[p][q];
-    const tau = (aqq - app) / (2 * apq);
-    const t = tau >= 0 ? 1 / (tau + Math.sqrt(1 + tau * tau)) : -1 / (-tau + Math.sqrt(1 + tau * tau));
-    const c = 1 / Math.sqrt(1 + t * t);
-    const s = t * c;
+    for (let p = 0; p < n - 1; p++) {
+      for (let q = p + 1; q < n; q++) {
+        const apq = A[p][q];
+        if (Math.abs(apq) <= 1e-15) continue;
 
-    A[p][p] = app - t * apq;
-    A[q][q] = aqq + t * apq;
-    A[p][q] = 0;
-    A[q][p] = 0;
+        const app = A[p][p];
+        const aqq = A[q][q];
+        const tau = (aqq - app) / (2 * apq);
+        const t =
+          tau >= 0
+            ? 1 / (tau + Math.sqrt(1 + tau * tau))
+            : -1 / (-tau + Math.sqrt(1 + tau * tau));
+        const c = 1 / Math.sqrt(1 + t * t);
+        const s = t * c;
 
-    for (let r = 0; r < n; r++) {
-      if (r !== p && r !== q) {
-        const arp = A[r][p];
-        const arq = A[r][q];
-        A[r][p] = c * arp - s * arq;
-        A[p][r] = A[r][p];
-        A[r][q] = s * arp + c * arq;
-        A[q][r] = A[r][q];
+        A[p][p] = app - t * apq;
+        A[q][q] = aqq + t * apq;
+        A[p][q] = 0;
+        A[q][p] = 0;
+
+        for (let r = 0; r < n; r++) {
+          if (r !== p && r !== q) {
+            const arp = A[r][p];
+            const arq = A[r][q];
+            A[r][p] = c * arp - s * arq;
+            A[p][r] = A[r][p];
+            A[r][q] = s * arp + c * arq;
+            A[q][r] = A[r][q];
+          }
+        }
+
+        for (let r = 0; r < n; r++) {
+          const vrp = V[r][p];
+          const vrq = V[r][q];
+          V[r][p] = c * vrp - s * vrq;
+          V[r][q] = s * vrp + c * vrq;
+        }
       }
-    }
-
-    for (let r = 0; r < n; r++) {
-      const vrp = V[r][p];
-      const vrq = V[r][q];
-      V[r][p] = c * vrp - s * vrq;
-      V[r][q] = s * vrp + c * vrq;
     }
   }
 
@@ -324,9 +334,9 @@ export function tTwoTailedPValue(tStat: number, df: number): number {
  * Two-tailed critical t value t_{1 - alpha/2, df} (e.g. alpha=0.05 -> 97.5% quantile).
  */
 export function tCritical(alpha: number, df: number): number {
-  if (df <= 0) return 1.96;
-  const x = regIncompleteBetaInv(alpha, df / 2, 0.5);
-  if (x <= 0) return Infinity;
+  if (!Number.isFinite(df) || df <= 0 || !Number.isFinite(alpha)) return 1.96;
+  const clampedAlpha = Math.max(1e-12, Math.min(1 - 1e-12, alpha));
+  const x = Math.max(1e-12, Math.min(1 - 1e-12, regIncompleteBetaInv(clampedAlpha, df / 2, 0.5)));
   return Math.sqrt((df * (1 - x)) / x);
 }
 
@@ -341,10 +351,11 @@ export function fUpperPValue(fStat: number, d1: number, d2: number): number {
 
 /**
  * Invert an n x n matrix via Gauss-Jordan elimination with partial pivoting.
- * Applies tiny ridge regularization only if a pivot is near-singular.
+ * Throws if the matrix is singular or rank-deficient (pivot < 1e-12).
  */
 export function invertMatrix(matrix: number[][]): number[][] {
   const n = matrix.length;
+  if (n === 0) return [];
   const aug: number[][] = Array.from({ length: n }, (_, i) => [
     ...matrix[i],
     ...Array.from({ length: n }, (__, j) => (i === j ? 1 : 0)),
@@ -366,10 +377,9 @@ export function invertMatrix(matrix: number[][]): number[][] {
       aug[pivotRow] = tmp;
     }
 
-    let pivot = aug[col][col];
-    if (Math.abs(pivot) < 1e-12) {
-      pivot = pivot >= 0 ? 1e-12 : -1e-12;
-      aug[col][col] = pivot;
+    const pivot = aug[col][col];
+    if (!Number.isFinite(pivot) || Math.abs(pivot) < 1e-12) {
+      throw new Error('Matrix is singular or rank-deficient');
     }
 
     for (let j = 0; j < 2 * n; j++) {

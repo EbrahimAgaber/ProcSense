@@ -215,9 +215,33 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       setReplayBarOpen: (replayBarOpen) => set({ replayBarOpen }),
 
       onNodesChange: (changes) =>
-        set((state) => ({
-          nodes: applyNodeChanges(changes, state.nodes),
-        })),
+        set((state) => {
+          const nextNodes = applyNodeChanges(changes, state.nodes);
+          const removedIds = new Set(
+            changes
+              .filter((c): c is { type: 'remove'; id: string } => c.type === 'remove')
+              .map((c) => c.id)
+          );
+          if (removedIds.size === 0) {
+            return { nodes: nextNodes };
+          }
+          const nextRegistry = { ...state.tagRegistry };
+          for (const [k, v] of Object.entries(nextRegistry)) {
+            if (removedIds.has(v.nodeId)) delete nextRegistry[k];
+          }
+          const nextFaultNodeMap: Record<string, string[]> = {};
+          for (const [fault, ids] of Object.entries(state.faultNodeMap)) {
+            nextFaultNodeMap[fault] = ids.filter((id) => !removedIds.has(id));
+          }
+          const nextSelectedNodeId =
+            state.selectedNodeId && removedIds.has(state.selectedNodeId) ? null : state.selectedNodeId;
+          return {
+            nodes: nextNodes,
+            tagRegistry: nextRegistry,
+            faultNodeMap: nextFaultNodeMap,
+            selectedNodeId: nextSelectedNodeId,
+          };
+        }),
 
       onEdgesChange: (changes) =>
         set((state) => ({
@@ -245,13 +269,19 @@ export const useWorkbenchStore = create<WorkbenchState>()(
 
       addNode: (kind, position) =>
         set((state) => {
+          const existingNodeIds = new Set(state.nodes.map((n) => n.id));
           const prefix = KIND_PREFIX[kind];
           let num = 101;
-          while (state.tagRegistry[`${prefix}-${num}`]) {
+          while (
+            state.tagRegistry[`${prefix}-${num}`] ||
+            existingNodeIds.has(`${prefix}-${num}`.toLowerCase())
+          ) {
             num += 1;
           }
           const tagId = `${prefix}-${num}`;
           const nodeId = tagId.toLowerCase();
+          const defaultUnits =
+            kind === 'sensor' ? 'K' : kind === 'controller' || kind === 'valve' ? '%' : '';
           const newNode: PIDNode = {
             id: nodeId,
             type: kind,
@@ -260,7 +290,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
               tagId,
               kind,
               label: KIND_LABEL[kind],
-              subtitle: kind === 'sensor' ? 'units' : kind === 'controller' ? 'PID' : '',
+              subtitle: kind === 'sensor' ? defaultUnits : kind === 'controller' ? 'PID' : '',
             },
           };
           const newSpec: TagSpec = {
@@ -268,7 +298,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             nodeId,
             kind,
             description: KIND_LABEL[kind],
-            units: kind === 'sensor' ? 'K' : kind === 'controller' || kind === 'valve' ? '%' : '',
+            units: defaultUnits,
             instrumentClass: inferInstrumentClass(tagId),
           };
           return {
@@ -286,10 +316,15 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           for (const [k, v] of Object.entries(nextRegistry)) {
             if (v.nodeId === targetId) delete nextRegistry[k];
           }
+          const nextFaultNodeMap: Record<string, string[]> = {};
+          for (const [fault, ids] of Object.entries(state.faultNodeMap)) {
+            nextFaultNodeMap[fault] = ids.filter((id) => id !== targetId);
+          }
           return {
             nodes: state.nodes.filter((n) => n.id !== targetId),
             edges: state.edges.filter((e) => e.source !== targetId && e.target !== targetId),
             tagRegistry: nextRegistry,
+            faultNodeMap: nextFaultNodeMap,
             selectedNodeId: null,
           };
         }),
@@ -298,7 +333,12 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         set((state) => {
           const existing = state.tagRegistry[oldTagId];
           if (!existing) return state;
-          const nextTagId = (updated.tagId ?? oldTagId).trim() || oldTagId;
+          const requestedTagId = (updated.tagId ?? oldTagId).trim() || oldTagId;
+          const hasCollision =
+            requestedTagId !== oldTagId &&
+            Boolean(state.tagRegistry[requestedTagId]) &&
+            state.tagRegistry[requestedTagId].nodeId !== existing.nodeId;
+          const nextTagId = hasCollision ? oldTagId : requestedTagId;
           const merged: TagSpec = {
             ...existing,
             ...updated,
@@ -318,8 +358,8 @@ export const useWorkbenchStore = create<WorkbenchState>()(
                   data: {
                     ...n.data,
                     tagId: nextTagId,
-                    label: merged.description || n.data.label,
-                    subtitle: merged.units || n.data.subtitle,
+                    label: merged.description,
+                    subtitle: merged.units,
                   },
                 }
               : n
@@ -343,6 +383,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         set((state) => {
           if (!state.dataset) return state;
           const colNames = state.dataset.columns.map((c) => c.name);
+          const colSet = new Set(colNames);
           const nextRegistry = { ...state.tagRegistry };
           for (const [tagId, spec] of Object.entries(nextRegistry)) {
             const exact = colNames.find((c) => c.toLowerCase() === tagId.toLowerCase());
@@ -350,6 +391,8 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             const matched = exact || opMatch;
             if (matched) {
               nextRegistry[tagId] = { ...spec, mappedColumn: matched };
+            } else if (spec.mappedColumn && !colSet.has(spec.mappedColumn)) {
+              nextRegistry[tagId] = { ...spec, mappedColumn: undefined };
             }
           }
           return { tagRegistry: nextRegistry };
@@ -415,8 +458,9 @@ export const useWorkbenchStore = create<WorkbenchState>()(
     }),
     {
       name: 'piw-workbench-v2',
+      version: 2,
       partialize: (state) => ({
-        nodes: state.nodes,
+        nodes: state.nodes.map(({ selected: _selected, dragging: _dragging, measured: _measured, ...rest }) => rest),
         edges: state.edges,
         tagRegistry: state.tagRegistry,
         faultNodeMap: state.faultNodeMap,
@@ -436,7 +480,12 @@ export function computeLiveOverlays(state: WorkbenchState): Record<string, LiveN
   if (state.supervisedResult && state.supervisedResult.predictions[state.replayIndex]) {
     const pred = state.supervisedResult.predictions[state.replayIndex];
     if (pred !== 'Normal' && pred !== '0') activeFault = pred;
-  } else if (row && typeof row.fault_label === 'string' && row.fault_label !== 'Normal') {
+  } else if (
+    row &&
+    typeof row.fault_label === 'string' &&
+    row.fault_label !== 'Normal' &&
+    row.fault_label !== '0'
+  ) {
     activeFault = row.fault_label;
   }
 
