@@ -916,6 +916,16 @@ export function runSpcAnalysis(req: SPCRequest, sessionId?: string): SPCResponse
   const rowIndices: number[] = [];
   const baselineMask: boolean[] = [];
 
+  const hasExplicitWindow =
+    (req.baseline_start_row !== null && req.baseline_start_row !== undefined) ||
+    (req.baseline_end_row !== null && req.baseline_end_row !== undefined);
+  const winStart = hasExplicitWindow
+    ? Math.max(0, Math.min(rows.length - 1, Math.floor(req.baseline_start_row ?? 0)))
+    : 0;
+  const winEnd = hasExplicitWindow
+    ? Math.max(winStart, Math.min(rows.length - 1, Math.floor(req.baseline_end_row ?? rows.length - 1)))
+    : rows.length - 1;
+
   for (let i = 0; i < rows.length; i++) {
     const v = parseNumeric(rows[i][req.column]);
     if (Number.isNaN(v)) continue;
@@ -923,7 +933,9 @@ export function runSpcAnalysis(req: SPCRequest, sessionId?: string): SPCResponse
     const rawTs = tsCol ? rows[i][tsCol] : i;
     timestamps.push(typeof rawTs === 'number' || typeof rawTs === 'string' ? rawTs : i);
     rowIndices.push(i);
-    if (useNormalBaseline && labelCol) {
+    if (hasExplicitWindow) {
+      baselineMask.push(i >= winStart && i <= winEnd);
+    } else if (useNormalBaseline && labelCol) {
       baselineMask.push(String(rows[i][labelCol] ?? '') === normalLabel);
     } else {
       baselineMask.push(true);
@@ -1014,6 +1026,17 @@ export function runRegressionAnalysis(req: RegressionRequest, sessionId?: string
     y.push(yv);
     X.push(xRow);
     rowIndices.push(i);
+  }
+
+  if (y.length >= 2) {
+    for (let j = 0; j < preds.length; j++) {
+      const colVals = X.map((row) => row[j]);
+      if (calcSampleStd(colVals) < 1e-12) {
+        throw new ValidationError(
+          `Predictor column '${preds[j]}' is constant (zero variance). Remove frozen tags before fitting OLS regression.`
+        );
+      }
+    }
   }
 
   return computeRegression({

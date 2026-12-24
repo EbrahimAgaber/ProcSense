@@ -13,6 +13,7 @@ import {
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { SPCChartType, SPCSeries } from '../../types';
+import { lttbIndices } from '../../utils/lttb';
 import { PlotlyChart } from '../common/PlotlyChart';
 
 type StatsTab = 'spc' | 'capability' | 'regression';
@@ -153,8 +154,13 @@ export const SPCStatsView: React.FC = () => {
     return map;
   }, [tagRegistry]);
 
-  // SPC state (initialized from persisted result so Split View toggles stay in sync)
-  const [spcColumn, setSpcColumn] = useState<string>(() => spcResult?.column ?? 'TT-101');
+  const focusedSpcColumn = useWorkbenchStore((s) => s.focusedSpcColumn);
+  const setFocusedSpcColumn = useWorkbenchStore((s) => s.setFocusedSpcColumn);
+
+  // SPC state (initialized from persisted result or P&ID deep-dive tag)
+  const [spcColumn, setSpcColumn] = useState<string>(
+    () => focusedSpcColumn ?? spcResult?.column ?? 'TT-101'
+  );
   const [chartType, setChartType] = useState<SPCChartType>(() => spcResult?.chart_type ?? 'imr');
   const [subgroupSize, setSubgroupSize] = useState<number>(5);
   const [ewmaLambda, setEwmaLambda] = useState<number>(0.2);
@@ -162,6 +168,17 @@ export const SPCStatsView: React.FC = () => {
   const [cusumK, setCusumK] = useState<number>(0.5);
   const [cusumH, setCusumH] = useState<number>(5.0);
   const [useNormalBaseline, setUseNormalBaseline] = useState<boolean>(true);
+  const [useBaselineWindow, setUseBaselineWindow] = useState<boolean>(false);
+  const [baselineStartRow, setBaselineStartRow] = useState<number>(0);
+  const [baselineEndRow, setBaselineEndRow] = useState<number>(200);
+
+  useEffect(() => {
+    if (focusedSpcColumn && numericCols.includes(focusedSpcColumn)) {
+      setSpcColumn(focusedSpcColumn);
+      setTab('spc');
+      setFocusedSpcColumn(null);
+    }
+  }, [focusedSpcColumn, numericCols, setFocusedSpcColumn]);
 
   // Capability state
   const [capColumn, setCapColumn] = useState<string>(() => capabilityResult?.column ?? 'LT-101');
@@ -231,6 +248,11 @@ export const SPCStatsView: React.FC = () => {
     } else if (validPredictors.length !== predictorCols.length) {
       setPredictorCols(validPredictors);
     }
+    if (datasetChanged) {
+      setBaselineStartRow(0);
+      setBaselineEndRow(Math.min(Math.max(0, dataset.rows - 1), Math.max(29, Math.floor(dataset.rows * 0.25))));
+      setUseBaselineWindow(!labelCol);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dataset?.dataset_id, numericCols]);
 
@@ -266,9 +288,11 @@ export const SPCStatsView: React.FC = () => {
           ewma_L: ewmaL,
           cusum_k: cusumK,
           cusum_h: cusumH,
-          label_column: labelCol || undefined,
+          label_column: useBaselineWindow ? undefined : labelCol || undefined,
           normal_label: 'Normal',
-          use_normal_baseline: useNormalBaseline,
+          use_normal_baseline: useBaselineWindow ? false : useNormalBaseline,
+          baseline_start_row: useBaselineWindow ? baselineStartRow : undefined,
+          baseline_end_row: useBaselineWindow ? baselineEndRow : undefined,
         });
         setSpcResult(res);
       } catch (e) {
@@ -288,6 +312,9 @@ export const SPCStatsView: React.FC = () => {
       cusumH,
       labelCol,
       useNormalBaseline,
+      useBaselineWindow,
+      baselineStartRow,
+      baselineEndRow,
       setSpcResult,
     ]
   );
@@ -388,10 +415,24 @@ export const SPCStatsView: React.FC = () => {
       }
     }
 
+    const decimated = n > 3000;
+    const lineIdx = decimated ? lttbIndices(series.values, 2000) : null;
+    const plotX = lineIdx ? lineIdx.map((i) => series.x[i]) : series.x;
+    const plotY = lineIdx ? lineIdx.map((i) => series.values[i]) : series.values;
+    const plotUcl = lineIdx ? lineIdx.map((i) => uclArr[i]) : uclArr;
+    const plotCl = lineIdx ? lineIdx.map((i) => clArr[i]) : clArr;
+    const plotLcl = lineIdx ? lineIdx.map((i) => lclArr[i]) : lclArr;
+    const plotSec =
+      hasSecondary && series.secondary_values
+        ? lineIdx
+          ? lineIdx.map((i) => series.secondary_values![i])
+          : series.secondary_values
+        : null;
+
     const traces: Record<string, unknown>[] = [
       {
-        x: series.x,
-        y: series.values,
+        x: plotX,
+        y: plotY,
         type: 'scatter',
         mode: 'lines',
         name: hasSecondary ? 'Upper CUSUM (C⁺)' : series.y_label,
@@ -399,10 +440,10 @@ export const SPCStatsView: React.FC = () => {
       },
     ];
 
-    if (hasSecondary && series.secondary_values) {
+    if (plotSec) {
       traces.push({
-        x: series.x,
-        y: series.secondary_values,
+        x: plotX,
+        y: plotSec,
         type: 'scatter',
         mode: 'lines',
         name: series.secondary_name ?? 'Lower',
@@ -412,24 +453,24 @@ export const SPCStatsView: React.FC = () => {
 
     traces.push(
       {
-        x: series.x,
-        y: uclArr,
+        x: plotX,
+        y: plotUcl,
         type: 'scatter',
         mode: 'lines',
         name: 'UCL',
         line: { color: '#DC2626', width: 1.4, dash: 'dash' },
       },
       {
-        x: series.x,
-        y: clArr,
+        x: plotX,
+        y: plotCl,
         type: 'scatter',
         mode: 'lines',
         name: 'CL',
         line: { color: '#64748B', width: 1.2, dash: 'dot' },
       },
       {
-        x: series.x,
-        y: lclArr,
+        x: plotX,
+        y: plotLcl,
         type: 'scatter',
         mode: 'lines',
         name: 'LCL',
@@ -486,6 +527,8 @@ export const SPCStatsView: React.FC = () => {
             <h3 className="text-[13px] font-semibold text-piw-ink">{series.title}</h3>
             <p className="text-[11px] text-piw-inkMuted">
               Click any sample point to sync Live P&amp;ID Replay to that timestamp
+              {decimated &&
+                ` · LTTB decimation active (2,000 pts rendered; limits computed on all ${n.toLocaleString()} rows)`}
             </p>
           </div>
           <div className="font-mono tabular-nums text-[11px] text-piw-inkMuted">
@@ -504,11 +547,11 @@ export const SPCStatsView: React.FC = () => {
             legend: { orientation: 'h', y: 1.14 },
           }}
           onPointClick={(ptIdx, curveNum) => {
-            if (
-              (curveNum === 0 || (hasSecondary && curveNum === 1)) &&
-              series.row_indices[ptIdx] !== undefined
-            ) {
-              setClampedReplayIndex(series.row_indices[ptIdx]);
+            if (curveNum === 0 || (hasSecondary && curveNum === 1)) {
+              const origIdx = lineIdx ? lineIdx[ptIdx] : ptIdx;
+              if (origIdx !== undefined && series.row_indices[origIdx] !== undefined) {
+                setClampedReplayIndex(series.row_indices[origIdx]);
+              }
             } else if (curveNum === oocTraceIndex && oocRowIndices[ptIdx] !== undefined) {
               setClampedReplayIndex(oocRowIndices[ptIdx]);
             }
@@ -737,7 +780,7 @@ export const SPCStatsView: React.FC = () => {
                   </>
                 )}
 
-                {labelCol && (
+                {labelCol && !useBaselineWindow && (
                   <label className="flex cursor-pointer items-center gap-2 pb-1.5 text-xs text-piw-inkSecondary">
                     <input
                       type="checkbox"
@@ -748,6 +791,50 @@ export const SPCStatsView: React.FC = () => {
                     Normal-only baseline limits
                   </label>
                 )}
+
+                <div className="flex flex-wrap items-end gap-2 border-l border-piw-border pl-3">
+                  <label className="flex cursor-pointer items-center gap-1.5 pb-1.5 text-xs text-piw-inkSecondary">
+                    <input
+                      type="checkbox"
+                      checked={useBaselineWindow}
+                      onChange={(e) => setUseBaselineWindow(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-piw-borderStrong accent-piw-accent"
+                    />
+                    Baseline Row Window
+                  </label>
+                  {useBaselineWindow && (
+                    <>
+                      <div>
+                        <label htmlFor="spc-base-start" className="mb-1 block text-[10px] font-medium text-piw-inkMuted">
+                          Start
+                        </label>
+                        <input
+                          id="spc-base-start"
+                          type="number"
+                          min={0}
+                          max={Math.max(0, dataset.rows - 1)}
+                          value={baselineStartRow}
+                          onChange={(e) => setBaselineStartRow(Math.max(0, Number(e.target.value) || 0))}
+                          className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="spc-base-end" className="mb-1 block text-[10px] font-medium text-piw-inkMuted">
+                          End
+                        </label>
+                        <input
+                          id="spc-base-end"
+                          type="number"
+                          min={0}
+                          max={Math.max(0, dataset.rows - 1)}
+                          value={baselineEndRow}
+                          onChange={(e) => setBaselineEndRow(Math.max(0, Number(e.target.value) || 0))}
+                          className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
 
                 <button
                   onClick={() => handleRunSPC()}

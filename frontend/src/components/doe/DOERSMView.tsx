@@ -20,6 +20,7 @@ import type {
   DOEDesignType,
   DOEFactorSpec,
   DOERunRow,
+  MultiResponseSpec,
   OptimizationGoal,
   RSMModelOrder,
 } from '../../types';
@@ -152,9 +153,16 @@ export const DOERSMView: React.FC = () => {
   const setResponseName = useWorkbenchStore((s) => s.setDoeResponseName);
   const rsmResult = useWorkbenchStore((s) => s.rsmResult);
   const setRsmResult = useWorkbenchStore((s) => s.setRsmResult);
+  const multiResponses = useWorkbenchStore((s) => s.doeMultiResponses);
+  const setMultiResponses = useWorkbenchStore((s) => s.setDoeMultiResponses);
+  const multiRsmResult = useWorkbenchStore((s) => s.multiRsmResult);
+  const setMultiRsmResult = useWorkbenchStore((s) => s.setMultiRsmResult);
 
   const tab = useWorkbenchStore((s) => s.doeActiveTab);
   const setTab = useWorkbenchStore((s) => s.setDoeActiveTab);
+  const [surfaceMode, setSurfaceMode] = useState<'single' | 'multi'>(() =>
+    multiRsmResult ? 'multi' : 'single'
+  );
   const [centerPoints, setCenterPoints] = useState<number>(4);
   const [randomize, setRandomize] = useState<boolean>(true);
   const [modelOrder, setModelOrder] = useState<RSMModelOrder>('quadratic');
@@ -391,6 +399,126 @@ export const DOERSMView: React.FC = () => {
       setError(err instanceof Error ? err.message : String(err));
       setLoading(false);
     }
+  };
+
+  const runMultiAnalysis = useCallback(
+    async (opts?: {
+      customRuns?: DOERunRow[];
+      customSpecs?: MultiResponseSpec[];
+      customX?: string;
+      customY?: string;
+      customHold?: Record<string, number>;
+      jumpToSurface?: boolean;
+    }) => {
+      const activeRuns = opts?.customRuns ?? runs;
+      const activeSpecs = opts?.customSpecs ?? multiResponses;
+      if (activeSpecs.length < 2) {
+        setError('Define at least 2 competing responses for Multi-Response Desirability optimization.');
+        return;
+      }
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await api.analyzeMultiRsm({
+          factors,
+          runs: activeRuns,
+          responses: activeSpecs,
+          model_order: modelOrder,
+          surface_x_factor: opts?.customX ?? surfaceX,
+          surface_y_factor: opts?.customY ?? surfaceY,
+          hold_values: opts?.customHold ?? holdValues,
+        });
+        setMultiRsmResult(res);
+        setSurfaceMode('multi');
+        setSurfaceX(res.surface_x_id);
+        setSurfaceY(res.surface_y_id);
+        if (!opts?.customHold) {
+          setHoldValues(res.optimal_coded);
+        }
+        if (opts?.jumpToSurface) setTab('surface');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [factors, holdValues, modelOrder, multiResponses, runs, setMultiRsmResult, setTab, surfaceX, surfaceY]
+  );
+
+  const handleSimulateMultiPilot = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      let activeRuns = runs;
+      if (activeRuns.length === 0) {
+        const gen = await api.generateDoe({
+          design_type: designType,
+          factors,
+          center_points: centerPoints,
+          randomize,
+          seed: 42,
+        });
+        setAlpha(gen.alpha);
+        activeRuns = gen.runs;
+      }
+      const sim = await api.simulateMultiDoe({
+        factors,
+        runs: activeRuns,
+        noise_std: 0.35,
+        seed: 137,
+      });
+      setRuns(sim.runs);
+      setMultiResponses(sim.response_specs);
+      await runMultiAnalysis({
+        customRuns: sim.runs,
+        customSpecs: sim.response_specs,
+        jumpToSurface: false,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setLoading(false);
+    }
+  };
+
+  const updateMultiResponseSpec = (idx: number, patch: Partial<MultiResponseSpec>) => {
+    setMultiResponses(multiResponses.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
+  };
+
+  const addMultiResponseSpec = () => {
+    if (multiResponses.length >= 4) return;
+    const nextIdx = multiResponses.length + 1;
+    const id = `resp_${nextIdx}`;
+    const nextSpec: MultiResponseSpec = {
+      id,
+      name: `Response ${nextIdx}`,
+      goal: 'maximize',
+      lower: 0,
+      upper: 100,
+      weight: 1,
+    };
+    setMultiResponses([...multiResponses, nextSpec]);
+  };
+
+  const removeMultiResponseSpec = (idx: number) => {
+    if (multiResponses.length <= 2) return;
+    setMultiResponses(multiResponses.filter((_, i) => i !== idx));
+  };
+
+  const updateRunMultiResponse = (runOrder: number, respId: string, raw: string) => {
+    const trimmed = raw.trim();
+    const parsed = trimmed === '' ? null : Number(trimmed);
+    const val = parsed !== null && Number.isFinite(parsed) ? parsed : null;
+    setRuns(
+      runs.map((r) => {
+        if (r.run_order !== runOrder) return r;
+        const nextMap = { ...(r.responses ?? {}), [respId]: val };
+        return {
+          ...r,
+          responses: nextMap,
+          response: respId === multiResponses[0]?.id ? val : r.response,
+        };
+      })
+    );
   };
 
   // Auto-bootstrap a realistic 3-factor CSTR Rotatable CCD on first visit
@@ -664,13 +792,18 @@ export const DOERSMView: React.FC = () => {
     }
   };
 
-  const handleApplyOptimalSetpointsToPid = () => {
-    if (!rsmResult) return;
+  const handleApplyOptimalSetpointsToPid = (overrideNatural?: Record<string, number>) => {
+    const sourceNatural =
+      overrideNatural ??
+      (surfaceMode === 'multi'
+        ? multiRsmResult?.optimal_natural
+        : rsmResult?.optimization.optimal_natural);
+    if (!sourceNatural) return;
     const allSpecs = Object.values(tagRegistry);
     const updatedTagIds: string[] = [];
 
     for (const f of factors) {
-      const optNat = rsmResult.optimization.optimal_natural[f.id];
+      const optNat = sourceNatural[f.id];
       if (optNat === undefined || !Number.isFinite(optNat)) continue;
 
       const fIdLower = f.id.toLowerCase();
@@ -892,6 +1025,15 @@ export const DOERSMView: React.FC = () => {
                   </button>
 
                   <button
+                    onClick={() => void handleSimulateMultiPilot()}
+                    disabled={loading}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-piw-accentBorder bg-piw-accentSoft px-3 py-1.5 text-xs font-semibold text-piw-accent transition-colors hover:bg-piw-accent hover:text-white disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    Simulate Multi-Response CSTR
+                  </button>
+
+                  <button
                     onClick={() => void runAnalysis({ jumpToTab: 'anova' })}
                     disabled={loading || populatedCount < factors.length + 2}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-piw-accent px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover disabled:opacity-50 whitespace-nowrap"
@@ -999,14 +1141,156 @@ export const DOERSMView: React.FC = () => {
               </div>
             </div>
 
+            {/* Multi-Response Desirability Specification Card (P1-1) */}
+            {multiResponses.length >= 2 && (
+              <div className="rounded-lg border border-piw-border bg-piw-surface p-4 shadow-card">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-semibold text-piw-ink">
+                      Multi-Response Derringer–Suich Desirability Goals ({multiResponses.length} Responses)
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-piw-inkMuted">
+                      Optimize competing chemical engineering objectives (e.g., Yield vs. Impurity vs. Cooling Duty) simultaneously via composite desirability D = (∏ dᵢ^wᵢ)^(1/Σwᵢ).
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={addMultiResponseSpec}
+                      disabled={multiResponses.length >= 4}
+                      className="inline-flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-xs font-medium text-piw-ink hover:bg-piw-subtle disabled:opacity-40"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Add Response
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void runMultiAnalysis({ jumpToSurface: true })}
+                      disabled={loading || runs.length < factors.length + 2}
+                      className="inline-flex items-center gap-1.5 rounded-md bg-piw-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-piw-accentHover disabled:opacity-50"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      Optimize Composite Desirability
+                    </button>
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-piw-border text-[11px] font-semibold text-piw-inkSecondary">
+                        <th className="py-1.5 pr-3">Response</th>
+                        <th className="py-1.5 pr-3 w-32">Goal</th>
+                        <th className="py-1.5 pr-3 w-24">Lower (L)</th>
+                        <th className="py-1.5 pr-3 w-24">Target (T)</th>
+                        <th className="py-1.5 pr-3 w-24">Upper (U)</th>
+                        <th className="py-1.5 pr-3 w-20">Weight</th>
+                        <th className="py-1.5 w-8"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-piw-border/60">
+                      {multiResponses.map((spec, idx) => (
+                        <tr key={spec.id}>
+                          <td className="py-1.5 pr-3">
+                            <input
+                              type="text"
+                              value={spec.name}
+                              onChange={(e) => updateMultiResponseSpec(idx, { name: e.target.value })}
+                              className={`w-full min-w-[150px] ${LIGHT_INPUT_CLASS} font-sans`}
+                            />
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            <select
+                              value={spec.goal}
+                              onChange={(e) =>
+                                updateMultiResponseSpec(idx, {
+                                  goal: e.target.value as OptimizationGoal,
+                                })
+                              }
+                              className={`w-full ${LIGHT_INPUT_CLASS}`}
+                            >
+                              <option value="maximize">Maximize</option>
+                              <option value="minimize">Minimize</option>
+                              <option value="target">Target</option>
+                            </select>
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            <input
+                              type="number"
+                              step="any"
+                              value={spec.lower}
+                              onChange={(e) =>
+                                updateMultiResponseSpec(idx, { lower: Number(e.target.value) })
+                              }
+                              className={`w-full tabular-nums ${LIGHT_INPUT_CLASS}`}
+                            />
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            <input
+                              type="number"
+                              step="any"
+                              disabled={spec.goal !== 'target'}
+                              value={spec.goal === 'target' ? (spec.target ?? (spec.lower + spec.upper) / 2) : ''}
+                              placeholder="—"
+                              onChange={(e) =>
+                                updateMultiResponseSpec(idx, { target: Number(e.target.value) })
+                              }
+                              className={`w-full tabular-nums disabled:opacity-40 ${LIGHT_INPUT_CLASS}`}
+                            />
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            <input
+                              type="number"
+                              step="any"
+                              value={spec.upper}
+                              onChange={(e) =>
+                                updateMultiResponseSpec(idx, { upper: Number(e.target.value) })
+                              }
+                              className={`w-full tabular-nums ${LIGHT_INPUT_CLASS}`}
+                            />
+                          </td>
+                          <td className="py-1.5 pr-3">
+                            <input
+                              type="number"
+                              step="0.5"
+                              min="0.1"
+                              max="10"
+                              value={spec.weight ?? 1}
+                              onChange={(e) =>
+                                updateMultiResponseSpec(idx, {
+                                  weight: Math.max(0.1, Number(e.target.value) || 1),
+                                })
+                              }
+                              className={`w-full tabular-nums ${LIGHT_INPUT_CLASS}`}
+                            />
+                          </td>
+                          <td className="py-1.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() => removeMultiResponseSpec(idx)}
+                              disabled={multiResponses.length <= 2}
+                              title="Remove response"
+                              className="rounded p-1 text-piw-inkMuted hover:bg-piw-critSoft hover:text-piw-crit disabled:opacity-30"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
             {/* Experimental Run Sheet */}
             <div className="rounded-lg border border-piw-border bg-piw-surface p-4 shadow-card">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-semibold text-piw-ink">Experimental Run Sheet</h3>
                   <p className="mt-0.5 text-[11px] text-piw-inkMuted">
-                    Enter measured laboratory or pilot-plant responses directly in the rightmost column, or click{' '}
-                    <span className="font-medium text-piw-inkSecondary">Simulate CSTR Pilot Runs</span>.
+                    Enter measured laboratory or pilot-plant responses directly in the rightmost column(s), or click{' '}
+                    <span className="font-medium text-piw-inkSecondary">Simulate CSTR Pilot Runs</span> /{' '}
+                    <span className="font-medium text-piw-accent">Simulate Multi-Response CSTR</span>.
                   </p>
                 </div>
 
@@ -1061,7 +1345,15 @@ export const DOERSMView: React.FC = () => {
                           {f.units ? ` (${f.units})` : ''}
                         </th>
                       ))}
-                      <th className="px-2.5 py-2 text-right whitespace-nowrap">{responseName}</th>
+                      {multiResponses.length >= 2 ? (
+                        multiResponses.map((spec) => (
+                          <th key={spec.id} className="px-2.5 py-2 text-right whitespace-nowrap text-piw-accent">
+                            {spec.name}
+                          </th>
+                        ))
+                      ) : (
+                        <th className="px-2.5 py-2 text-right whitespace-nowrap">{responseName}</th>
+                      )}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-piw-border/60 font-mono tabular-nums">
@@ -1104,16 +1396,33 @@ export const DOERSMView: React.FC = () => {
                             </td>
                           );
                         })}
-                        <td className="px-2.5 py-1 text-right">
-                          <input
-                            type="number"
-                            step="any"
-                            value={r.response ?? ''}
-                            placeholder="—"
-                            onChange={(e) => updateRunResponse(r.run_order, e.target.value)}
-                            className="w-24 rounded border border-piw-borderStrong bg-piw-surface px-2 py-1 text-right font-mono text-xs text-piw-ink focus:border-piw-accent focus:outline-none"
-                          />
-                        </td>
+                        {multiResponses.length >= 2 ? (
+                          multiResponses.map((spec) => (
+                            <td key={spec.id} className="px-2.5 py-1 text-right">
+                              <input
+                                type="number"
+                                step="any"
+                                value={r.responses?.[spec.id] ?? ''}
+                                placeholder="—"
+                                onChange={(e) =>
+                                  updateRunMultiResponse(r.run_order, spec.id, e.target.value)
+                                }
+                                className="w-20 rounded border border-piw-borderStrong bg-piw-surface px-1.5 py-1 text-right font-mono text-xs text-piw-ink focus:border-piw-accent focus:outline-none"
+                              />
+                            </td>
+                          ))
+                        ) : (
+                          <td className="px-2.5 py-1 text-right">
+                            <input
+                              type="number"
+                              step="any"
+                              value={r.response ?? ''}
+                              placeholder="—"
+                              onChange={(e) => updateRunResponse(r.run_order, e.target.value)}
+                              className="w-24 rounded border border-piw-borderStrong bg-piw-surface px-2 py-1 text-right font-mono text-xs text-piw-ink focus:border-piw-accent focus:outline-none"
+                            />
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
@@ -1541,6 +1850,423 @@ export const DOERSMView: React.FC = () => {
         {/* ================= TAB 3: RESPONSE SURFACE & OPTIMIZER ================= */}
         {tab === 'surface' && (
           <>
+            {/* Mode Switcher when Multi-Response results or specs exist */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-piw-border bg-piw-surface px-4 py-2.5 shadow-card">
+              <div className="inline-flex items-center rounded-md border border-piw-border bg-piw-subtle p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSurfaceMode('single')}
+                  className={`rounded px-3 py-1 text-xs font-medium transition-colors ${
+                    surfaceMode === 'single'
+                      ? 'bg-piw-surface font-semibold text-piw-ink shadow-xs'
+                      : 'text-piw-inkMuted hover:text-piw-ink'
+                  }`}
+                >
+                  Single-Response Surface
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSurfaceMode('multi')}
+                  className={`rounded px-3 py-1 text-xs font-medium transition-colors ${
+                    surfaceMode === 'multi'
+                      ? 'bg-piw-surface font-semibold text-piw-accent shadow-xs'
+                      : 'text-piw-inkMuted hover:text-piw-ink'
+                  }`}
+                >
+                  Multi-Response Desirability &amp; Overlaid Contour
+                </button>
+              </div>
+              {surfaceMode === 'multi' && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleSimulateMultiPilot()}
+                    disabled={loading}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-xs font-medium text-piw-ink hover:bg-piw-subtle disabled:opacity-50"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-piw-accent" />
+                    Simulate 3-Response CSTR
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runMultiAnalysis()}
+                    disabled={loading || multiResponses.length < 2}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-piw-accent px-3 py-1 text-xs font-semibold text-white hover:bg-piw-accentHover disabled:opacity-50"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    {loading ? 'Optimizing...' : 'Optimize Composite D'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {surfaceMode === 'multi' && (
+              <>
+                {!multiRsmResult ? (
+                  <div className="rounded-lg border border-piw-border bg-piw-surface p-8 text-center shadow-card">
+                    <Layers className="mx-auto mb-2.5 h-8 w-8 text-piw-accent" />
+                    <h3 className="text-sm font-semibold text-piw-ink">
+                      Multi-Response Derringer–Suich Optimization
+                    </h3>
+                    <p className="mx-auto mt-1 max-w-lg text-xs text-piw-inkSecondary">
+                      Simultaneously optimize 2–4 competing responses (e.g., Maximize Yield, Minimize Impurity, Minimize Cooling Duty) and visualize the feasible sweet-spot overlaid contour region.
+                    </p>
+                    <div className="mt-4 flex justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void handleSimulateMultiPilot()}
+                        disabled={loading}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-piw-accent px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-piw-accentHover disabled:opacity-50"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        Simulate Multi-Response CSTR &amp; Optimize
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {/* Axis & Slice Selector for Overlaid Contour */}
+                    <div className="flex flex-wrap items-end gap-3 rounded-lg border border-piw-border bg-piw-surface p-4 shadow-card">
+                      <label className="text-[11px] font-medium text-piw-inkSecondary">
+                        Contour X-Axis
+                        <select
+                          value={surfaceX}
+                          onChange={(e) => {
+                            const nextX = e.target.value;
+                            const nextY =
+                              nextX === surfaceY
+                                ? factors.find((f) => f.id !== nextX)?.id ?? surfaceY
+                                : surfaceY;
+                            setSurfaceX(nextX);
+                            setSurfaceY(nextY);
+                            void runMultiAnalysis({ customX: nextX, customY: nextY });
+                          }}
+                          className={`mt-1 block ${LIGHT_INPUT_CLASS}`}
+                        >
+                          {factors.map((f) => (
+                            <option key={f.id} value={f.id}>
+                              {f.id}: {f.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="text-[11px] font-medium text-piw-inkSecondary">
+                        Contour Y-Axis
+                        <select
+                          value={surfaceY}
+                          onChange={(e) => {
+                            const nextY = e.target.value;
+                            const nextX =
+                              nextY === surfaceX
+                                ? factors.find((f) => f.id !== nextY)?.id ?? surfaceX
+                                : surfaceX;
+                            setSurfaceX(nextX);
+                            setSurfaceY(nextY);
+                            void runMultiAnalysis({ customX: nextX, customY: nextY });
+                          }}
+                          className={`mt-1 block ${LIGHT_INPUT_CLASS}`}
+                        >
+                          {factors.map((f) => (
+                            <option key={f.id} value={f.id}>
+                              {f.id}: {f.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="ml-auto font-mono text-[11px] text-piw-inkMuted">
+                        Feasible Sweet-Spot Grid Coverage:{' '}
+                        <strong className="text-piw-ink">
+                          {(multiRsmResult.feasible_fraction * 100).toFixed(1)}%
+                        </strong>
+                      </div>
+                    </div>
+
+                    {!multiRsmResult.feasible && (
+                      <div
+                        role="alert"
+                        className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+                      >
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                        <div>
+                          <div className="font-semibold">No Feasible Sweet-Spot Region Found</div>
+                          <p className="mt-0.5 text-[11px] text-amber-900">
+                            {multiRsmResult.feasibility_message}
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Composite Desirability KPI + Setpoints */}
+                    <div
+                      className={`grid grid-cols-1 divide-y divide-piw-border rounded-lg border border-piw-border bg-piw-surface shadow-card ${
+                        splitView ? '' : 'lg:grid-cols-12 lg:divide-x lg:divide-y-0'
+                      }`}
+                    >
+                      <div className={`p-4 ${splitView ? '' : 'lg:col-span-5'}`}>
+                        <div className="text-[11px] font-semibold text-piw-inkSecondary">
+                          Composite Derringer–Suich Desirability (D)
+                        </div>
+                        <div className="mt-2 flex items-baseline gap-3">
+                          <span
+                            className={`font-mono text-3xl font-semibold tabular-nums ${
+                              multiRsmResult.feasible ? 'text-piw-nominal' : 'text-piw-warn'
+                            }`}
+                          >
+                            {multiRsmResult.composite_desirability.toFixed(3)}
+                          </span>
+                          <span className="text-xs font-medium text-piw-inkSecondary">
+                            {multiRsmResult.feasible ? '● Feasible Optimum' : '▲ Infeasible Bounds'}
+                          </span>
+                        </div>
+                        <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-piw-subtle">
+                          <div
+                            className={`h-full rounded-full transition-all ${
+                              multiRsmResult.feasible ? 'bg-piw-nominal' : 'bg-piw-warn'
+                            }`}
+                            style={{
+                              width: `${Math.min(100, Math.max(0, multiRsmResult.composite_desirability * 100))}%`,
+                            }}
+                          />
+                        </div>
+                        <p className="mt-2 text-[11px] text-piw-inkMuted">
+                          {multiRsmResult.feasibility_message}
+                        </p>
+                      </div>
+
+                      <div className={`p-4 ${splitView ? '' : 'lg:col-span-7'}`}>
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-semibold text-piw-inkSecondary">
+                            Joint Optimal Operating Setpoints
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleApplyOptimalSetpointsToPid(multiRsmResult.optimal_natural)
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-md border border-piw-accentBorder bg-piw-accentSoft px-2.5 py-1 text-[11px] font-semibold text-piw-accent hover:bg-piw-accent hover:text-white"
+                          >
+                            <Sliders className="h-3.5 w-3.5" />
+                            Apply Optimal Setpoints to P&amp;ID
+                          </button>
+                        </div>
+                        {setpointNotice && (
+                          <div className="mb-2 flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-piw-nominal">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                            <span>{setpointNotice}</span>
+                          </div>
+                        )}
+                        <table className="w-full border-collapse text-left text-xs">
+                          <thead>
+                            <tr className="border-b border-piw-border text-[11px] font-semibold text-piw-inkMuted">
+                              <th className="py-1 pr-3">Factor</th>
+                              <th className="py-1 pr-3 text-right">Optimal Setting</th>
+                              <th className="py-1 text-right">Coded</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-piw-border/60 font-mono tabular-nums">
+                            {factors.map((f) => {
+                              const optNat = multiRsmResult.optimal_natural[f.id];
+                              const optCod = multiRsmResult.optimal_coded[f.id];
+                              return (
+                                <tr key={f.id}>
+                                  <td className="py-1 pr-3 font-sans font-medium text-piw-ink">
+                                    <span className="mr-1.5 font-mono font-semibold text-piw-accent">
+                                      {f.id}
+                                    </span>
+                                    {f.name}
+                                  </td>
+                                  <td className="py-1 pr-3 text-right font-semibold text-piw-nominal">
+                                    {optNat !== undefined ? `${optNat.toFixed(2)} ${f.units}` : '—'}
+                                  </td>
+                                  <td className="py-1 text-right text-piw-inkSecondary">
+                                    {optCod !== undefined
+                                      ? optCod >= 0
+                                        ? `+${optCod.toFixed(2)}`
+                                        : optCod.toFixed(2)
+                                      : '—'}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* Overlaid Sweet-Spot Contour Plot + Response Tradeoff Summary */}
+                    <div className={`grid grid-cols-1 gap-4 ${splitView ? '' : 'xl:grid-cols-12'}`}>
+                      <div className={`rounded-lg border border-piw-border bg-piw-surface p-4 shadow-card ${splitView ? '' : 'xl:col-span-7'}`}>
+                        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <h3 className="text-xs font-semibold text-piw-ink">
+                              Overlaid Sweet-Spot Desirability Contour ({multiRsmResult.surface_x_id} vs.{' '}
+                              {multiRsmResult.surface_y_id})
+                            </h3>
+                            <p className="text-[11px] text-piw-inkMuted">
+                              Shaded region shows Composite Desirability D &gt; 0; dashed iso-lines mark individual response spec boundaries.
+                            </p>
+                          </div>
+                          <span className="font-mono text-[11px] text-piw-nominal">
+                            ★ Joint Optimum (D={multiRsmResult.composite_desirability.toFixed(2)})
+                          </span>
+                        </div>
+                        <PlotlyChart
+                          height={370}
+                          data={[
+                            {
+                              type: 'contour',
+                              name: 'Composite D',
+                              x: multiRsmResult.surface_x_natural,
+                              y: multiRsmResult.surface_y_natural,
+                              z: multiRsmResult.desirability_grid,
+                              zmin: 0,
+                              zmax: 1,
+                              colorscale: [
+                                [0, '#F1F5F9'],
+                                [0.01, '#DCFCE7'],
+                                [0.35, '#86EFAC'],
+                                [0.7, '#22C55E'],
+                                [1, '#15803D'],
+                              ],
+                              contours: {
+                                coloring: 'heatmap',
+                                showlabels: true,
+                                labelfont: { family: 'IBM Plex Mono, monospace', size: 10, color: '#0F172A' },
+                              },
+                              line: { color: 'rgba(21,128,61,0.35)', width: 1 },
+                              colorbar: {
+                                title: { text: 'Desirability D', side: 'right', font: { size: 10 } },
+                                thickness: 12,
+                                tickfont: { size: 10, family: 'IBM Plex Mono, monospace' },
+                              },
+                            },
+                            ...multiRsmResult.models
+                              .filter((m) => Boolean(multiRsmResult.response_grids[m.response_id]))
+                              .map((m, idx) => {
+                                const boundVal =
+                                  m.goal === 'minimize'
+                                    ? m.upper
+                                    : m.goal === 'maximize'
+                                      ? m.lower
+                                      : m.target ?? m.lower;
+                                return {
+                                  type: 'contour',
+                                  name: `${m.response_name} limit (${boundVal})`,
+                                  x: multiRsmResult.surface_x_natural,
+                                  y: multiRsmResult.surface_y_natural,
+                                  z: multiRsmResult.response_grids[m.response_id],
+                                  showscale: false,
+                                  contours: {
+                                    coloring: 'lines',
+                                    start: boundVal,
+                                    end: boundVal,
+                                    size: 1,
+                                    showlabels: true,
+                                    labelfont: {
+                                      family: 'IBM Plex Mono, monospace',
+                                      size: 10,
+                                      color: SERIES_COLORS[idx % SERIES_COLORS.length],
+                                    },
+                                  },
+                                  line: {
+                                    color: SERIES_COLORS[idx % SERIES_COLORS.length],
+                                    width: 2,
+                                    dash: idx % 2 === 0 ? 'dash' : 'dot',
+                                  },
+                                };
+                              }),
+                            {
+                              type: 'scatter',
+                              mode: 'markers',
+                              name: 'Composite Optimum',
+                              x: [multiRsmResult.optimal_natural[multiRsmResult.surface_x_id]],
+                              y: [multiRsmResult.optimal_natural[multiRsmResult.surface_y_id]],
+                              marker: {
+                                symbol: 'star',
+                                size: 14,
+                                color: '#DC2626',
+                                line: { color: '#FFFFFF', width: 1.8 },
+                              },
+                            },
+                          ]}
+                          layout={{
+                            xaxis: {
+                              title: {
+                                text: `${factors.find((f) => f.id === multiRsmResult.surface_x_id)?.name ?? multiRsmResult.surface_x_id}`,
+                              },
+                            },
+                            yaxis: {
+                              title: {
+                                text: `${factors.find((f) => f.id === multiRsmResult.surface_y_id)?.name ?? multiRsmResult.surface_y_id}`,
+                              },
+                            },
+                            margin: { l: 58, r: 24, t: 16, b: 48 },
+                            showlegend: true,
+                            legend: { orientation: 'h', y: 1.14, font: { size: 10 } },
+                          }}
+                        />
+                      </div>
+
+                      <div className={`rounded-lg border border-piw-border bg-piw-surface p-4 shadow-card ${splitView ? '' : 'xl:col-span-5'}`}>
+                        <h3 className="mb-3 text-xs font-semibold text-piw-ink">
+                          Individual Response Trade-Off Summary
+                        </h3>
+                        <div className="overflow-x-auto">
+                          <table className="w-full border-collapse text-left text-xs">
+                            <thead>
+                              <tr className="border-b border-piw-border bg-piw-subtle/70 text-[10px] font-semibold uppercase tracking-wide text-piw-inkMuted">
+                                <th className="px-2 py-1.5">Response</th>
+                                <th className="px-2 py-1.5">Goal / Bounds</th>
+                                <th className="px-2 py-1.5 text-right">R²</th>
+                                <th className="px-2 py-1.5 text-right">Ŷ* (95% CI)</th>
+                                <th className="px-2 py-1.5 text-right">dᵢ</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-piw-border/60 font-mono tabular-nums text-[11px]">
+                              {multiRsmResult.models.map((m, idx) => (
+                                <tr key={m.response_id}>
+                                  <td className="px-2 py-2 font-sans font-semibold text-piw-ink">
+                                    <span
+                                      className="mr-1.5 inline-block h-2 w-2 rounded-full"
+                                      style={{ backgroundColor: SERIES_COLORS[idx % SERIES_COLORS.length] }}
+                                    />
+                                    {m.response_name}
+                                  </td>
+                                  <td className="px-2 py-2 text-piw-inkSecondary">
+                                    {m.goal} [{m.lower}, {m.upper}]
+                                  </td>
+                                  <td className="px-2 py-2 text-right text-piw-ink">
+                                    {(m.r_squared * 100).toFixed(1)}%
+                                  </td>
+                                  <td className="px-2 py-2 text-right text-piw-ink">
+                                    <div className="font-semibold">
+                                      {m.predicted_at_optimum.toFixed(2)} {m.units}
+                                    </div>
+                                    <div className="text-[10px] text-piw-inkMuted">
+                                      [{m.ci_low_95.toFixed(1)}, {m.ci_high_95.toFixed(1)}]
+                                    </div>
+                                  </td>
+                                  <td
+                                    className={`px-2 py-2 text-right font-semibold ${
+                                      m.individual_desirability > 0 ? 'text-piw-nominal' : 'text-piw-crit'
+                                    }`}
+                                  >
+                                    {m.individual_desirability.toFixed(3)}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            {surfaceMode === 'single' && (
+              <>
             {/* Optimization & Surface Axis Controls */}
             <div className="rounded-lg border border-piw-border bg-piw-surface p-4 shadow-card space-y-3">
               <div className="flex flex-wrap items-end gap-3">
@@ -1744,7 +2470,7 @@ export const DOERSMView: React.FC = () => {
                       </div>
                       <button
                         type="button"
-                        onClick={handleApplyOptimalSetpointsToPid}
+                        onClick={() => handleApplyOptimalSetpointsToPid()}
                         className="inline-flex items-center gap-1.5 rounded-md border border-piw-accentBorder bg-piw-accentSoft px-2.5 py-1 text-[11px] font-semibold text-piw-accent transition-colors hover:bg-piw-accent hover:text-white whitespace-nowrap"
                       >
                         <Sliders className="h-3.5 w-3.5" />
@@ -2030,6 +2756,8 @@ export const DOERSMView: React.FC = () => {
                     })}
                   </div>
                 </div>
+              </>
+            )}
               </>
             )}
           </>

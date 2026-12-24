@@ -18,8 +18,8 @@ const MAX_SESSIONS = 100;
 const MAX_DATASETS_PER_SESSION = 15;
 const MAX_PCA_MODELS_PER_SESSION = 20;
 const MAX_SUPERVISED_MODELS_PER_SESSION = 20;
-const MAX_SESSION_BYTES = 50 * 1024 * 1024; // 50 MB per session
-const MAX_GLOBAL_BYTES = 250 * 1024 * 1024; // 250 MB global budget
+const MAX_SESSION_BYTES = 150 * 1024 * 1024; // 150 MB per session
+const MAX_GLOBAL_BYTES = 500 * 1024 * 1024; // 500 MB global budget
 const SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 
 interface StoredDataset {

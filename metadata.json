@@ -1,5 +1,5 @@
 {
   "name": "ProcSense — Process Intelligence Workbench",
-  "description": "An integrated chemical engineering platform unifying Phase 1 Interactive P&ID Design (ISA-5.1), Phase 2 Data Worksheet & Tag Mapping, Machine Learning Fault Detection & Diagnosis (FDD) with Live P&ID Replay, Phase 3 Statistical Process Control (SPC) & Process Capability, and Phase 4 Design of Experiments (DOE) & Response Surface Methodology (RSM).",
+  "description": "An integrated, air-gapped chemical engineering platform unifying ISA-5.1 P&ID Design, Historian Data Worksheet & Tag Mapping, non-blocking worker_threads ML Fault Detection & Diagnosis (PCA T²/SPE, Random Forest, GBDT, RBF-Kernel SVM), Statistical Process Control (SPC) & Process Capability, Multi-Response DOE & RSM Optimization with Overlaid Desirability Contours, persistent .procsense.json project snapshots, and branded offline PDF/HTML audit reports.",
   "requestFramePermissions": []
 }

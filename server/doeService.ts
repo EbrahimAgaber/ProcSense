@@ -6,7 +6,10 @@
  * Lack-of-Fit ANOVA, PRESS Predicted R², 2D/3D Surface Grids, and
  * Multi-Start Projected Gradient Derringer-Suich Desirability Optimization.
  */
-import { simulateMechanisticCstrYield } from './cstrSimulator.ts';
+import {
+  simulateMechanisticCstrMultiResponse,
+  simulateMechanisticCstrYield,
+} from './cstrSimulator.ts';
 import { ValidationError } from './errors.ts';
 import {
   fUpperPValue,
@@ -23,9 +26,15 @@ import type {
   DOEGenerateRequest,
   DOEGenerateResponse,
   DOEFactorSpec,
+  DOEMultiSimulateRequest,
+  DOEMultiSimulateResponse,
   DOERunRow,
   DOESimulateRequest,
   DOESimulateResponse,
+  MultiResponseModelSummary,
+  MultiResponseRSMRequest,
+  MultiResponseRSMResponse,
+  MultiResponseSpec,
   OptimizationGoal,
   RSMAnalyzeRequest,
   RSMAnalyzeResponse,
@@ -1028,5 +1037,510 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     surface_z: surfZ,
     optimization,
     profiler_slices: profilerSlices,
+  };
+}
+
+/**
+ * P1-1: Multi-Response Mechanistic CSTR Simulator (Yield %, Impurity %, Cooling Duty kW).
+ */
+export function simulateMultiResponsePilot(
+  req: DOEMultiSimulateRequest
+): DOEMultiSimulateResponse {
+  validateFactors(req.factors);
+  if (!Array.isArray(req.runs) || req.runs.length === 0 || req.runs.length > MAX_DOE_RUNS) {
+    throw new ValidationError(`DOE simulation requires between 1 and ${MAX_DOE_RUNS} runs.`);
+  }
+
+  const rng = new SeededRandom(req.seed ?? 216);
+  const noiseStd = Math.max(0, req.noise_std ?? 0.55);
+  const factors = req.factors;
+  const thirdKind = factors[2] ? classifyThirdFactorKind(factors[2]) : undefined;
+
+  const populated: DOERunRow[] = req.runs.map((run) => {
+    const f0 = factors[0];
+    const f1 = factors[1];
+    const nat0 = Number.isFinite(run.natural?.[f0.id])
+      ? run.natural[f0.id]
+      : codedToNatural(run.coded[f0.id] ?? 0, f0);
+    const nat1 = Number.isFinite(run.natural?.[f1.id])
+      ? run.natural[f1.id]
+      : codedToNatural(run.coded[f1.id] ?? 0, f1);
+
+    const tempK = resolveTemperatureK(nat0, f0);
+    const feedFlowLMin = resolveFlowLMin(nat1, f1);
+    const thirdNatural = factors[2]
+      ? Number.isFinite(run.natural?.[factors[2].id])
+        ? run.natural[factors[2].id]
+        : codedToNatural(run.coded[factors[2].id] ?? 0, factors[2])
+      : undefined;
+    const fourthNatural = factors[3]
+      ? Number.isFinite(run.natural?.[factors[3].id])
+        ? run.natural[factors[3].id]
+        : codedToNatural(run.coded[factors[3].id] ?? 0, factors[3])
+      : undefined;
+
+    const sim = simulateMechanisticCstrMultiResponse({
+      tempK,
+      feedFlowLMin,
+      thirdNatural,
+      thirdKind,
+      fourthNatural,
+    });
+
+    const yieldObs = roundTo(
+      Math.max(0, Math.min(100, sim.yield_pct + rng.normal(0, noiseStd))),
+      3
+    );
+    const impurityObs = roundTo(
+      Math.max(0, Math.min(100, sim.impurity_pct + rng.normal(0, noiseStd * 0.25))),
+      3
+    );
+    const dutyObs = roundTo(
+      Math.max(5, sim.cooling_duty_kw + rng.normal(0, noiseStd * 2.5)),
+      2
+    );
+
+    return {
+      ...run,
+      response: yieldObs,
+      responses: {
+        ...(run.responses ?? {}),
+        yield_pct: yieldObs,
+        impurity_pct: impurityObs,
+        cooling_duty_kw: dutyObs,
+      },
+    };
+  });
+
+  const responseSpecs: MultiResponseSpec[] = [
+    {
+      id: 'yield_pct',
+      name: 'Product Yield',
+      units: '%',
+      goal: 'maximize',
+      lower: 76,
+      upper: 94,
+      target: null,
+      weight: 1.5,
+      shape_s: 1.0,
+      shape_t: 1.0,
+    },
+    {
+      id: 'impurity_pct',
+      name: 'Byproduct Impurity',
+      units: '%',
+      goal: 'minimize',
+      lower: 0.5,
+      upper: 6.0,
+      target: null,
+      weight: 1.2,
+      shape_s: 1.0,
+      shape_t: 1.0,
+    },
+    {
+      id: 'cooling_duty_kw',
+      name: 'Cooling Duty',
+      units: 'kW',
+      goal: 'minimize',
+      lower: 140,
+      upper: 480,
+      target: null,
+      weight: 1.0,
+      shape_s: 1.0,
+      shape_t: 1.0,
+    },
+  ];
+
+  return {
+    runs: populated,
+    response_specs: responseSpecs,
+  };
+}
+
+/**
+ * Exact Derringer & Suich (1980) individual desirability function d_i(y) in [0, 1].
+ */
+export function computeIndividualDesirability(y: number, spec: MultiResponseSpec): number {
+  if (!Number.isFinite(y)) return 0;
+  const lo = spec.lower;
+  const hi = spec.upper;
+  const span = Math.max(hi - lo, 1e-12);
+  const s = Math.max(0.1, spec.shape_s ?? 1.0);
+  const t = Math.max(0.1, spec.shape_t ?? 1.0);
+
+  if (spec.goal === 'maximize') {
+    if (y <= lo) return 0;
+    if (y >= hi) return 1;
+    return Math.pow((y - lo) / span, s);
+  }
+  if (spec.goal === 'minimize') {
+    if (y >= hi) return 0;
+    if (y <= lo) return 1;
+    return Math.pow((hi - y) / span, s);
+  }
+
+  // Target goal
+  const target =
+    spec.target !== null && spec.target !== undefined && Number.isFinite(spec.target)
+      ? Math.max(lo + 1e-9, Math.min(hi - 1e-9, spec.target))
+      : 0.5 * (lo + hi);
+  if (y <= lo || y >= hi) return 0;
+  if (y <= target) {
+    return Math.pow((y - lo) / Math.max(target - lo, 1e-12), s);
+  }
+  return Math.pow((hi - y) / Math.max(hi - target, 1e-12), t);
+}
+
+/**
+ * Weighted geometric mean Derringer-Suich composite desirability:
+ *   D = (prod_i d_i^{w_i})^(1 / sum_i w_i)
+ * Returns 0 cleanly whenever any individual response violates its constraint (d_i <= 0).
+ */
+export function computeCompositeDesirability(dVals: number[], weights: number[]): number {
+  if (dVals.length === 0 || dVals.length !== weights.length) return 0;
+  let wSum = 0;
+  let logSum = 0;
+  for (let i = 0; i < dVals.length; i++) {
+    const d = dVals[i];
+    if (!Number.isFinite(d) || d <= 0) return 0;
+    const w = Math.max(1e-6, Number.isFinite(weights[i]) ? weights[i] : 1.0);
+    wSum += w;
+    logSum += w * Math.log(Math.min(1, d));
+  }
+  if (wSum <= 0) return 0;
+  return Math.exp(logSum / wSum);
+}
+
+function normalizedConstraintViolation(y: number, spec: MultiResponseSpec): number {
+  const span = Math.max(spec.upper - spec.lower, 1e-6);
+  if (spec.goal === 'maximize') {
+    return y < spec.lower ? (spec.lower - y) / span : 0;
+  }
+  if (spec.goal === 'minimize') {
+    return y > spec.upper ? (y - spec.upper) / span : 0;
+  }
+  if (y < spec.lower) return (spec.lower - y) / span;
+  if (y > spec.upper) return (y - spec.upper) / span;
+  return 0;
+}
+
+interface FittedMultiModel {
+  spec: MultiResponseSpec;
+  rsm: RSMAnalyzeResponse;
+  termDefs: TermDef[];
+  ols: ReturnType<typeof solveOlsQR>;
+  msErr: number;
+  tCrit: number;
+  predictVec: (x: number[]) => number;
+  varianceFactorVec: (x: number[]) => number;
+}
+
+/**
+ * P1-1: Multi-Response RSM Analyzer & Derringer-Suich Composite Desirability Optimizer
+ * with Overlaid Sweet-Spot Contour Grid and Infeasible Region Detection.
+ */
+export function analyzeMultiResponseRsm(
+  req: MultiResponseRSMRequest
+): MultiResponseRSMResponse {
+  validateFactors(req.factors);
+  if (!Array.isArray(req.runs) || req.runs.length === 0 || req.runs.length > MAX_DOE_RUNS) {
+    throw new ValidationError(`Multi-response RSM requires between 4 and ${MAX_DOE_RUNS} runs.`);
+  }
+  if (!Array.isArray(req.responses) || req.responses.length < 2 || req.responses.length > 4) {
+    throw new ValidationError('Multi-response RSM requires between 2 and 4 response specifications.');
+  }
+
+  const factors = req.factors;
+  const k = factors.length;
+  const fittedModels: FittedMultiModel[] = [];
+
+  for (let rIdx = 0; rIdx < req.responses.length; rIdx++) {
+    const spec = req.responses[rIdx];
+    if (!Number.isFinite(spec.lower) || !Number.isFinite(spec.upper) || spec.upper <= spec.lower) {
+      throw new ValidationError(`Response '${spec.name}' must have upper bound strictly greater than lower bound.`);
+    }
+
+    const mappedRuns: DOERunRow[] = req.runs.map((run) => {
+      const val =
+        run.responses && spec.id in run.responses
+          ? run.responses[spec.id]
+          : rIdx === 0
+            ? run.response
+            : null;
+      return {
+        ...run,
+        response: val !== undefined ? val : null,
+      };
+    });
+
+    // Reuse existing validated single-response RSM analyzer for exact parity
+    const rsm = analyzeRsmModel({
+      factors,
+      runs: mappedRuns,
+      response_name: spec.name,
+      model_order: req.model_order ?? 'quadratic',
+      goal: spec.goal,
+      target_value: spec.target ?? null,
+      surface_x_factor: req.surface_x_factor,
+      surface_y_factor: req.surface_y_factor,
+      hold_values: req.hold_values,
+    });
+
+    // Rebuild QR predictor handle matching the selected order for fast grid/optimizer evaluation
+    const validRuns = mappedRuns.filter(
+      (r) => r.response !== null && r.response !== undefined && Number.isFinite(Number(r.response))
+    );
+    const termDefs = buildModelTerms(factors, rsm.model_order);
+    const codedVecs = validRuns.map((r) => factors.map((f) => r.coded[f.id] ?? 0));
+    const Xmat = codedVecs.map((xv) => termDefs.slice(1).map((td) => td.evalVec(xv)));
+    const yVec = validRuns.map((r) => Number(r.response));
+    const ols = solveOlsQR(Xmat, yVec, 1e-6);
+    const dfErr = Math.max(1, validRuns.length - termDefs.length);
+    const sse = ols.residuals.reduce((acc, e) => acc + e * e, 0);
+    const msErr = sse / dfErr;
+    const tCrit = tCritical(0.05, dfErr);
+
+    fittedModels.push({
+      spec,
+      rsm,
+      termDefs,
+      ols,
+      msErr,
+      tCrit,
+      predictVec: (x: number[]) => ols.predict(termDefs.slice(1).map((td) => td.evalVec(x))),
+      varianceFactorVec: (x: number[]) =>
+        ols.predictVarianceFactor(termDefs.slice(1).map((td) => td.evalVec(x))),
+    });
+  }
+
+  const region = inferExperimentalRegion(req.runs, factors);
+  const weights = fittedModels.map((m) => Math.max(1e-6, m.spec.weight ?? 1.0));
+
+  const evalComposite = (x: number[]): { D: number; dVals: number[]; preds: number[]; violation: number } => {
+    const preds = fittedModels.map((m) => m.predictVec(x));
+    const dVals = fittedModels.map((m, idx) => computeIndividualDesirability(preds[idx], m.spec));
+    const D = computeCompositeDesirability(dVals, weights);
+    let violation = 0;
+    for (let idx = 0; idx < fittedModels.length; idx++) {
+      const v = normalizedConstraintViolation(preds[idx], fittedModels[idx].spec);
+      violation += weights[idx] * v * v;
+    }
+    return { D, dVals, preds, violation };
+  };
+
+  // Multi-start deterministic grid + individual response optima seeds
+  const seeds: Array<{ x: number[]; D: number; violation: number }> = [];
+  const pushSeed = (rawX: number[]) => {
+    const x = projectToRegion(rawX, region);
+    const res = evalComposite(x);
+    seeds.push({ x, D: res.D, violation: res.violation });
+  };
+
+  pushSeed(new Array<number>(k).fill(0));
+  for (const m of fittedModels) {
+    pushSeed(factors.map((f) => m.rsm.optimization.optimal_coded[f.id] ?? 0));
+  }
+
+  const gridSteps = k <= 2 ? 19 : k === 3 ? 11 : 7;
+  const bound = region.boxBound;
+  const cur = new Array<number>(k).fill(0);
+  const walk = (dim: number) => {
+    if (dim === k) {
+      pushSeed(cur);
+      return;
+    }
+    for (let s = 0; s < gridSteps; s++) {
+      cur[dim] = -bound + (2 * bound * s) / (gridSteps - 1);
+      walk(dim + 1);
+    }
+  };
+  walk(0);
+
+  // Rank seeds: feasible points by highest D first, otherwise by lowest constraint violation
+  const compareScore = (a: { D: number; violation: number }, b: { D: number; violation: number }) => {
+    if (a.D > 0 || b.D > 0) return b.D - a.D;
+    return a.violation - b.violation;
+  };
+  seeds.sort(compareScore);
+
+  // Hooke-Jeeves style coordinate pattern search from top 10 distinct seeds (handles non-smooth D=0 boundary cleanly)
+  const topSeeds = seeds.slice(0, 10);
+  let bestX = topSeeds[0].x.slice();
+  let bestEval = evalComposite(bestX);
+
+  const isBetter = (
+    cand: { D: number; violation: number },
+    ref: { D: number; violation: number }
+  ): boolean => {
+    if (cand.D > ref.D + 1e-12) return true;
+    if (ref.D === 0 && cand.D === 0 && cand.violation < ref.violation - 1e-12) return true;
+    return false;
+  };
+
+  for (const seed of topSeeds) {
+    let x = seed.x.slice();
+    let curEval = evalComposite(x);
+    let step = 0.25 * region.radius;
+
+    while (step >= 1e-5) {
+      let improved = false;
+      for (let dim = 0; dim < k; dim++) {
+        for (const dir of [1, -1]) {
+          const trial = x.slice();
+          trial[dim] += dir * step;
+          const proj = projectToRegion(trial, region);
+          const trialEval = evalComposite(proj);
+          if (isBetter(trialEval, curEval)) {
+            x = proj;
+            curEval = trialEval;
+            improved = true;
+          }
+        }
+      }
+      if (!improved) {
+        step *= 0.5;
+      }
+    }
+
+    if (isBetter(curEval, bestEval)) {
+      bestX = x.slice();
+      bestEval = curEval;
+    }
+  }
+
+  const feasible = bestEval.D > 1e-9;
+  const optCoded: Record<string, number> = {};
+  const optNatural: Record<string, number> = {};
+  for (let j = 0; j < k; j++) {
+    optCoded[factors[j].id] = roundTo(bestX[j], 3);
+    optNatural[factors[j].id] = codedToNatural(bestX[j], factors[j]);
+  }
+
+  let feasibilityMessage: string | null = null;
+  if (!feasible) {
+    const conflicts: string[] = [];
+    for (let idx = 0; idx < fittedModels.length; idx++) {
+      const m = fittedModels[idx];
+      const pred = bestEval.preds[idx];
+      if (m.spec.goal === 'maximize' && pred <= m.spec.lower) {
+        conflicts.push(`${m.spec.name} predicted ${roundTo(pred, 2)} (lower bound ${m.spec.lower})`);
+      } else if (m.spec.goal === 'minimize' && pred >= m.spec.upper) {
+        conflicts.push(`${m.spec.name} predicted ${roundTo(pred, 2)} (upper bound ${m.spec.upper})`);
+      } else if (m.spec.goal === 'target' && (pred <= m.spec.lower || pred >= m.spec.upper)) {
+        conflicts.push(
+          `${m.spec.name} predicted ${roundTo(pred, 2)} (allowed [${m.spec.lower}, ${m.spec.upper}])`
+        );
+      }
+    }
+    feasibilityMessage =
+      conflicts.length > 0
+        ? `No operating point inside the experimental region satisfies all response constraints simultaneously (composite D = 0). Tightest conflicts at minimum-violation point: ${conflicts.join('; ')}. Relax one or more bounds or adjust factor ranges.`
+        : 'No operating point inside the experimental region achieved positive composite desirability (D = 0). Relax response bounds to open a feasible sweet-spot window.';
+  }
+
+  const models: MultiResponseModelSummary[] = fittedModels.map((m, idx) => {
+    const pred = bestEval.preds[idx];
+    const seMean = Math.sqrt(Math.max(0, m.msErr * m.varianceFactorVec(bestX)));
+    const halfCi = m.tCrit * seMean;
+    return {
+      response_id: m.spec.id,
+      response_name: m.spec.name,
+      units: m.spec.units ?? '',
+      goal: m.spec.goal,
+      lower: m.spec.lower,
+      upper: m.spec.upper,
+      target: m.spec.target ?? null,
+      weight: roundTo(weights[idx], 3),
+      model_order: m.rsm.model_order,
+      n_runs: m.rsm.n_runs,
+      r_squared: m.rsm.r_squared,
+      adj_r_squared: m.rsm.adj_r_squared,
+      pred_r_squared: m.rsm.pred_r_squared,
+      rmse: m.rsm.rmse,
+      f_stat: m.rsm.f_stat,
+      f_pvalue: m.rsm.f_pvalue,
+      lack_of_fit_p: m.rsm.lack_of_fit_p,
+      coded_equation: m.rsm.coded_equation,
+      terms: m.rsm.terms,
+      anova: m.rsm.anova,
+      predicted_at_optimum: roundTo(pred, 3),
+      ci_low_95: roundTo(pred - halfCi, 3),
+      ci_high_95: roundTo(pred + halfCi, 3),
+      individual_desirability: roundTo(bestEval.dVals[idx], 4),
+    };
+  });
+
+  // Build 25x25 Overlaid Sweet-Spot Contour Grids
+  const xFactor = factors.find((f) => f.id === req.surface_x_factor) ?? factors[0];
+  const yFactor =
+    factors.find((f) => f.id === req.surface_y_factor && f.id !== xFactor.id) ??
+    factors.find((f) => f.id !== xFactor.id) ??
+    factors[1];
+  const xIdx = factors.findIndex((f) => f.id === xFactor.id);
+  const yIdx = factors.findIndex((f) => f.id === yFactor.id);
+
+  const holdVec = factors.map((f, j) =>
+    req.hold_values && Number.isFinite(req.hold_values[f.id]) ? req.hold_values[f.id] : bestX[j]
+  );
+
+  const gridN = 25;
+  const surfX: number[] = [];
+  const surfY: number[] = [];
+  const desirabilityGrid: number[][] = [];
+  const feasibleMask: boolean[][] = [];
+  const responseGrids: Record<string, number[][]> = {};
+  for (const m of fittedModels) responseGrids[m.spec.id] = [];
+
+  for (let ix = 0; ix < gridN; ix++) {
+    const cx = -bound + (2 * bound * ix) / (gridN - 1);
+    surfX.push(codedToNatural(cx, xFactor));
+  }
+
+  let feasibleCells = 0;
+  for (let iy = 0; iy < gridN; iy++) {
+    const cy = -bound + (2 * bound * iy) / (gridN - 1);
+    surfY.push(codedToNatural(cy, yFactor));
+    const dRow: number[] = [];
+    const fRow: boolean[] = [];
+    const respRows: Record<string, number[]> = {};
+    for (const m of fittedModels) respRows[m.spec.id] = [];
+
+    for (let ix = 0; ix < gridN; ix++) {
+      const cx = -bound + (2 * bound * ix) / (gridN - 1);
+      const pt = holdVec.slice();
+      pt[xIdx] = cx;
+      pt[yIdx] = cy;
+      const ev = evalComposite(pt);
+      const isCellFeasible = ev.D > 1e-9;
+      if (isCellFeasible) feasibleCells++;
+      dRow.push(roundTo(ev.D, 4));
+      fRow.push(isCellFeasible);
+      for (let mIdx = 0; mIdx < fittedModels.length; mIdx++) {
+        respRows[fittedModels[mIdx].spec.id].push(roundTo(ev.preds[mIdx], 3));
+      }
+    }
+
+    desirabilityGrid.push(dRow);
+    feasibleMask.push(fRow);
+    for (const m of fittedModels) {
+      responseGrids[m.spec.id].push(respRows[m.spec.id]);
+    }
+  }
+
+  return {
+    feasible,
+    feasibility_message: feasibilityMessage,
+    composite_desirability: roundTo(bestEval.D, 4),
+    optimal_coded: optCoded,
+    optimal_natural: optNatural,
+    models,
+    surface_x_id: xFactor.id,
+    surface_y_id: yFactor.id,
+    surface_x_natural: surfX,
+    surface_y_natural: surfY,
+    desirability_grid: desirabilityGrid,
+    feasible_mask: feasibleMask,
+    feasible_fraction: roundTo(feasibleCells / (gridN * gridN), 4),
+    response_grids: responseGrids,
   };
 }

@@ -3,6 +3,7 @@ export type CellValue = string | number | boolean | null;
 export interface TabularDataset {
   columns: string[];
   rows: Record<string, CellValue>[];
+  badQualityCounts?: Record<string, number>;
 }
 
 export interface ColumnSummary {
@@ -10,6 +11,10 @@ export interface ColumnSummary {
   dtype: string;
   is_numeric: boolean;
   missing_count: number;
+  bad_quality_count?: number;
+  is_constant?: boolean;
+  is_frozen?: boolean;
+  frozen_run_max?: number;
   mean: number | null;
   std: number | null;
   min: number | null;
@@ -26,6 +31,8 @@ export interface DatasetUploadResponse {
   cols: number;
   columns: ColumnSummary[];
   preview: Record<string, CellValue>[];
+  bad_quality_total?: number;
+  frozen_columns?: string[];
 }
 
 export interface DatasetRowsResponse {
@@ -51,6 +58,9 @@ export interface PCARequest {
   variance_threshold?: number;
   confidence?: number;
   baseline_rows?: number | null;
+  baseline_start_row?: number | null;
+  baseline_end_row?: number | null;
+  lag_order?: number;
 }
 
 export interface PCAResponse {
@@ -58,6 +68,8 @@ export interface PCAResponse {
   dataset_id: string;
   feature_columns: string[];
   n_components: number;
+  lag_order: number;
+  augmented_feature_count: number;
   explained_variance_ratio: number[];
   cumulative_variance: number[];
   t2_limit: number;
@@ -207,6 +219,7 @@ export interface PCAModelEntry {
   modelId: string;
   datasetId: string;
   featureColumns: string[];
+  lagOrder?: number;
   mean: number[];
   std: number[];
   components: number[][];
@@ -216,6 +229,58 @@ export interface PCAModelEntry {
   t2Values: number[];
   speValues: number[];
   xScaled: number[][];
+}
+
+// --- P2-2: PLS1 Soft-Sensor Modeling ---
+
+export interface PLSRequest {
+  dataset_id: string;
+  predictor_columns: string[];
+  target_column: string;
+  n_components?: number | null;
+  train_fraction?: number;
+  label_column?: string | null;
+  normal_label?: string | null;
+  normal_only?: boolean;
+  baseline_start_row?: number | null;
+  baseline_end_row?: number | null;
+}
+
+export interface PLSVipItem {
+  feature: string;
+  vip: number;
+  coef_std: number;
+  coef_natural: number;
+}
+
+export interface PLSResponse {
+  dataset_id: string;
+  target_column: string;
+  predictor_columns: string[];
+  n_components: number;
+  n_train: number;
+  n_val: number;
+  n_total: number;
+  r2_cal: number;
+  q2_val: number;
+  rmsec: number;
+  rmsep: number;
+  mae_val: number;
+  bias_val: number;
+  x_var_explained: number[];
+  y_var_explained: number[];
+  vip_scores: PLSVipItem[];
+  intercept_natural: number;
+  timestamps: (string | number)[];
+  actual: number[];
+  predicted: number[];
+  residuals: number[];
+  is_val: boolean[];
+  t2_values: number[];
+  t2_limit: number;
+  extrapolation_rate_val: number;
+  equation_summary: string;
+  warning: string | null;
 }
 
 export interface SupervisedModelEntry {
@@ -243,6 +308,8 @@ export interface SPCRequest {
   label_column?: string | null;
   normal_label?: string | null;
   use_normal_baseline?: boolean;
+  baseline_start_row?: number | null;
+  baseline_end_row?: number | null;
 }
 
 export interface SPCViolation {
@@ -414,6 +481,7 @@ export interface DOERunRow {
   coded: Record<string, number>;
   natural: Record<string, number>;
   response: number | null;
+  responses?: Record<string, number | null>;
 }
 
 export interface DOEGenerateRequest {
@@ -526,3 +594,144 @@ export interface RSMAnalyzeResponse {
   profiler_slices: RSMProfileSlice[];
   aliasing_note?: string;
 }
+
+// --- P1-1: Multi-Response DOE / RSM Desirability & Overlaid Contour Plots ---
+
+export interface MultiResponseSpec {
+  id: string;
+  name: string;
+  units?: string;
+  goal: OptimizationGoal;
+  lower: number;
+  upper: number;
+  target?: number | null;
+  weight?: number;
+  shape_s?: number;
+  shape_t?: number;
+}
+
+export interface DOEMultiSimulateRequest {
+  factors: DOEFactorSpec[];
+  runs: DOERunRow[];
+  noise_std?: number;
+  seed?: number;
+}
+
+export interface DOEMultiSimulateResponse {
+  runs: DOERunRow[];
+  response_specs: MultiResponseSpec[];
+}
+
+export interface MultiResponseRSMRequest {
+  factors: DOEFactorSpec[];
+  runs: DOERunRow[];
+  responses: MultiResponseSpec[];
+  model_order?: RSMModelOrder;
+  surface_x_factor?: string;
+  surface_y_factor?: string;
+  hold_values?: Record<string, number>;
+}
+
+export interface MultiResponseModelSummary {
+  response_id: string;
+  response_name: string;
+  units: string;
+  goal: OptimizationGoal;
+  lower: number;
+  upper: number;
+  target: number | null;
+  weight: number;
+  model_order: RSMModelOrder;
+  n_runs: number;
+  r_squared: number;
+  adj_r_squared: number;
+  pred_r_squared: number;
+  rmse: number;
+  f_stat: number;
+  f_pvalue: number;
+  lack_of_fit_p: number | null;
+  coded_equation: string;
+  terms: RSMTermResult[];
+  anova: AnovaRow[];
+  predicted_at_optimum: number;
+  ci_low_95: number;
+  ci_high_95: number;
+  individual_desirability: number;
+}
+
+export interface MultiResponseRSMResponse {
+  feasible: boolean;
+  feasibility_message: string | null;
+  composite_desirability: number;
+  optimal_coded: Record<string, number>;
+  optimal_natural: Record<string, number>;
+  models: MultiResponseModelSummary[];
+  surface_x_id: string;
+  surface_y_id: string;
+  surface_x_natural: number[];
+  surface_y_natural: number[];
+  desirability_grid: number[][];
+  feasible_mask: boolean[][];
+  feasible_fraction: number;
+  response_grids: Record<string, number[][]>;
+}
+
+// --- P0-4: Persistent Project Snapshot (.procsense.json) ---
+
+export interface ProjectSnapshotMetadata {
+  id: string;
+  name: string;
+  description?: string;
+  createdAt: string;
+  updatedAt: string;
+  appVersion: string;
+}
+
+export interface ProjectSnapshot {
+  schemaVersion: '1.0';
+  metadata: ProjectSnapshotMetadata;
+  pid: {
+    nodes: unknown[];
+    edges: unknown[];
+    tagRegistry: Record<string, unknown>;
+    faultNodeMap?: Record<string, string[]>;
+    theme?: 'dark' | 'light' | 'blueprint';
+    viewport?: { x: number; y: number; zoom: number } | null;
+  };
+  dataset: {
+    datasetId: string;
+    filename: string;
+    table: TabularDataset;
+    cleaningStrategy?: string | null;
+  } | null;
+  analytics: {
+    pcaResult?: PCAResponse | unknown | null;
+    pcaModel?: PCAModelEntry | null;
+    plsResult?: PLSResponse | unknown | null;
+    supervisedResult?: SupervisedFDDResponse | unknown | null;
+    noiseStressResult?: NoiseStressTestResponse | unknown | null;
+    spcResult?: SPCResponse | unknown | null;
+    capabilityResult?: CapabilityResponse | unknown | null;
+    regressionResult?: RegressionResponse | unknown | null;
+  };
+  doe: {
+    designType?: DOEDesignType;
+    factors?: DOEFactorSpec[];
+    runs?: DOERunRow[];
+    responseName?: string;
+    multiResponses?: MultiResponseSpec[];
+    rsmResult?: RSMAnalyzeResponse | unknown | null;
+    multiRsmResult?: MultiResponseRSMResponse | unknown | null;
+  } | null;
+}
+
+export interface ProjectListItem {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  schemaVersion: '1.0';
+  hasDataset: boolean;
+  datasetFilename: string | null;
+}
+

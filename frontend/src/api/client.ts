@@ -106,6 +106,13 @@ export const api = {
     });
   },
 
+  async loadSampleHistorian(signal?: AbortSignal): Promise<DatasetInfo> {
+    return authFetch<DatasetInfo>('/data/load-sample-historian', {
+      method: 'POST',
+      signal,
+    });
+  },
+
   async getDatasetRows(
     datasetId: string,
     offset = 0,
@@ -142,15 +149,41 @@ export const api = {
     payload: {
       dataset_id: string;
       feature_columns: string[];
-      label_column?: string;
-      normal_label?: string;
+      label_column?: string | null;
+      normal_label?: string | null;
       n_components?: number | null;
       variance_threshold?: number;
       confidence?: number;
+      baseline_start_row?: number | null;
+      baseline_end_row?: number | null;
+      lag_order?: number;
     },
     signal?: AbortSignal
   ): Promise<PCAResult> {
     return authFetch<PCAResult>('/fdd/pca', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async runPLS(
+    payload: {
+      dataset_id: string;
+      predictor_columns: string[];
+      target_column: string;
+      n_components?: number | null;
+      train_fraction?: number;
+      label_column?: string | null;
+      normal_label?: string | null;
+      normal_only?: boolean;
+      baseline_start_row?: number | null;
+      baseline_end_row?: number | null;
+    },
+    signal?: AbortSignal
+  ): Promise<import('../types').PLSResult> {
+    return authFetch<import('../types').PLSResult>('/fdd/pls', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -239,6 +272,8 @@ export const api = {
       label_column?: string;
       normal_label?: string;
       use_normal_baseline?: boolean;
+      baseline_start_row?: number | null;
+      baseline_end_row?: number | null;
     },
     signal?: AbortSignal
   ): Promise<SPCResult> {
@@ -343,6 +378,108 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async simulateMultiDoe(
+    payload: {
+      factors: DOEFactorSpec[];
+      runs: DOERunRow[];
+      noise_std?: number;
+      seed?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<import('../types').DOEMultiSimulateResult> {
+    return authFetch('/doe/simulate-multi', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async analyzeMultiRsm(
+    payload: {
+      factors: DOEFactorSpec[];
+      runs: DOERunRow[];
+      responses: import('../types').MultiResponseSpec[];
+      model_order?: RSMModelOrder;
+      surface_x_factor?: string;
+      surface_y_factor?: string;
+      hold_values?: Record<string, number>;
+    },
+    signal?: AbortSignal
+  ): Promise<import('../types').MultiResponseRSMResult> {
+    return authFetch('/doe/analyze-multi', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async listProjects(signal?: AbortSignal): Promise<{
+    projects: import('../types').ProjectListItem[];
+    storage_backend: 'filesystem' | 'memory';
+  }> {
+    return authFetch('/projects', { signal });
+  },
+
+  async saveProject(
+    payload: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<{
+    project: import('../types').ProjectListItem;
+    storage_backend: 'filesystem' | 'memory';
+  }> {
+    return authFetch('/projects/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async exportProjectBlob(projectId: string, gzip = false): Promise<Blob> {
+    const token = await ensureSession();
+    const res = await fetch(
+      `${API_BASE}/projects/${encodeURIComponent(projectId)}/export${gzip ? '?gzip=1' : ''}`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+    if (!res.ok) {
+      let detail = `HTTP ${res.status}`;
+      try {
+        const err = await res.json();
+        detail = err.detail || detail;
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+    return res.blob();
+  },
+
+  async importProject(
+    snapshotJson: unknown,
+    signal?: AbortSignal
+  ): Promise<import('../types').ProjectImportResponse> {
+    return authFetch('/projects/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(snapshotJson),
+      signal,
+    });
+  },
+
+  async deleteProject(
+    projectId: string,
+    signal?: AbortSignal
+  ): Promise<{ deleted: boolean; id: string }> {
+    return authFetch(`/projects/${encodeURIComponent(projectId)}`, {
+      method: 'DELETE',
       signal,
     });
   },

@@ -82,12 +82,13 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
   const varianceThreshold = req.variance_threshold ?? 0.9;
   const confidence = req.confidence ?? 0.99;
   const normalLabel = req.normal_label === undefined ? 'Normal' : req.normal_label;
+  const lagOrder = Math.max(0, Math.min(5, Math.floor(req.lag_order ?? 0)));
 
   const xAll = prepareNumericMatrix(table, cols);
   const nTotal = xAll.length;
   const p = cols.length;
-  if (nTotal < 6) {
-    throw new ValidationError('PCA requires at least 6 rows.');
+  if (nTotal < 6 + lagOrder) {
+    throw new ValidationError(`PCA with lag order ${lagOrder} requires at least ${6 + lagOrder} rows.`);
   }
 
   let labelsList: string[] | null = null;
@@ -108,7 +109,26 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
 
   let xTrain: number[][];
   let baselineWarning: string | null = null;
-  if (normalCount >= Math.max(10, p + 2)) {
+  const hasExplicitWindow =
+    (req.baseline_start_row !== null && req.baseline_start_row !== undefined) ||
+    (req.baseline_end_row !== null && req.baseline_end_row !== undefined);
+
+  if (hasExplicitWindow) {
+    const rawStart = req.baseline_start_row ?? 0;
+    const rawEnd = req.baseline_end_row ?? nTotal - 1;
+    const startIdx = Math.max(0, Math.min(nTotal - 1, Math.floor(rawStart)));
+    const endIdx = Math.max(startIdx, Math.min(nTotal - 1, Math.floor(rawEnd)));
+    const winLen = endIdx - startIdx + 1;
+    if (winLen < 5) {
+      throw new ValidationError(
+        `Baseline row window [${startIdx}..${endIdx}] contains only ${winLen} rows; PCA requires at least 5 baseline rows.`
+      );
+    }
+    xTrain = xAll.slice(startIdx, endIdx + 1);
+    if (winLen < p + 2) {
+      baselineWarning = `Baseline window [${startIdx}..${endIdx}] has ${winLen} rows for ${p} features; covariance rank may be limited.`;
+    }
+  } else if (normalCount >= Math.max(10, p + 2)) {
     xTrain = xAll.filter((_, i) => normalMask[i]);
   } else {
     if (req.label_column && normalLabel && normalCount === 0) {
@@ -125,6 +145,7 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
   const mean = new Array<number>(p).fill(0);
   const std = new Array<number>(p).fill(1);
   const constantColumns: string[] = [];
+  let nonZeroVarianceCols = 0;
 
   for (let i = 0; i < nTr; i++) {
     for (let j = 0; j < p; j++) mean[j] += xTrain[i][j];
@@ -147,28 +168,75 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
         allSq += d * d;
       }
       const sAll = nTotal > 1 ? Math.sqrt(allSq / (nTotal - 1)) : 1.0;
-      std[j] = sAll >= 1e-9 ? sAll : 1.0;
+      if (sAll >= 1e-9) {
+        std[j] = sAll;
+        nonZeroVarianceCols++;
+      } else {
+        std[j] = 1.0;
+      }
     } else {
       std[j] = s;
+      nonZeroVarianceCols++;
     }
+  }
+
+  if (nonZeroVarianceCols === 0) {
+    throw new ValidationError(
+      'All selected feature columns are constant (zero variance). Exclude frozen sensors before fitting PCA.'
+    );
   }
 
   const xTrainScaled = xTrain.map((row) => row.map((v, j) => (v - mean[j]) / std[j]));
   const xAllScaled = xAll.map((row) => row.map((v, j) => (v - mean[j]) / std[j]));
 
-  // Sample covariance matrix of X_train_scaled (ddof=1)
-  const cov: number[][] = Array.from({ length: p }, () => new Array<number>(p).fill(0));
-  const denom = Math.max(1, nTr - 1);
-  for (let i = 0; i < nTr; i++) {
-    const row = xTrainScaled[i];
-    for (let a = 0; a < p; a++) {
-      for (let b = a; b < p; b++) {
+  // Dynamic PCA (Ku, Storer & Georgakis, 1995): time-lagged augmentation X_aug(t) = [x(t), x(t-1), ..., x(t-h)]
+  let xTrainModel = xTrainScaled;
+  let xAllModel = xAllScaled;
+  let pModel = p;
+  if (lagOrder > 0) {
+    if (nTr < lagOrder + 5) {
+      throw new ValidationError(
+        `Dynamic PCA with lag order h=${lagOrder} requires at least ${lagOrder + 5} baseline rows (got ${nTr}).`
+      );
+    }
+    pModel = p * (lagOrder + 1);
+    xTrainModel = [];
+    for (let t = lagOrder; t < nTr; t++) {
+      const aug = new Array<number>(pModel);
+      for (let lag = 0; lag <= lagOrder; lag++) {
+        const src = xTrainScaled[t - lag];
+        const offset = lag * p;
+        for (let j = 0; j < p; j++) aug[offset + j] = src[j];
+      }
+      xTrainModel.push(aug);
+    }
+    xAllModel = new Array<number[]>(nTotal);
+    for (let t = 0; t < nTotal; t++) {
+      const aug = new Array<number>(pModel);
+      for (let lag = 0; lag <= lagOrder; lag++) {
+        const src = xAllScaled[Math.max(0, t - lag)];
+        const offset = lag * p;
+        for (let j = 0; j < p; j++) aug[offset + j] = src[j];
+      }
+      xAllModel[t] = aug;
+    }
+  }
+
+  const nTrModel = xTrainModel.length;
+
+  // Sample covariance matrix of X_train_model (ddof=1)
+  const cov: number[][] = Array.from({ length: pModel }, () => new Array<number>(pModel).fill(0));
+  const denom = Math.max(1, nTrModel - 1);
+  for (let i = 0; i < nTrModel; i++) {
+    const row = xTrainModel[i];
+    for (let a = 0; a < pModel; a++) {
+      for (let b = a; b < pModel; b++) {
         cov[a][b] += row[a] * row[b];
       }
     }
   }
-  for (let a = 0; a < p; a++) {
-    for (let b = a; b < p; b++) {
+  for (let a = 0; a < pModel; a++) {
+    for (let b = a; b < pModel; b++) {
       cov[a][b] /= denom;
       cov[b][a] = cov[a][b];
     }
@@ -180,7 +248,7 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
   // Numerical rank cap: prevent dividing T^2 by collinear / zero eigenvalues
   const rankTol = maxEig * 1e-6;
   const numericalRank = Math.max(1, allEigvals.filter((v) => v > rankTol).length);
-  const maxValidK = Math.max(1, Math.min(numericalRank, p - 1, Math.max(1, nTr - 2)));
+  const maxValidK = Math.max(1, Math.min(numericalRank, pModel - 1, Math.max(1, nTrModel - 2)));
 
   const totalVar = allEigvals.reduce((a, b) => a + b, 0) || 1.0;
   const explainedVarRatioAll = allEigvals.map((v) => v / totalVar);
@@ -210,19 +278,19 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
   const speValues = new Array<number>(nTotal);
 
   for (let i = 0; i < nTotal; i++) {
-    const x = xAllScaled[i];
+    const x = xAllModel[i];
     const tScores = new Array<number>(k);
     let t2 = 0;
     for (let c = 0; c < k; c++) {
       let dot = 0;
       const pc = pLoadings[c];
-      for (let j = 0; j < p; j++) dot += x[j] * pc[j];
+      for (let j = 0; j < pModel; j++) dot += x[j] * pc[j];
       tScores[c] = dot;
       t2 += (dot * dot) / eigvals[c];
     }
 
     let spe = 0;
-    for (let j = 0; j < p; j++) {
+    for (let j = 0; j < pModel; j++) {
       let xHat = 0;
       for (let c = 0; c < k; c++) xHat += tScores[c] * pLoadings[c][j];
       const e = x[j] - xHat;
@@ -235,11 +303,11 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
 
   // Hotelling's T^2 limit (F-distribution)
   let t2Limit: number;
-  if (nTr > k) {
-    const fCrit = fInv(confidence, k, nTr - k);
-    t2Limit = ((k * (nTr - 1) * (nTr + 1)) / (nTr * (nTr - k))) * fCrit;
+  if (nTrModel > k) {
+    const fCrit = fInv(confidence, k, nTrModel - k);
+    t2Limit = ((k * (nTrModel - 1) * (nTrModel + 1)) / (nTrModel * (nTrModel - k))) * fCrit;
   } else {
-    const sorted = t2Values.slice(0, nTr).sort((a, b) => a - b);
+    const sorted = t2Values.slice(0, nTrModel).sort((a, b) => a - b);
     t2Limit = quantileSorted(sorted, confidence);
   }
 
@@ -251,7 +319,8 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
     const theta1 = remSum;
     const theta2 = remEigvals.reduce((a, v) => a + v * v, 0);
     const theta3 = remEigvals.reduce((a, v) => a + v * v * v, 0);
-    const h0 = Math.max(0.05, 1.0 - (2.0 * theta1 * theta3) / (3.0 * theta2 * theta2 + 1e-12));
+    const h0Denom = 3.0 * theta2 * theta2;
+    const h0 = h0Denom > 1e-30 ? Math.max(0.05, 1.0 - (2.0 * theta1 * theta3) / h0Denom) : 1.0;
     const cAlpha = normInv(confidence);
     const term =
       (cAlpha * Math.sqrt(2.0 * theta2 * h0 * h0)) / theta1 +
@@ -293,6 +362,7 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
       modelId,
       datasetId: req.dataset_id,
       featureColumns: cols,
+      lagOrder,
       mean,
       std,
       components: pLoadings,
@@ -301,7 +371,7 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
       speLimit,
       t2Values,
       speValues,
-      xScaled: xAllScaled,
+      xScaled: xAllModel,
     },
     sessionId
   );
@@ -319,6 +389,8 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
     dataset_id: req.dataset_id,
     feature_columns: cols,
     n_components: k,
+    lag_order: lagOrder,
+    augmented_feature_count: pModel,
     explained_variance_ratio: explainedVarRatioAll.slice(0, k).map((v) => roundTo(v, 5)),
     cumulative_variance: cumVarAll.slice(0, k).map((v) => roundTo(v, 5)),
     t2_limit: roundTo(t2Limit, 4),
@@ -349,31 +421,34 @@ export function computePcaContributions(
   const x = m.xScaled[rowIndex];
   const P = m.components;
   const k = P.length;
-  const p = x.length;
+  const pAug = x.length;
+  const pBase = m.featureColumns.length;
 
   // Complete Decomposition Contributions (Alcala & Qin, 2009):
   // c_j^{T^2} = (P^T Lambda^{-1/2} P x)_j^2,  c_j^{SPE} = (x_j - xHat_j)^2
+  // For Dynamic PCA (pAug = pBase * (lagOrder + 1)), sum lag contributions back to physical sensors.
   const pxScaled = new Array<number>(k);
   const pxRaw = new Array<number>(k);
   for (let c = 0; c < k; c++) {
     let dot = 0;
-    for (let j = 0; j < p; j++) dot += P[c][j] * x[j];
+    for (let j = 0; j < pAug; j++) dot += P[c][j] * x[j];
     pxRaw[c] = dot;
     pxScaled[c] = dot / Math.sqrt(m.eigenvalues[c]);
   }
 
-  const t2Contrib = new Array<number>(p);
-  const speContrib = new Array<number>(p);
-  for (let j = 0; j < p; j++) {
+  const t2Contrib = new Array<number>(pBase).fill(0);
+  const speContrib = new Array<number>(pBase).fill(0);
+  for (let j = 0; j < pAug; j++) {
     let halfMx = 0;
     let xHat = 0;
     for (let c = 0; c < k; c++) {
       halfMx += P[c][j] * pxScaled[c];
       xHat += P[c][j] * pxRaw[c];
     }
-    t2Contrib[j] = halfMx * halfMx;
+    const baseIdx = j % pBase;
+    t2Contrib[baseIdx] += halfMx * halfMx;
     const e = x[j] - xHat;
-    speContrib[j] = e * e;
+    speContrib[baseIdx] += e * e;
   }
 
   const t2Val = m.t2Values[rowIndex];
@@ -406,7 +481,7 @@ export function computePcaContributions(
   const t2Map: Record<string, number> = {};
   const speMap: Record<string, number> = {};
 
-  for (let j = 0; j < p; j++) {
+  for (let j = 0; j < pBase; j++) {
     const col = m.featureColumns[j];
     t2Map[col] = roundTo(t2Contrib[j], 5);
     speMap[col] = roundTo(speContrib[j], 5);

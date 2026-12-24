@@ -4,6 +4,7 @@ dist/
 dist-server/
 frontend/node_modules/
 frontend/dist/
+data/
 *.log
 npm-debug.log*
 

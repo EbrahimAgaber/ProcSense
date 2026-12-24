@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import {
   Router,
   type NextFunction,
@@ -26,8 +27,10 @@ import {
   tableToRecords,
 } from './dataService.ts';
 import {
+  analyzeMultiResponseRsm,
   analyzeRsmModel,
   generateDoeDesign,
+  simulateMultiResponsePilot,
   simulatePilotResponses,
 } from './doeService.ts';
 import {
@@ -40,38 +43,60 @@ import {
   computePcaContributions,
   fitPcaMonitoring,
 } from './fddService.ts';
+import { fitPlsSoftSensor } from './plsService.ts';
+import { SeededRandom } from './mathStats.ts';
 import {
   runCapabilityAnalysis,
   runRegressionAnalysis,
   runSpcAnalysis,
 } from './statsService.ts';
+import { createProjectStore, type IProjectStore } from './storage/ProjectStore.ts';
 import { SAMPLE_DATA_PATH, store } from './store.ts';
+import type { ProjectSnapshot } from './types.ts';
 import {
   capabilityRequestSchema,
   dataCleanSchema,
   doeGenerateSchema,
+  doeMultiSimulateSchema,
   doeSimulateSchema,
+  multiResponseRsmSchema,
   noiseStressTestSchema,
   parseOrThrow,
   pcaContributionSchema,
   pcaRequestSchema,
+  plsRequestSchema,
+  projectSaveRequestSchema,
+  projectSnapshotSchema,
   regressionRequestSchema,
   rsmAnalyzeSchema,
   spcRequestSchema,
   supervisedFddSchema,
 } from './validation.ts';
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 15 * 1024 * 1024, files: 1 },
-});
+function getMaxUploadMb(): number {
+  const parsed = Number(process.env.MAX_UPLOAD_MB);
+  if (Number.isFinite(parsed) && parsed >= 1) {
+    return Math.min(200, Math.floor(parsed));
+  }
+  return 50;
+}
 
 export interface ApiRouterOptions {
   disableRateLimit?: boolean;
+  dataDir?: string;
+  projectStore?: IProjectStore;
+  trainingTimeoutMs?: number;
 }
 
 export function createApiRouter(options: ApiRouterOptions = {}): Router {
   const router = Router();
+  const maxUploadMb = getMaxUploadMb();
+  const upload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: maxUploadMb * 1024 * 1024, files: 1 },
+  });
+  const projectStore: IProjectStore =
+    options.projectStore ?? createProjectStore(options.dataDir ?? process.env.DATA_DIR);
 
   const heavyComputeLimiter = options.disableRateLimit
     ? (_req: Request, _res: Response, next: NextFunction) => next()
@@ -85,7 +110,12 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
 
   // Public health & session endpoints
   router.get('/health', (_req: Request, res: Response) => {
-    res.json({ status: 'ok', service: 'process-intelligence-workbench' });
+    res.json({
+      status: 'ok',
+      service: 'process-intelligence-workbench',
+      storage_backend: projectStore.backendName,
+      max_upload_mb: maxUploadMb,
+    });
   });
 
   router.post('/session', (_req: Request, res: Response) => {
@@ -147,6 +177,69 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
       next(err);
     }
   });
+
+  /**
+   * Quick-Start Scenario 2: Realistic unlabeled plant historian extract with
+   * SCADA bad-quality tokens (BAD, #N/A, CommFail, I/O Timeout), a frozen transmitter (PT-101),
+   * and an unlabelled fouling/cooling-degradation drift starting at minute 360.
+   */
+  router.post(
+    '/data/load-sample-historian',
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        const rng = new SeededRandom(202604);
+        const header = 'time_min,TT-101,TT-102,LT-101,FT-101,FT-102,PT-101,AT-101,TC-101.OP,LC-101.OP';
+        const lines: string[] = [header];
+        const badTokens = ['BAD', '#N/A', 'CommFail', 'I/O Timeout', 'Shutdown'];
+        let ttPrev = 350.0;
+        let tjPrev = 316.8;
+        for (let t = 0; t < 600; t++) {
+          const drift = t >= 360 ? (t - 360) * 0.045 : 0;
+          const ft101 = 100 + 1.1 * Math.sin(t / 18) + rng.normal(0, 0.45);
+          const ttTarget = 350.0 + drift + 0.08 * (ft101 - 100);
+          const tt101 = 0.72 * ttPrev + 0.28 * ttTarget + rng.normal(0, 0.28);
+          ttPrev = tt101;
+          const tcOp = Math.min(98, Math.max(10, 50 + 2.4 * (tt101 - 350.0) + rng.normal(0, 0.4)));
+          const ft102 = 80 + 0.45 * (tcOp - 50) - (t >= 360 ? (t - 360) * 0.04 : 0) + rng.normal(0, 0.4);
+          const tjTarget = 316.8 + 0.55 * (tt101 - 350.0) - 0.12 * (ft102 - 80);
+          const tt102 = 0.75 * tjPrev + 0.25 * tjTarget + rng.normal(0, 0.22);
+          tjPrev = tt102;
+          const lt101 = 60.0 + 0.04 * (ft101 - 100) + rng.normal(0, 0.35);
+          const lcOp = 50.0 + 1.2 * (lt101 - 60.0) + rng.normal(0, 0.35);
+          const pt101 = 2.105; // Frozen / stuck transmitter!
+          const at101 = Math.max(
+            0.05,
+            0.262 - 0.0085 * (tt101 - 350.0) + 0.0012 * (ft101 - 100) + rng.normal(0, 0.003)
+          );
+
+          const cells = [
+            String(t),
+            t === 42 || t === 412 ? badTokens[t % badTokens.length] : tt101.toFixed(3),
+            t === 188 ? 'CommFail' : tt102.toFixed(3),
+            lt101.toFixed(3),
+            t === 295 || t === 510 ? badTokens[(t + 1) % badTokens.length] : ft101.toFixed(3),
+            ft102.toFixed(3),
+            pt101.toFixed(3),
+            t === 115 ? 'I/O Timeout' : at101.toFixed(4),
+            tcOp.toFixed(2),
+            lcOp.toFixed(2),
+          ];
+          lines.push(cells.join(','));
+        }
+        const csvBuffer = Buffer.from(lines.join('\n'), 'utf8');
+        const table = parseUploadedFile('plant_historian_unlabeled_audit.csv', csvBuffer);
+        const entry = store.putDataset(
+          'plant_historian_unlabeled_audit.csv',
+          table,
+          'sample_historian_unlabeled_v1',
+          req.sessionId
+        );
+        res.json(buildUploadResponse(entry.datasetId, entry.filename, entry.table));
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
 
   router.get('/data/:datasetId/rows', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
@@ -229,14 +322,32 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
     }
   });
 
+  router.post('/fdd/pls', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(plsRequestSchema, req.body);
+      const result = fitPlsSoftSensor(body, req.sessionId);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.post(
     '/fdd/supervised/train',
     heavyComputeLimiter,
     async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
       try {
         const body = parseOrThrow(supervisedFddSchema, req.body);
         const ds = store.getDataset(body.dataset_id, req.sessionId);
-        const core = await trainSupervisedInWorker(ds.table, body);
+        const core = await trainSupervisedInWorker(ds.table, body, {
+          timeoutMs: options.trainingTimeoutMs,
+          signal: ac.signal,
+        });
         const modelId = `fdd_${crypto.randomBytes(5).toString('hex')}`;
         store.putSupervisedModel(
           {
@@ -255,7 +366,9 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
           ...response,
         });
       } catch (err) {
-        next(err);
+        if (!res.headersSent) next(err);
+      } finally {
+        res.off('close', onClose);
       }
     }
   );
@@ -264,13 +377,23 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
     '/fdd/noise-stress-test',
     heavyComputeLimiter,
     async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
       try {
         const body = parseOrThrow(noiseStressTestSchema, req.body);
         const ds = store.getDataset(body.dataset_id, req.sessionId);
-        const result = await runNoiseStressTestInWorker(ds.table, body);
+        const result = await runNoiseStressTestInWorker(ds.table, body, {
+          timeoutMs: options.trainingTimeoutMs,
+          signal: ac.signal,
+        });
         res.json(result);
       } catch (err) {
-        next(err);
+        if (!res.headersSent) next(err);
+      } finally {
+        res.off('close', onClose);
       }
     }
   );
@@ -341,6 +464,190 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
     }
   );
 
+  router.post(
+    '/doe/simulate-multi',
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        const body = parseOrThrow(doeMultiSimulateSchema, req.body);
+        const result = simulateMultiResponsePilot(body);
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    '/doe/analyze-multi',
+    heavyComputeLimiter,
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        const body = parseOrThrow(multiResponseRsmSchema, req.body);
+        const result = analyzeMultiResponseRsm(body);
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // --- P0-4: Persistent Project Save / Export / Import endpoints ---
+  router.get('/projects', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const projects = await projectStore.listProjects(req.sessionId!);
+      res.json({ projects, storage_backend: projectStore.backendName });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/projects/save', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(projectSaveRequestSchema, req.body);
+      const now = new Date().toISOString();
+      const projectId = body.id || `proj_${crypto.randomBytes(5).toString('hex')}`;
+
+      let datasetBlock: ProjectSnapshot['dataset'] = null;
+      if (body.dataset_id) {
+        const ds = store.getDataset(body.dataset_id, req.sessionId);
+        datasetBlock = {
+          datasetId: ds.datasetId,
+          filename: ds.filename,
+          table: ds.table,
+          cleaningStrategy: body.cleaning_strategy ?? null,
+        };
+      }
+
+      let pcaModelEntry: ProjectSnapshot['analytics']['pcaModel'] = null;
+      if (body.pca_model_id) {
+        try {
+          pcaModelEntry = store.getPcaModel(body.pca_model_id, req.sessionId);
+        } catch {
+          pcaModelEntry = null;
+        }
+      }
+
+      const snapshot: ProjectSnapshot = {
+        schemaVersion: '1.0',
+        metadata: {
+          id: projectId,
+          name: body.name,
+          description: body.description,
+          createdAt: now,
+          updatedAt: now,
+          appVersion: '0.3.0',
+        },
+        pid: body.pid,
+        dataset: datasetBlock,
+        analytics: {
+          pcaResult: body.analytics?.pcaResult ?? null,
+          pcaModel: pcaModelEntry,
+          plsResult: body.analytics?.plsResult ?? null,
+          supervisedResult: body.analytics?.supervisedResult ?? null,
+          noiseStressResult: body.analytics?.noiseStressResult ?? null,
+          spcResult: body.analytics?.spcResult ?? null,
+          capabilityResult: body.analytics?.capabilityResult ?? null,
+          regressionResult: body.analytics?.regressionResult ?? null,
+        },
+        doe: body.doe ?? null,
+      };
+
+      const saved = await projectStore.saveProject(req.sessionId!, snapshot);
+      res.json({
+        project: saved,
+        storage_backend: projectStore.backendName,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/projects/:id/export', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const projectId = String(req.params.id);
+      const snapshot = await projectStore.getProject(req.sessionId!, projectId);
+      const safeName =
+        snapshot.metadata.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || projectId;
+      const jsonStr = JSON.stringify(snapshot, null, 2);
+      const useGzip = String(req.query.gzip ?? '') === '1' || String(req.query.gzip ?? '') === 'true';
+
+      if (useGzip) {
+        const gz = zlib.gzipSync(Buffer.from(jsonStr, 'utf8'));
+        res.setHeader('Content-Type', 'application/gzip');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${safeName}.procsense.json.gz"`
+        );
+        res.send(gz);
+        return;
+      }
+
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${safeName}.procsense.json"`
+      );
+      res.send(jsonStr);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/projects/import', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const snapshot = parseOrThrow(projectSnapshotSchema, req.body) as ProjectSnapshot;
+
+      let restoredDatasetInfo: ReturnType<typeof buildUploadResponse> | null = null;
+      let restoredRows: Record<string, unknown>[] = [];
+
+      if (snapshot.dataset) {
+        const entry = store.putDataset(
+          snapshot.dataset.filename,
+          snapshot.dataset.table,
+          snapshot.dataset.datasetId,
+          req.sessionId
+        );
+        restoredDatasetInfo = buildUploadResponse(entry.datasetId, entry.filename, entry.table);
+        restoredRows = tableToRecords(entry.table, 0, Math.min(entry.table.rows.length, 5000));
+      }
+
+      if (snapshot.analytics?.pcaModel) {
+        store.putPcaModel(snapshot.analytics.pcaModel, req.sessionId);
+      }
+
+      const saved = await projectStore.saveProject(req.sessionId!, snapshot);
+      res.json({
+        project: saved,
+        storage_backend: projectStore.backendName,
+        snapshot: {
+          ...snapshot,
+          // Omit heavy raw table rows from the snapshot mirror since dataset_info + rows are returned cleanly
+          dataset: snapshot.dataset
+            ? {
+                datasetId: snapshot.dataset.datasetId,
+                filename: snapshot.dataset.filename,
+                cleaningStrategy: snapshot.dataset.cleaningStrategy ?? null,
+              }
+            : null,
+        },
+        dataset_info: restoredDatasetInfo,
+        rows: restoredRows,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/projects/:id', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const projectId = String(req.params.id);
+      await projectStore.deleteProject(req.sessionId!, projectId);
+      res.json({ deleted: true, id: projectId });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Centralized error handler — maps typed errors cleanly and logs all unexpected 500s
   router.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof HttpError) {
@@ -350,7 +657,9 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
 
     if (err instanceof multer.MulterError) {
       if (err.code === 'LIMIT_FILE_SIZE') {
-        const payloadErr = new PayloadTooLargeError('Uploaded file exceeds maximum allowed size (15 MB).');
+        const payloadErr = new PayloadTooLargeError(
+          `Uploaded file exceeds maximum allowed size (${maxUploadMb} MB).`
+        );
         res.status(payloadErr.statusCode).json({ detail: payloadErr.message });
         return;
       }

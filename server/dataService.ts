@@ -10,13 +10,61 @@ import type {
   TabularDataset,
 } from './types.ts';
 
-const MAX_ROWS = 50_000;
+const MAX_ROWS = Math.max(50_000, Math.min(250_000, Number(process.env.MAX_ROWS) || 100_000));
 const MAX_COLS = 250;
 const MAX_ZIP_ENTRIES = 200;
-const MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024; // 50 MB
+const MAX_ZIP_UNCOMPRESSED_BYTES = 150 * 1024 * 1024; // 150 MB
 const MAX_ZIP_COMPRESSION_RATIO = 100;
 
 const FORMULA_PREFIXES = new Set(['=', '+', '-', '@', '\t', '\r']);
+
+/**
+ * Common SCADA / DCS / Historian bad-quality & Excel error status tokens
+ * (OSIsoft PI, Honeywell PHD, Aspen InfoPlus.21, Wonderware, Excel) mapped to null.
+ */
+const HISTORIAN_BAD_QUALITY_TOKENS = new Set([
+  'bad',
+  'bad input',
+  'bad_input',
+  'calc failed',
+  'calc_failed',
+  'i/o timeout',
+  'io timeout',
+  'io_timeout',
+  'comm fail',
+  'comm_fail',
+  'commfail',
+  'pt created',
+  'pt_created',
+  'shutdown',
+  'int shutdown',
+  'no data',
+  'no_data',
+  'over range',
+  'under range',
+  'out of serv',
+  'out of service',
+  'scan off',
+  'configure',
+  'not connect',
+  'equip fail',
+  'uncertain',
+  'n/a',
+  'na',
+  '#value!',
+  '#n/a',
+  '#ref!',
+  '#div/0!',
+  '#name?',
+  '#num!',
+  'error',
+  'inf',
+  '-inf',
+  'infinity',
+  '-infinity',
+]);
+
+const NULL_TOKENS = new Set(['', 'nan', 'null', 'none']);
 
 /**
  * Neutralize spreadsheet formula injection when exporting CSV cells.
@@ -120,28 +168,34 @@ export function assertSafeXlsxZip(buf: Buffer): void {
   }
 }
 
-function normalizeCell(raw: unknown): CellValue {
-  if (raw === null || raw === undefined) return null;
+function normalizeCell(raw: unknown): { value: CellValue; isBadQuality: boolean } {
+  if (raw === null || raw === undefined) return { value: null, isBadQuality: false };
   if (typeof raw === 'number') {
-    return Number.isFinite(raw) ? raw : null;
+    return Number.isFinite(raw)
+      ? { value: raw, isBadQuality: false }
+      : { value: null, isBadQuality: true };
   }
-  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'boolean') return { value: raw, isBadQuality: false };
   const text = String(raw).trim();
-  if (text === '' || text.toLowerCase() === 'nan' || text.toLowerCase() === 'null' || text.toLowerCase() === 'none') {
-    return null;
+  const lower = text.toLowerCase();
+  if (NULL_TOKENS.has(lower)) {
+    return { value: null, isBadQuality: false };
+  }
+  if (HISTORIAN_BAD_QUALITY_TOKENS.has(lower)) {
+    return { value: null, isBadQuality: true };
   }
   const num = Number(text);
   if (Number.isFinite(num) && text !== '') {
-    return num;
+    return { value: num, isBadQuality: false };
   }
-  return text;
+  return { value: text, isBadQuality: false };
 }
 
 const FORBIDDEN_COL_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
 
 function normalizeRecords(rawRecords: Record<string, unknown>[]): TabularDataset {
   if (rawRecords.length === 0) {
-    return { columns: [], rows: [] };
+    return { columns: [], rows: [], badQualityCounts: {} };
   }
   if (rawRecords.length > MAX_ROWS) {
     throw new PayloadTooLargeError(`Dataset exceeds maximum row limit of ${MAX_ROWS.toLocaleString()}.`);
@@ -164,16 +218,22 @@ function normalizeRecords(rawRecords: Record<string, unknown>[]): TabularDataset
     .map((k) => ({ raw: k, clean: String(k).trim() }))
     .filter(({ clean }) => clean.length > 0 && !FORBIDDEN_COL_NAMES.has(clean));
   const columns = keyMap.map((k) => k.clean);
+  const badQualityCounts: Record<string, number> = {};
+  for (const col of columns) badQualityCounts[col] = 0;
 
   const rows: Record<string, CellValue>[] = rawRecords.map((rec) => {
     const out: Record<string, CellValue> = Object.create(null) as Record<string, CellValue>;
     for (const { raw, clean } of keyMap) {
-      out[clean] = normalizeCell(rec[raw]);
+      const normalized = normalizeCell(rec[raw]);
+      out[clean] = normalized.value;
+      if (normalized.isBadQuality) {
+        badQualityCounts[clean] = (badQualityCounts[clean] ?? 0) + 1;
+      }
     }
     return { ...out };
   });
 
-  return { columns, rows };
+  return { columns, rows, badQualityCounts };
 }
 
 export function parseCsvBuffer(content: Buffer | string): TabularDataset {
@@ -247,17 +307,36 @@ export function summarizeTable(table: TabularDataset): ColumnSummary[] {
     const nums: number[] = [];
     let nonNullCount = 0;
     let nonNumericCount = 0;
+    const badQualityCount = table.badQualityCounts?.[col] ?? 0;
+
+    // Track longest consecutive identical numeric run (detects stuck/frozen transmitters)
+    let currentRun = 0;
+    let maxRun = 0;
+    let prevNum: number | null = null;
+    const uniqueSample = new Set<number>();
 
     for (const row of table.rows) {
       const v = row[col];
       if (v === null || v === undefined || v === '') {
         missingCount++;
+        prevNum = null;
+        currentRun = 0;
       } else {
         nonNullCount++;
         if (typeof v === 'number' && Number.isFinite(v)) {
           nums.push(v);
+          if (uniqueSample.size <= 16) uniqueSample.add(v);
+          if (prevNum !== null && Math.abs(v - prevNum) <= 1e-12) {
+            currentRun++;
+          } else {
+            currentRun = 1;
+            prevNum = v;
+          }
+          if (currentRun > maxRun) maxRun = currentRun;
         } else {
           nonNumericCount++;
+          prevNum = null;
+          currentRun = 0;
         }
       }
     }
@@ -274,11 +353,21 @@ export function summarizeTable(table: TabularDataset): ColumnSummary[] {
         const sqDiff = nums.reduce((acc, v) => acc + (v - mean) * (v - mean), 0);
         std = Math.sqrt(sqDiff / (nums.length - 1));
       }
+      const isConstant = nums.length >= 2 && (std < 1e-12 || uniqueSample.size <= 1);
+      // Avoid misflagging low-cardinality integer class IDs (like fault_id 0..4) as frozen sensors
+      const isLikelySensor = !allInts || uniqueSample.size > 10;
+      const frozenThreshold = Math.max(20, Math.floor(nums.length * 0.25));
+      const isFrozen = isConstant || (isLikelySensor && nums.length >= 20 && maxRun >= frozenThreshold);
+
       summaries.push({
         name: col,
         dtype,
         is_numeric: true,
         missing_count: missingCount,
+        bad_quality_count: badQualityCount,
+        is_constant: isConstant,
+        is_frozen: isFrozen,
+        frozen_run_max: maxRun,
         mean: safeFloat(mean),
         std: safeFloat(std),
         min: safeFloat(sorted[0]),
@@ -293,6 +382,10 @@ export function summarizeTable(table: TabularDataset): ColumnSummary[] {
         dtype,
         is_numeric: isNumeric,
         missing_count: missingCount,
+        bad_quality_count: badQualityCount,
+        is_constant: false,
+        is_frozen: false,
+        frozen_run_max: 0,
         mean: null,
         std: null,
         min: null,
@@ -320,13 +413,18 @@ export function buildUploadResponse(
   filename: string,
   table: TabularDataset
 ): DatasetUploadResponse {
+  const columns = summarizeTable(table);
+  const badQualityTotal = columns.reduce((acc, c) => acc + (c.bad_quality_count ?? 0), 0);
+  const frozenColumns = columns.filter((c) => c.is_frozen).map((c) => c.name);
   return {
     dataset_id: datasetId,
     filename,
     rows: table.rows.length,
     cols: table.columns.length,
-    columns: summarizeTable(table),
+    columns,
     preview: tableToRecords(table, 0, 100),
+    bad_quality_total: badQualityTotal,
+    frozen_columns: frozenColumns,
   };
 }
 
@@ -339,12 +437,14 @@ export function cleanTable(
     table.columns.includes(c)
   );
   const rows = table.rows.map((r) => ({ ...r }));
+  const nextBadQuality: Record<string, number> = { ...(table.badQualityCounts ?? {}) };
+  for (const c of targetCols) nextBadQuality[c] = 0;
 
   if (strategy === 'drop') {
     const filtered = rows.filter((r) =>
       targetCols.every((c) => r[c] !== null && r[c] !== undefined && r[c] !== '')
     );
-    return { columns: [...table.columns], rows: filtered };
+    return { columns: [...table.columns], rows: filtered, badQualityCounts: nextBadQuality };
   }
 
   if (strategy === 'ffill') {
@@ -367,7 +467,7 @@ export function cleanTable(
         }
       }
     }
-    return { columns: [...table.columns], rows };
+    return { columns: [...table.columns], rows, badQualityCounts: nextBadQuality };
   }
 
   // mean or median imputation on numeric columns (preserve precision for trace scales)
@@ -403,5 +503,5 @@ export function cleanTable(
     }
   }
 
-  return { columns: [...table.columns], rows };
+  return { columns: [...table.columns], rows, badQualityCounts: nextBadQuality };
 }

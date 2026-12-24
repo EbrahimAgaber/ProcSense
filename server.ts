@@ -38,7 +38,8 @@ export function createApiApp(options: ApiRouterOptions = {}): Express {
     );
   }
 
-  app.use(express.json({ limit: '5mb' }));
+  const maxJsonMb = Math.max(5, Math.min(200, Number(process.env.MAX_UPLOAD_MB) || 50));
+  app.use(express.json({ limit: `${maxJsonMb}mb` }));
 
   // Cleanly convert malformed JSON body parser errors into HTTP 400
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
@@ -56,7 +57,7 @@ export function createApiApp(options: ApiRouterOptions = {}): Express {
       'type' in err &&
       (err as { type?: string }).type === 'entity.too.large'
     ) {
-      res.status(413).json({ detail: 'Request body exceeds 5 MB limit.' });
+      res.status(413).json({ detail: `Request body exceeds ${maxJsonMb} MB limit.` });
       return;
     }
     next(err);
@@ -92,7 +93,8 @@ async function startServer() {
     console.log(`Process Intelligence Workbench listening on http://${HOST}:${PORT}`);
   });
 
-  server.requestTimeout = 60_000;
+  const trainingTimeoutMs = Math.max(60_000, Number(process.env.TRAINING_TIMEOUT_MS) || 60_000);
+  server.requestTimeout = trainingTimeoutMs + 15_000;
   server.headersTimeout = 15_000;
   server.keepAliveTimeout = 10_000;
 }

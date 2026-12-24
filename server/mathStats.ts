@@ -357,6 +357,103 @@ export function fUpperPValue(fStat: number, d1: number, d2: number): number {
   return Math.max(0, Math.min(1, regIncompleteBeta(x, d2 / 2, d1 / 2)));
 }
 
+function gammaSeriesP(a: number, x: number): number {
+  const MAXIT = 300;
+  const EPS = 1e-14;
+  if (x <= 0) return 0;
+  let ap = a;
+  let sum = 1 / a;
+  let del = sum;
+  for (let n = 1; n <= MAXIT; n++) {
+    ap += 1;
+    del *= x / ap;
+    sum += del;
+    if (Math.abs(del) < Math.abs(sum) * EPS) break;
+  }
+  return sum * Math.exp(-x + a * Math.log(x) - logGamma(a));
+}
+
+function gammaContinuedFractionQ(a: number, x: number): number {
+  const MAXIT = 300;
+  const EPS = 1e-14;
+  const FPMIN = 1e-300;
+  let b = x + 1 - a;
+  let c = 1 / FPMIN;
+  let d = 1 / b;
+  let h = d;
+  for (let i = 1; i <= MAXIT; i++) {
+    const an = -i * (i - a);
+    b += 2;
+    d = an * d + b;
+    if (Math.abs(d) < FPMIN) d = FPMIN;
+    c = b + an / c;
+    if (Math.abs(c) < FPMIN) c = FPMIN;
+    d = 1 / d;
+    const del = d * c;
+    h *= del;
+    if (Math.abs(del - 1) < EPS) break;
+  }
+  return Math.exp(-x + a * Math.log(x) - logGamma(a)) * h;
+}
+
+/**
+ * Regularized lower incomplete gamma function P(a, x).
+ */
+export function regGammaP(a: number, x: number): number {
+  if (a <= 0) return Number.NaN;
+  if (x <= 0) return 0;
+  if (x < a + 1) return Math.max(0, Math.min(1, gammaSeriesP(a, x)));
+  return Math.max(0, Math.min(1, 1 - gammaContinuedFractionQ(a, x)));
+}
+
+/**
+ * Regularized upper incomplete gamma function Q(a, x) = 1 - P(a, x).
+ */
+export function regGammaQ(a: number, x: number): number {
+  if (a <= 0) return Number.NaN;
+  if (x <= 0) return 1;
+  if (x < a + 1) return Math.max(0, Math.min(1, 1 - gammaSeriesP(a, x)));
+  return Math.max(0, Math.min(1, gammaContinuedFractionQ(a, x)));
+}
+
+/**
+ * Upper-tail p-value P(Chi2 >= x) for chi-squared distribution with df degrees of freedom.
+ */
+export function chi2UpperPValue(x: number, df: number): number {
+  if (df <= 0 || !Number.isFinite(x)) return 1;
+  if (x <= 0) return 1;
+  return regGammaQ(df / 2, x / 2);
+}
+
+/**
+ * Inverse CDF (quantile) of the chi-squared distribution Chi2(df) at cumulative probability p.
+ */
+export function chi2Critical(p: number, df: number): number {
+  if (df <= 0 || !Number.isFinite(p)) return Number.NaN;
+  if (p <= 0) return 0;
+  if (p >= 1) return Infinity;
+
+  // Wilson-Hilferty initial estimate to bracket efficiently
+  const z = normInv(p);
+  const wh = df * Math.pow(Math.max(1e-4, 1 - 2 / (9 * df) + z * Math.sqrt(2 / (9 * df))), 3);
+  let lo = 0;
+  let hi = Math.max(wh * 2, df + 10 * Math.sqrt(2 * df), 1);
+  while (regGammaP(df / 2, hi / 2) < p && hi < 1e12) {
+    lo = hi;
+    hi *= 2;
+  }
+
+  for (let i = 0; i < 160; i++) {
+    const mid = 0.5 * (lo + hi);
+    if (mid === lo || mid === hi) break;
+    const cdf = regGammaP(df / 2, mid / 2);
+    if (cdf < p) lo = mid;
+    else hi = mid;
+    if (hi - lo <= 1e-13 * Math.max(mid, 1)) break;
+  }
+  return 0.5 * (lo + hi);
+}
+
 /**
  * Invert an n x n matrix via Gauss-Jordan elimination with partial pivoting.
  * Throws ValidationError if the matrix is singular (relative pivot tolerance).

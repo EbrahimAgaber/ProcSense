@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Brain,
   Database,
+  Gauge,
   Play,
   ShieldAlert,
   Waves,
@@ -11,9 +13,10 @@ import { api } from '../../api/client';
 import { defaultInstrumentSigma, inferInstrumentClass } from '../../data/defaultCstrFlowsheet';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { InstrumentClass } from '../../types';
+import { lttbIndices } from '../../utils/lttb';
 import { PlotlyChart } from '../common/PlotlyChart';
 
-type FddTab = 'pca' | 'supervised' | 'noise';
+type FddTab = 'pca' | 'pls' | 'supervised' | 'noise';
 
 const LIGHT_INPUT_CLASS =
   'rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 font-mono text-xs text-piw-ink transition-colors focus:border-piw-accent focus:outline-none';
@@ -36,6 +39,8 @@ export const FDDLabView: React.FC = () => {
   const setPcaResult = useWorkbenchStore((s) => s.setPcaResult);
   const pcaContribution = useWorkbenchStore((s) => s.pcaContribution);
   const setPcaContribution = useWorkbenchStore((s) => s.setPcaContribution);
+  const plsResult = useWorkbenchStore((s) => s.plsResult);
+  const setPlsResult = useWorkbenchStore((s) => s.setPlsResult);
   const supervisedResult = useWorkbenchStore((s) => s.supervisedResult);
   const setSupervisedResult = useWorkbenchStore((s) => s.setSupervisedResult);
   const noiseResult = useWorkbenchStore((s) => s.noiseResult);
@@ -77,13 +82,28 @@ export const FDDLabView: React.FC = () => {
     [dataset]
   );
 
+  const frozenColumns = useMemo(
+    () => dataset?.frozen_columns ?? [],
+    [dataset]
+  );
+
   const [selectedFeatures, setSelectedFeatures] = useState<string[]>([]);
   const [labelCol, setLabelCol] = useState<string>('fault_label');
   const [normalLabel, setNormalLabel] = useState<string>('Normal');
 
-  // PCA config
+  // PCA / Dynamic PCA config + unlabeled golden-batch baseline window (P1-2 & P2-2)
   const [varianceThreshold, setVarianceThreshold] = useState(0.9);
   const [confidence, setConfidence] = useState(0.99);
+  const [pcaLagOrder, setPcaLagOrder] = useState(0);
+  const [useBaselineWindow, setUseBaselineWindow] = useState(false);
+  const [baselineStartRow, setBaselineStartRow] = useState(0);
+  const [baselineEndRow, setBaselineEndRow] = useState(200);
+
+  // PLS Soft-Sensor config (P2-2)
+  const [plsTargetCol, setPlsTargetCol] = useState<string>('AT-101');
+  const [plsComponents, setPlsComponents] = useState<string>('auto');
+  const [plsTrainFraction, setPlsTrainFraction] = useState<number>(0.7);
+  const [plsNormalOnly, setPlsNormalOnly] = useState<boolean>(false);
 
   // Supervised config
   const [modelType, setModelType] = useState<'random_forest' | 'xgboost' | 'svm'>('random_forest');
@@ -102,10 +122,24 @@ export const FDDLabView: React.FC = () => {
     setSelectedFeatures(numericCols);
     const defaultLbl =
       labelCandidates.find((c) => c.toLowerCase() === 'fault_label') ||
-      labelCandidates.find((c) => c.toLowerCase().includes('fault')) ||
-      labelCandidates[labelCandidates.length - 1] ||
+      labelCandidates.find((c) => c.toLowerCase().includes('fault') && !c.toLowerCase().includes('fault_id')) ||
+      labelCandidates.find((c) => c.toLowerCase().includes('label') || c.toLowerCase().includes('class')) ||
       '';
     setLabelCol(defaultLbl);
+    const defaultEnd = Math.min(
+      Math.max(0, dataset.rows - 1),
+      Math.max(29, Math.floor(dataset.rows * 0.25))
+    );
+    setBaselineStartRow(0);
+    setBaselineEndRow(defaultEnd);
+    setUseBaselineWindow(!defaultLbl);
+
+    const defaultTarget =
+      numericCols.find((c) => c.toUpperCase() === 'AT-101') ||
+      numericCols.find((c) => c.toLowerCase().includes('conc') || c.toLowerCase().includes('yield')) ||
+      numericCols[numericCols.length - 1] ||
+      '';
+    setPlsTargetCol(defaultTarget);
 
     const nextNoise: Record<string, { instrument_class: InstrumentClass; sigma: number }> = {};
     for (const colSummary of dataset.columns) {
@@ -144,14 +178,18 @@ export const FDDLabView: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
+      const useWindow = useBaselineWindow || !labelCol;
       const res = await api.runPCA(
         {
           dataset_id: dataset.dataset_id,
           feature_columns: selectedFeatures,
-          label_column: labelCol || undefined,
-          normal_label: normalLabel || undefined,
+          label_column: useWindow ? null : labelCol || null,
+          normal_label: useWindow ? undefined : normalLabel || undefined,
+          baseline_start_row: useWindow ? baselineStartRow : undefined,
+          baseline_end_row: useWindow ? baselineEndRow : undefined,
           variance_threshold: varianceThreshold,
           confidence,
+          lag_order: pcaLagOrder,
         },
         signal
       );
@@ -164,6 +202,40 @@ export const FDDLabView: React.FC = () => {
     } catch (e) {
       if ((e as Error).name !== 'AbortError') {
         setError(e instanceof Error ? e.message : 'PCA failed.');
+      }
+    } finally {
+      if (!signal.aborted) setLoading(false);
+    }
+  };
+
+  const handleRunPLS = async () => {
+    if (!dataset || !plsTargetCol) return;
+    const predictors = selectedFeatures.filter((c) => c !== plsTargetCol);
+    if (predictors.length < 2) {
+      setError('Select at least 2 predictor tags distinct from the PLS target quality variable.');
+      return;
+    }
+    const signal = nextAbortSignal();
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.runPLS(
+        {
+          dataset_id: dataset.dataset_id,
+          target_column: plsTargetCol,
+          predictor_columns: predictors,
+          n_components: plsComponents === 'auto' ? null : Number(plsComponents),
+          train_fraction: plsTrainFraction,
+          label_column: labelCol || null,
+          normal_label: normalLabel || null,
+          normal_only: plsNormalOnly && Boolean(labelCol),
+        },
+        signal
+      );
+      setPlsResult(res);
+    } catch (e) {
+      if ((e as Error).name !== 'AbortError') {
+        setError(e instanceof Error ? e.message : 'PLS Soft Sensor calibration failed.');
       }
     } finally {
       if (!signal.aborted) setLoading(false);
@@ -257,6 +329,30 @@ export const FDDLabView: React.FC = () => {
     }
   };
 
+  // LTTB downsampled index maps for large historian PCA series (> 3,000 rows)
+  const pcaLttb = useMemo(() => {
+    if (!pcaResult) return null;
+    const n = pcaResult.t2_values.length;
+    const decimated = n > 3000;
+    const t2Idx = decimated ? lttbIndices(pcaResult.t2_values, 2000) : null;
+    const speIdx = decimated ? lttbIndices(pcaResult.spe_values, 2000) : null;
+    return {
+      decimated,
+      total: n,
+      t2Idx,
+      speIdx,
+      t2X: t2Idx ? t2Idx.map((i) => pcaResult.timestamps[i]) : pcaResult.timestamps,
+      t2Y: t2Idx ? t2Idx.map((i) => pcaResult.t2_values[i]) : pcaResult.t2_values,
+      speX: speIdx ? speIdx.map((i) => pcaResult.timestamps[i]) : pcaResult.timestamps,
+      speY: speIdx ? speIdx.map((i) => pcaResult.spe_values[i]) : pcaResult.spe_values,
+    };
+  }, [pcaResult]);
+
+  const activeFrozenCount = useMemo(
+    () => selectedFeatures.filter((c) => frozenColumns.includes(c)).length,
+    [selectedFeatures, frozenColumns]
+  );
+
   if (!dataset) {
     return (
       <div className="flex h-full flex-col items-center justify-center bg-piw-canvas p-8 text-center">
@@ -292,7 +388,8 @@ export const FDDLabView: React.FC = () => {
         >
           {(
             [
-              { id: 'pca', label: 'PCA Monitoring (T² / SPE)', icon: Activity },
+              { id: 'pca', label: 'PCA / Dynamic PCA', icon: Activity },
+              { id: 'pls', label: 'PLS Soft Sensor', icon: Gauge },
               { id: 'supervised', label: 'Supervised FDD', icon: ShieldAlert },
               { id: 'noise', label: 'Noise Stress-Test', icon: Waves },
             ] as const
@@ -377,9 +474,10 @@ export const FDDLabView: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {numericCols.map((col) => {
                 const active = selectedFeatures.includes(col);
+                const isFrozen = frozenColumns.includes(col);
                 return (
                   <button
                     key={col}
@@ -390,16 +488,35 @@ export const FDDLabView: React.FC = () => {
                         prev.includes(col) ? prev.filter((x) => x !== col) : [...prev, col]
                       )
                     }
-                    className={`rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+                    className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
                       active
-                        ? 'border-piw-accentBorder bg-piw-accentSoft text-piw-accent'
+                        ? isFrozen
+                          ? 'border-amber-300 bg-amber-50 text-amber-900'
+                          : 'border-piw-accentBorder bg-piw-accentSoft text-piw-accent'
                         : 'border-piw-border bg-piw-canvas text-piw-inkMuted hover:border-piw-borderStrong hover:text-piw-ink'
                     }`}
                   >
                     {col}
+                    {isFrozen && (
+                      <span className="rounded bg-amber-200/80 px-1 text-[9px] font-semibold uppercase text-amber-900">
+                        FROZEN
+                      </span>
+                    )}
                   </button>
                 );
               })}
+              {activeFrozenCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSelectedFeatures((prev) => prev.filter((c) => !frozenColumns.includes(c)))
+                  }
+                  className="ml-auto inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 transition-colors hover:bg-amber-100"
+                >
+                  <AlertTriangle className="h-3 w-3 text-amber-700" />
+                  Exclude Frozen Tags ({activeFrozenCount})
+                </button>
+              )}
             </div>
           </section>
 
@@ -437,6 +554,71 @@ export const FDDLabView: React.FC = () => {
                     <option value={0.995}>99.5%</option>
                   </select>
                 </div>
+                <div>
+                  <label htmlFor="pca-lag-order" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                    Dynamic Lag Order (h)
+                  </label>
+                  <select
+                    id="pca-lag-order"
+                    value={pcaLagOrder}
+                    onChange={(e) => setPcaLagOrder(Number(e.target.value))}
+                    className={LIGHT_INPUT_CLASS}
+                    title="Set h > 0 for Dynamic PCA (Ku, Storer & Georgakis) to capture process autocorrelation"
+                  >
+                    <option value={0}>h = 0 (Static PCA)</option>
+                    <option value={1}>h = 1 (Dynamic · 2× lags)</option>
+                    <option value={2}>h = 2 (Dynamic · 3× lags)</option>
+                    <option value={3}>h = 3 (Dynamic · 4× lags)</option>
+                    <option value={4}>h = 4 (Dynamic · 5× lags)</option>
+                    <option value={5}>h = 5 (Dynamic · 6× lags)</option>
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-end gap-2.5 border-l border-piw-border pl-3">
+                  <label className="flex cursor-pointer items-center gap-1.5 pb-1.5 text-[11px] font-medium text-piw-inkSecondary">
+                    <input
+                      type="checkbox"
+                      checked={useBaselineWindow || !labelCol}
+                      disabled={!labelCol}
+                      onChange={(e) => setUseBaselineWindow(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-piw-borderStrong accent-piw-accent"
+                    />
+                    Golden-Batch Row Window
+                  </label>
+                  {(useBaselineWindow || !labelCol) && (
+                    <>
+                      <div>
+                        <label htmlFor="pca-base-start" className="mb-1 block text-[10px] font-medium text-piw-inkMuted">
+                          Start Row
+                        </label>
+                        <input
+                          id="pca-base-start"
+                          type="number"
+                          min={0}
+                          max={Math.max(0, dataset.rows - 1)}
+                          value={baselineStartRow}
+                          onChange={(e) => setBaselineStartRow(Math.max(0, Number(e.target.value) || 0))}
+                          className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="pca-base-end" className="mb-1 block text-[10px] font-medium text-piw-inkMuted">
+                          End Row
+                        </label>
+                        <input
+                          id="pca-base-end"
+                          type="number"
+                          min={0}
+                          max={Math.max(0, dataset.rows - 1)}
+                          value={baselineEndRow}
+                          onChange={(e) => setBaselineEndRow(Math.max(0, Number(e.target.value) || 0))}
+                          className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                        />
+                      </div>
+                    </>
+                  )}
+                </div>
+
                 <button
                   onClick={handleRunPCA}
                   disabled={loading || selectedFeatures.length < 2}
@@ -448,6 +630,11 @@ export const FDDLabView: React.FC = () => {
 
                 {pcaResult && (
                   <div className="ml-auto flex flex-wrap items-center gap-4 font-mono tabular-nums text-[11px]">
+                    {(pcaResult.lag_order ?? 0) > 0 && (
+                      <span className="rounded bg-blue-50 px-2 py-0.5 text-[10.5px] font-semibold text-piw-accent border border-piw-accentBorder">
+                        DPCA h={pcaResult.lag_order} ({pcaResult.augmented_feature_count} lag-vars)
+                      </span>
+                    )}
                     <span className="text-piw-inkSecondary">
                       PCs:{' '}
                       <strong className="font-semibold text-piw-ink">
@@ -498,6 +685,8 @@ export const FDDLabView: React.FC = () => {
                           </h3>
                           <p className="text-[11px] text-piw-inkMuted">
                             Click any sample point to diagnose sensor contributions on the P&amp;ID
+                            {pcaLttb?.decimated &&
+                              ` · LTTB decimation active (2,000 pts rendered; limits computed on all ${pcaLttb.total.toLocaleString()} rows)`}
                           </p>
                         </div>
                         <span className="shrink-0 font-mono tabular-nums text-[11px] font-semibold text-piw-crit">
@@ -508,8 +697,8 @@ export const FDDLabView: React.FC = () => {
                         height={265}
                         data={[
                           {
-                            x: pcaResult.timestamps,
-                            y: pcaResult.t2_values,
+                            x: pcaLttb?.t2X ?? pcaResult.timestamps,
+                            y: pcaLttb?.t2Y ?? pcaResult.t2_values,
                             type: 'scatter',
                             mode: 'lines',
                             name: 'T²',
@@ -544,7 +733,10 @@ export const FDDLabView: React.FC = () => {
                           yaxis: { title: 'Hotelling T²' },
                           showlegend: false,
                         }}
-                        onPointClick={(idx) => handleInspectPCARow(idx)}
+                        onPointClick={(idx) => {
+                          const origIdx = pcaLttb?.t2Idx ? pcaLttb.t2Idx[idx] ?? idx : idx;
+                          void handleInspectPCARow(origIdx);
+                        }}
                       />
                     </div>
 
@@ -557,6 +749,7 @@ export const FDDLabView: React.FC = () => {
                           </h3>
                           <p className="text-[11px] text-piw-inkMuted">
                             Captures correlation breaks outside the normal PCA subspace
+                            {pcaLttb?.decimated && ' · LTTB decimated'}
                           </p>
                         </div>
                         <span className="shrink-0 font-mono tabular-nums text-[11px] font-semibold text-piw-crit">
@@ -567,8 +760,8 @@ export const FDDLabView: React.FC = () => {
                         height={265}
                         data={[
                           {
-                            x: pcaResult.timestamps,
-                            y: pcaResult.spe_values,
+                            x: pcaLttb?.speX ?? pcaResult.timestamps,
+                            y: pcaLttb?.speY ?? pcaResult.spe_values,
                             type: 'scatter',
                             mode: 'lines',
                             name: 'SPE',
@@ -603,7 +796,10 @@ export const FDDLabView: React.FC = () => {
                           yaxis: { title: 'SPE (Q)' },
                           showlegend: false,
                         }}
-                        onPointClick={(idx) => handleInspectPCARow(idx)}
+                        onPointClick={(idx) => {
+                          const origIdx = pcaLttb?.speIdx ? pcaLttb.speIdx[idx] ?? idx : idx;
+                          void handleInspectPCARow(origIdx);
+                        }}
                       />
                     </div>
                   </div>
@@ -668,6 +864,19 @@ export const FDDLabView: React.FC = () => {
           {/* TAB 2: SUPERVISED FDD */}
           {tab === 'supervised' && (
             <div className="space-y-5">
+              {!labelCol && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-[11px] text-amber-900">
+                  <strong>Unlabeled Historian Dataset:</strong> Supervised classification requires a categorical fault-label column. Select a label column above, or use{' '}
+                  <button
+                    type="button"
+                    onClick={() => setTab('pca')}
+                    className="font-semibold underline hover:text-amber-950"
+                  >
+                    Unsupervised PCA Monitoring (T² / SPE)
+                  </button>{' '}
+                  with a Golden-Batch Row Window.
+                </div>
+              )}
               <div className="flex flex-wrap items-end gap-4 rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
                 <div>
                   <label htmlFor="sup-model" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
@@ -1187,6 +1396,302 @@ export const FDDLabView: React.FC = () => {
                         legend: { orientation: 'h', y: 1.15 },
                       }}
                     />
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB: PLS SOFT SENSOR (NIPALS PLS1 + VIP) */}
+          {tab === 'pls' && (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-end gap-4 rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                <div>
+                  <label htmlFor="pls-target-col" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                    Quality Target Tag (Y)
+                  </label>
+                  <select
+                    id="pls-target-col"
+                    value={plsTargetCol}
+                    onChange={(e) => setPlsTargetCol(e.target.value)}
+                    className={LIGHT_INPUT_CLASS}
+                  >
+                    {numericCols.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="pls-n-comp" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                    Latent Variables (A)
+                  </label>
+                  <select
+                    id="pls-n-comp"
+                    value={plsComponents}
+                    onChange={(e) => setPlsComponents(e.target.value)}
+                    className={LIGHT_INPUT_CLASS}
+                  >
+                    <option value="auto">Auto (Max Q²)</option>
+                    {[1, 2, 3, 4, 5, 6].map((n) => (
+                      <option key={n} value={String(n)}>
+                        {n} Latent Var{n > 1 ? 's' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="pls-train-frac" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                    Calibration Split
+                  </label>
+                  <select
+                    id="pls-train-frac"
+                    value={plsTrainFraction}
+                    onChange={(e) => setPlsTrainFraction(Number(e.target.value))}
+                    className={LIGHT_INPUT_CLASS}
+                  >
+                    <option value={0.6}>60% Cal / 40% Val</option>
+                    <option value={0.7}>70% Cal / 30% Val</option>
+                    <option value={0.8}>80% Cal / 20% Val</option>
+                  </select>
+                </div>
+
+                {labelCol && (
+                  <label className="flex cursor-pointer items-center gap-1.5 pb-1.5 text-[11px] font-medium text-piw-inkSecondary">
+                    <input
+                      type="checkbox"
+                      checked={plsNormalOnly}
+                      onChange={(e) => setPlsNormalOnly(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-piw-borderStrong accent-piw-accent"
+                    />
+                    Calibrate on Normal Only
+                  </label>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleRunPLS}
+                  disabled={loading || !plsTargetCol || selectedFeatures.filter((c) => c !== plsTargetCol).length < 2}
+                  className="flex items-center gap-1.5 rounded-md bg-piw-accent px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {loading ? 'Calibrating PLS…' : 'Fit PLS Soft Sensor'}
+                </button>
+              </div>
+
+              {plsResult && (
+                <>
+                  {plsResult.warning && (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+                      {plsResult.warning}
+                    </div>
+                  )}
+
+                  {/* Soft Sensor KPI Summary Strip */}
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5 shadow-xs">
+                      <div className="text-[11px] text-piw-inkMuted">R² (Calibration)</div>
+                      <div className="mt-1 font-mono text-lg font-bold tabular-nums text-piw-accent">
+                        {(plsResult.r2_cal * 100).toFixed(1)}%
+                      </div>
+                      <div className="font-mono text-[10px] text-piw-inkMuted">n = {plsResult.n_train}</div>
+                    </div>
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5 shadow-xs">
+                      <div className="text-[11px] text-piw-inkMuted">Q² (Out-of-Sample)</div>
+                      <div
+                        className={`mt-1 font-mono text-lg font-bold tabular-nums ${
+                          plsResult.q2_val >= 0.75
+                            ? 'text-emerald-700'
+                            : plsResult.q2_val >= 0.5
+                              ? 'text-amber-700'
+                              : 'text-red-700'
+                        }`}
+                      >
+                        {(plsResult.q2_val * 100).toFixed(1)}%
+                      </div>
+                      <div className="font-mono text-[10px] text-piw-inkMuted">n = {plsResult.n_val}</div>
+                    </div>
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5 shadow-xs">
+                      <div className="text-[11px] text-piw-inkMuted">RMSEC / RMSEP</div>
+                      <div className="mt-1 font-mono text-base font-bold tabular-nums text-piw-ink">
+                        {plsResult.rmsec.toFixed(4)} / {plsResult.rmsep.toFixed(4)}
+                      </div>
+                      <div className="font-mono text-[10px] text-piw-inkMuted">MAE {plsResult.mae_val.toFixed(4)}</div>
+                    </div>
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5 shadow-xs">
+                      <div className="text-[11px] text-piw-inkMuted">Latent Variables</div>
+                      <div className="mt-1 font-mono text-lg font-bold tabular-nums text-piw-ink">
+                        A = {plsResult.n_components}
+                      </div>
+                      <div className="font-mono text-[10px] text-piw-inkMuted">
+                        X-var {(plsResult.x_var_explained.reduce((a, b) => a + b, 0) * 100).toFixed(0)}%
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5 shadow-xs">
+                      <div className="text-[11px] text-piw-inkMuted">Top VIP Driver</div>
+                      <div className="mt-1 truncate font-mono text-base font-bold text-piw-ink">
+                        {plsResult.vip_scores[0]?.feature ?? '—'}
+                      </div>
+                      <div className="font-mono text-[10px] text-emerald-700">
+                        VIP = {plsResult.vip_scores[0]?.vip.toFixed(2) ?? '—'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5 shadow-xs">
+                      <div className="text-[11px] text-piw-inkMuted">Domain Extrapolation</div>
+                      <div
+                        className={`mt-1 font-mono text-lg font-bold tabular-nums ${
+                          plsResult.extrapolation_rate_val > 0.15 ? 'text-amber-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {(plsResult.extrapolation_rate_val * 100).toFixed(1)}%
+                      </div>
+                      <div className="font-mono text-[10px] text-piw-inkMuted">T² UCL = {plsResult.t2_limit.toFixed(1)}</div>
+                    </div>
+                  </div>
+
+                  {/* Soft-Sensor Trajectory & VIP Drivers */}
+                  <div className={`grid gap-4 ${splitView ? 'grid-cols-1' : 'grid-cols-1 lg:grid-cols-3'}`}>
+                    <div className={`rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs ${splitView ? '' : 'lg:col-span-2'}`}>
+                      <div className="mb-2 flex items-center justify-between">
+                        <div>
+                          <h3 className="text-[13px] font-semibold text-piw-ink">
+                            Soft-Sensor Prediction vs. Lab / Analyzer ({plsResult.target_column})
+                          </h3>
+                          <p className="text-[11px] text-piw-inkMuted">
+                            Blue = measured {plsResult.target_column}; Emerald = PLS1 soft-sensor inference (dashed boundary separates calibration vs out-of-sample validation)
+                          </p>
+                        </div>
+                      </div>
+                      <PlotlyChart
+                        height={300}
+                        data={[
+                          {
+                            x: plsResult.timestamps,
+                            y: plsResult.actual,
+                            type: 'scatter',
+                            mode: 'lines',
+                            name: `Actual ${plsResult.target_column}`,
+                            line: { color: '#2563EB', width: 1.5 },
+                          },
+                          {
+                            x: plsResult.timestamps,
+                            y: plsResult.predicted,
+                            type: 'scatter',
+                            mode: 'lines',
+                            name: `PLS1 Predicted (${plsResult.n_components} LVs)`,
+                            line: { color: '#059669', width: 1.8 },
+                          },
+                        ]}
+                        layout={{
+                          xaxis: { title: 'Sample / Time (min)' },
+                          yaxis: { title: plsResult.target_column },
+                          legend: { orientation: 'h', y: 1.14 },
+                          shapes:
+                            plsResult.n_train < plsResult.timestamps.length
+                              ? [
+                                  {
+                                    type: 'line',
+                                    x0: plsResult.timestamps[plsResult.n_train],
+                                    x1: plsResult.timestamps[plsResult.n_train],
+                                    y0: 0,
+                                    y1: 1,
+                                    yref: 'paper',
+                                    line: { color: '#64748B', width: 1.5, dash: 'dash' },
+                                  },
+                                ]
+                              : [],
+                        }}
+                      />
+                    </div>
+
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                      <div className="mb-2">
+                        <h3 className="text-[13px] font-semibold text-piw-ink">
+                          VIP (Variable Importance in Projection)
+                        </h3>
+                        <p className="text-[11px] text-piw-inkMuted">
+                          Tags with VIP &gt; 1.0 are primary inferential drivers of {plsResult.target_column}
+                        </p>
+                      </div>
+                      <PlotlyChart
+                        height={300}
+                        data={[
+                          {
+                            y: plsResult.vip_scores.map((v) => v.feature).reverse(),
+                            x: plsResult.vip_scores.map((v) => v.vip).reverse(),
+                            type: 'bar',
+                            orientation: 'h',
+                            marker: {
+                              color: plsResult.vip_scores
+                                .map((v) => (v.vip >= 1.0 ? '#2563EB' : '#94A3B8'))
+                                .reverse(),
+                            },
+                            name: 'VIP Score',
+                          },
+                        ]}
+                        layout={{
+                          xaxis: { title: 'VIP Score' },
+                          margin: { l: 84, r: 16, t: 16, b: 40 },
+                          shapes: [
+                            {
+                              type: 'line',
+                              x0: 1.0,
+                              x1: 1.0,
+                              y0: -0.5,
+                              y1: plsResult.vip_scores.length - 0.5,
+                              line: { color: '#DC2626', width: 1.5, dash: 'dash' },
+                            },
+                          ],
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Soft-Sensor Natural Equation & Coefficients Table */}
+                  <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <h3 className="text-[13px] font-semibold text-piw-ink">
+                        Soft-Sensor Inferential Model &amp; Predictor Weights
+                      </h3>
+                      <span className="rounded bg-piw-canvas px-2.5 py-1 font-mono text-[11px] text-piw-inkSecondary border border-piw-border">
+                        {plsResult.equation_summary}
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-piw-border text-[10.5px] uppercase text-piw-inkMuted">
+                            <th className="py-1.5 pr-3">Predictor Tag</th>
+                            <th className="py-1.5 pr-3 text-right">VIP Score</th>
+                            <th className="py-1.5 pr-3 text-right">Std. Weight (β*)</th>
+                            <th className="py-1.5 pr-3 text-right">Natural Slope (β)</th>
+                            <th className="py-1.5">Significance</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-piw-border font-mono">
+                          {plsResult.vip_scores.map((row) => (
+                            <tr key={row.feature}>
+                              <td className="py-1.5 pr-3 font-semibold text-piw-ink">{row.feature}</td>
+                              <td className="py-1.5 pr-3 text-right tabular-nums">{row.vip.toFixed(3)}</td>
+                              <td className="py-1.5 pr-3 text-right tabular-nums">{row.coef_std.toFixed(4)}</td>
+                              <td className="py-1.5 pr-3 text-right tabular-nums">{row.coef_natural.toFixed(6)}</td>
+                              <td className="py-1.5 font-sans text-[11px]">
+                                {row.vip >= 1.0 ? (
+                                  <span className="font-semibold text-emerald-700">Primary Driver (VIP ≥ 1.0)</span>
+                                ) : row.vip >= 0.8 ? (
+                                  <span className="text-amber-700">Moderate (0.8–1.0)</span>
+                                ) : (
+                                  <span className="text-piw-inkMuted">Low Influence</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 </>
               )}

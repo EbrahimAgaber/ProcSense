@@ -31,3 +31,9 @@ export class PayloadTooLargeError extends HttpError {
     super(413, message);
   }
 }
+
+export class TimeoutError extends HttpError {
+  constructor(message = 'Compute task timed out.') {
+    super(408, message);
+  }
+}

@@ -48,6 +48,31 @@ export interface LiveNodeOverlay {
   faultReason?: string;
 }
 
+export interface PIDHistorySnapshot {
+  nodes: PIDNode[];
+  edges: PIDEdge[];
+  tagRegistry: Record<string, TagSpec>;
+}
+
+const MAX_HISTORY = 40;
+
+function withHistory(state: {
+  nodes: PIDNode[];
+  edges: PIDEdge[];
+  tagRegistry: Record<string, TagSpec>;
+  historyPast: PIDHistorySnapshot[];
+}): { historyPast: PIDHistorySnapshot[]; historyFuture: PIDHistorySnapshot[] } {
+  const snapshot: PIDHistorySnapshot = {
+    nodes: state.nodes,
+    edges: state.edges,
+    tagRegistry: state.tagRegistry,
+  };
+  return {
+    historyPast: [...state.historyPast.slice(-(MAX_HISTORY - 1)), snapshot],
+    historyFuture: [],
+  };
+}
+
 interface WorkbenchState {
   // Navigation & UI
   activeModule: ActiveModule;
@@ -62,6 +87,8 @@ interface WorkbenchState {
   edges: PIDEdge[];
   tagRegistry: Record<string, TagSpec>;
   faultNodeMap: Record<string, string[]>;
+  historyPast: PIDHistorySnapshot[];
+  historyFuture: PIDHistorySnapshot[];
 
   // Runtime Data & Replay
   dataset: DatasetInfo | null;
@@ -73,11 +100,13 @@ interface WorkbenchState {
   // Runtime FDD & Stats Results
   pcaResult: PCAResult | null;
   pcaContribution: PCAContribution | null;
+  plsResult: import('../types').PLSResult | null;
   supervisedResult: SupervisedFDDResult | null;
   noiseResult: NoiseStressTestResult | null;
   spcResult: SPCResult | null;
   capabilityResult: CapabilityResult | null;
   regressionResult: RegressionResult | null;
+  focusedSpcColumn: string | null;
 
   // Runtime Phase 4 DOE & RSM State
   doeActiveTab: 'design' | 'anova' | 'surface';
@@ -86,7 +115,10 @@ interface WorkbenchState {
   doeRuns: DOERunRow[];
   doeAlpha: number;
   doeResponseName: string;
+  doeMultiResponses: import('../types').MultiResponseSpec[];
   rsmResult: RSMResult | null;
+  multiRsmResult: import('../types').MultiResponseRSMResult | null;
+  projectName: string;
 
   // Actions
   setActiveModule: (m: ActiveModule) => void;
@@ -112,6 +144,8 @@ interface WorkbenchState {
     tagRegistry: Record<string, TagSpec>;
     faultNodeMap?: Record<string, string[]>;
   }) => void;
+  undo: () => void;
+  redo: () => void;
 
   setDataset: (ds: DatasetInfo | null, rows?: Record<string, unknown>[]) => void;
   setReplayIndex: (idx: number) => void;
@@ -120,11 +154,13 @@ interface WorkbenchState {
 
   setPcaResult: (res: PCAResult | null) => void;
   setPcaContribution: (c: PCAContribution | null) => void;
+  setPlsResult: (res: import('../types').PLSResult | null) => void;
   setSupervisedResult: (res: SupervisedFDDResult | null) => void;
   setNoiseResult: (res: NoiseStressTestResult | null) => void;
   setSpcResult: (res: SPCResult | null) => void;
   setCapabilityResult: (res: CapabilityResult | null) => void;
   setRegressionResult: (res: RegressionResult | null) => void;
+  setFocusedSpcColumn: (col: string | null) => void;
 
   setDoeActiveTab: (tab: 'design' | 'anova' | 'surface') => void;
   setDoeDesignType: (t: DOEDesignType) => void;
@@ -132,7 +168,16 @@ interface WorkbenchState {
   setDoeRuns: (runs: DOERunRow[]) => void;
   setDoeAlpha: (alpha: number) => void;
   setDoeResponseName: (name: string) => void;
+  setDoeMultiResponses: (specs: import('../types').MultiResponseSpec[]) => void;
   setRsmResult: (res: RSMResult | null) => void;
+  setMultiRsmResult: (res: import('../types').MultiResponseRSMResult | null) => void;
+  setProjectName: (name: string) => void;
+  hydrateFromProjectImport: (payload: {
+    projectName: string;
+    snapshot: import('../types').ProjectImportResponse['snapshot'];
+    datasetInfo: DatasetInfo | null;
+    rows: Record<string, unknown>[];
+  }) => void;
 }
 
 export function evaluateAlarm(val: number | undefined, spec: TagSpec): AlarmSeverity {
@@ -180,6 +225,8 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       edges: DEFAULT_CSTR_EDGES,
       tagRegistry: DEFAULT_TAG_REGISTRY,
       faultNodeMap: DEFAULT_FAULT_NODE_MAP,
+      historyPast: [],
+      historyFuture: [],
 
       dataset: null,
       replayRows: [],
@@ -189,11 +236,13 @@ export const useWorkbenchStore = create<WorkbenchState>()(
 
       pcaResult: null,
       pcaContribution: null,
+      plsResult: null,
       supervisedResult: null,
       noiseResult: null,
       spcResult: null,
       capabilityResult: null,
       regressionResult: null,
+      focusedSpcColumn: null,
 
       doeActiveTab: 'design',
       doeDesignType: 'ccd_rotatable',
@@ -205,7 +254,10 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       doeRuns: [],
       doeAlpha: 1.6818,
       doeResponseName: 'Product Yield (%)',
+      doeMultiResponses: [],
       rsmResult: null,
+      multiRsmResult: null,
+      projectName: 'CSTR Unit-100 Audit',
 
       setActiveModule: (activeModule) => set({ activeModule }),
       setSplitView: (splitView) => set({ splitView }),
@@ -215,14 +267,22 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       setReplayBarOpen: (replayBarOpen) => set({ replayBarOpen }),
 
       onNodesChange: (changes) =>
-        set((state) => ({
-          nodes: applyNodeChanges(changes, state.nodes),
-        })),
+        set((state) => {
+          const hasRemoval = changes.some((c) => c.type === 'remove');
+          return {
+            ...(hasRemoval ? withHistory(state) : {}),
+            nodes: applyNodeChanges(changes, state.nodes),
+          };
+        }),
 
       onEdgesChange: (changes) =>
-        set((state) => ({
-          edges: applyEdgeChanges(changes, state.edges),
-        })),
+        set((state) => {
+          const hasRemoval = changes.some((c) => c.type === 'remove');
+          return {
+            ...(hasRemoval ? withHistory(state) : {}),
+            edges: applyEdgeChanges(changes, state.edges),
+          };
+        }),
 
       onConnect: (connection) =>
         set((state) => {
@@ -240,7 +300,10 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             },
             data: { streamType: state.edgeDrawMode },
           };
-          return { edges: addEdge(newEdge, state.edges) };
+          return {
+            ...withHistory(state),
+            edges: addEdge(newEdge, state.edges),
+          };
         }),
 
       addNode: (kind, position) =>
@@ -272,6 +335,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             instrumentClass: inferInstrumentClass(tagId),
           };
           return {
+            ...withHistory(state),
             nodes: [...state.nodes, newNode],
             tagRegistry: { ...state.tagRegistry, [tagId]: newSpec },
             selectedNodeId: nodeId,
@@ -287,6 +351,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             if (v.nodeId === targetId) delete nextRegistry[k];
           }
           return {
+            ...withHistory(state),
             nodes: state.nodes.filter((n) => n.id !== targetId),
             edges: state.edges.filter((e) => e.source !== targetId && e.target !== targetId),
             tagRegistry: nextRegistry,
@@ -324,7 +389,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
                 }
               : n
           );
-          return { tagRegistry: nextRegistry, nodes: nextNodes };
+          return { ...withHistory(state), tagRegistry: nextRegistry, nodes: nextNodes };
         }),
 
       mapColumnToTag: (tagId, column) =>
@@ -361,21 +426,61 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         })),
 
       resetToDefaultCstr: () =>
-        set({
+        set((state) => ({
+          ...withHistory(state),
           nodes: DEFAULT_CSTR_NODES,
           edges: DEFAULT_CSTR_EDGES,
           tagRegistry: DEFAULT_TAG_REGISTRY,
           faultNodeMap: DEFAULT_FAULT_NODE_MAP,
           selectedNodeId: null,
-        }),
+        })),
 
       importFlowsheetJson: (payload) =>
-        set({
+        set((state) => ({
+          ...withHistory(state),
           nodes: payload.nodes,
           edges: payload.edges,
           tagRegistry: payload.tagRegistry,
           faultNodeMap: payload.faultNodeMap ?? get().faultNodeMap,
           selectedNodeId: null,
+        })),
+
+      undo: () =>
+        set((state) => {
+          if (state.historyPast.length === 0) return state;
+          const previous = state.historyPast[state.historyPast.length - 1];
+          const current: PIDHistorySnapshot = {
+            nodes: state.nodes,
+            edges: state.edges,
+            tagRegistry: state.tagRegistry,
+          };
+          return {
+            nodes: previous.nodes,
+            edges: previous.edges,
+            tagRegistry: previous.tagRegistry,
+            historyPast: state.historyPast.slice(0, -1),
+            historyFuture: [...state.historyFuture.slice(-(MAX_HISTORY - 1)), current],
+            selectedNodeId: null,
+          };
+        }),
+
+      redo: () =>
+        set((state) => {
+          if (state.historyFuture.length === 0) return state;
+          const next = state.historyFuture[state.historyFuture.length - 1];
+          const current: PIDHistorySnapshot = {
+            nodes: state.nodes,
+            edges: state.edges,
+            tagRegistry: state.tagRegistry,
+          };
+          return {
+            nodes: next.nodes,
+            edges: next.edges,
+            tagRegistry: next.tagRegistry,
+            historyPast: [...state.historyPast.slice(-(MAX_HISTORY - 1)), current],
+            historyFuture: state.historyFuture.slice(0, -1),
+            selectedNodeId: null,
+          };
         }),
 
       setDataset: (dataset, rows = []) =>
@@ -386,11 +491,13 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           isPlaying: false,
           pcaResult: null,
           pcaContribution: null,
+          plsResult: null,
           supervisedResult: null,
           noiseResult: null,
           spcResult: null,
           capabilityResult: null,
           regressionResult: null,
+          focusedSpcColumn: null,
         }),
 
       setReplayIndex: (replayIndex) => set({ replayIndex }),
@@ -399,11 +506,13 @@ export const useWorkbenchStore = create<WorkbenchState>()(
 
       setPcaResult: (pcaResult) => set({ pcaResult }),
       setPcaContribution: (pcaContribution) => set({ pcaContribution }),
+      setPlsResult: (plsResult) => set({ plsResult }),
       setSupervisedResult: (supervisedResult) => set({ supervisedResult }),
       setNoiseResult: (noiseResult) => set({ noiseResult }),
       setSpcResult: (spcResult) => set({ spcResult }),
       setCapabilityResult: (capabilityResult) => set({ capabilityResult }),
       setRegressionResult: (regressionResult) => set({ regressionResult }),
+      setFocusedSpcColumn: (focusedSpcColumn) => set({ focusedSpcColumn }),
 
       setDoeActiveTab: (doeActiveTab) => set({ doeActiveTab }),
       setDoeDesignType: (doeDesignType) => set({ doeDesignType }),
@@ -411,7 +520,43 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       setDoeRuns: (doeRuns) => set({ doeRuns }),
       setDoeAlpha: (doeAlpha) => set({ doeAlpha }),
       setDoeResponseName: (doeResponseName) => set({ doeResponseName }),
+      setDoeMultiResponses: (doeMultiResponses) => set({ doeMultiResponses }),
       setRsmResult: (rsmResult) => set({ rsmResult }),
+      setMultiRsmResult: (multiRsmResult) => set({ multiRsmResult }),
+      setProjectName: (projectName) => set({ projectName }),
+
+      hydrateFromProjectImport: ({ projectName, snapshot, datasetInfo, rows }) =>
+        set((state) => ({
+          projectName,
+          nodes: snapshot.pid.nodes.length > 0 ? snapshot.pid.nodes : state.nodes,
+          edges: snapshot.pid.edges,
+          tagRegistry:
+            Object.keys(snapshot.pid.tagRegistry).length > 0
+              ? snapshot.pid.tagRegistry
+              : state.tagRegistry,
+          dataset: datasetInfo,
+          replayRows: rows,
+          replayIndex: 0,
+          isPlaying: false,
+          pcaResult: snapshot.analytics.pcaResult ?? null,
+          pcaContribution: null,
+          plsResult: snapshot.analytics.plsResult ?? null,
+          supervisedResult: snapshot.analytics.supervisedResult ?? null,
+          noiseResult: snapshot.analytics.noiseStressResult ?? null,
+          spcResult: snapshot.analytics.spcResult ?? null,
+          capabilityResult: snapshot.analytics.capabilityResult ?? null,
+          regressionResult: snapshot.analytics.regressionResult ?? null,
+          doeDesignType: snapshot.doe?.designType ?? state.doeDesignType,
+          doeFactors: snapshot.doe?.factors ?? state.doeFactors,
+          doeRuns: snapshot.doe?.runs ?? state.doeRuns,
+          doeResponseName: snapshot.doe?.responseName ?? state.doeResponseName,
+          doeMultiResponses: snapshot.doe?.multiResponses ?? [],
+          rsmResult: snapshot.doe?.rsmResult ?? null,
+          multiRsmResult: snapshot.doe?.multiRsmResult ?? null,
+          historyPast: [],
+          historyFuture: [],
+          selectedNodeId: null,
+        })),
     }),
     {
       name: 'piw-workbench-v3',

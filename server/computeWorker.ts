@@ -5,6 +5,7 @@
 
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
+import { HttpError, TimeoutError } from './errors.ts';
 import { runNoiseStressTestCore, trainSupervisedFddCore } from './fddService.ts';
 import type {
   NoiseStressTestRequest,
@@ -25,6 +26,11 @@ type WorkerTask =
       table: TabularDataset;
       req: NoiseStressTestRequest;
     };
+
+export interface WorkerRunOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
 
 if (!isMainThread && parentPort) {
   const task = workerData as WorkerTask;
@@ -50,25 +56,65 @@ if (!isMainThread && parentPort) {
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 
-function runInWorker<T>(task: WorkerTask, timeoutMs = 45_000): Promise<T> {
+export function getDefaultTrainingTimeoutMs(): number {
+  const parsed = Number(process.env.TRAINING_TIMEOUT_MS);
+  if (Number.isFinite(parsed) && parsed >= 50) {
+    return Math.min(300_000, Math.floor(parsed));
+  }
+  return 60_000;
+}
+
+function runInWorker<T>(task: WorkerTask, options: WorkerRunOptions = {}): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? getDefaultTrainingTimeoutMs();
+  const signal = options.signal;
+
   return new Promise<T>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new HttpError(499, 'Training cancelled before start.'));
+      return;
+    }
+
     const worker = new Worker(THIS_FILE, {
       workerData: task,
       execArgv: process.execArgv,
     });
 
     let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      void worker.terminate();
+      reject(new HttpError(499, 'Compute worker cancelled due to client disconnect.'));
+    };
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      cleanup();
       void worker.terminate();
-      reject(new Error('Compute task timed out.'));
+      reject(
+        new TimeoutError(
+          `Supervised compute task exceeded timeout (${timeoutMs} ms). Increase TRAINING_TIMEOUT_MS or reduce dataset size.`
+        )
+      );
     }, timeoutMs);
 
     worker.once('message', (msg: { ok: boolean; result?: T; error?: string; statusCode?: number }) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       if (msg.ok && msg.result !== undefined) {
         resolve(msg.result);
       } else {
@@ -81,14 +127,14 @@ function runInWorker<T>(task: WorkerTask, timeoutMs = 45_000): Promise<T> {
     worker.once('error', (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       reject(err);
     });
 
     worker.once('exit', (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       reject(new Error(`Compute worker exited unexpectedly with code ${code}.`));
     });
   });
@@ -96,14 +142,16 @@ function runInWorker<T>(task: WorkerTask, timeoutMs = 45_000): Promise<T> {
 
 export function trainSupervisedInWorker(
   table: TabularDataset,
-  req: SupervisedFDDRequest
+  req: SupervisedFDDRequest,
+  options?: WorkerRunOptions
 ): Promise<Omit<SupervisedFDDResponse, 'model_id'> & { featureColsUsed: string[] }> {
-  return runInWorker({ kind: 'train_supervised', table, req });
+  return runInWorker({ kind: 'train_supervised', table, req }, options);
 }
 
 export function runNoiseStressTestInWorker(
   table: TabularDataset,
-  req: NoiseStressTestRequest
+  req: NoiseStressTestRequest,
+  options?: WorkerRunOptions
 ): Promise<NoiseStressTestResponse> {
-  return runInWorker({ kind: 'noise_stress_test', table, req });
+  return runInWorker({ kind: 'noise_stress_test', table, req }, options);
 }

@@ -9,6 +9,7 @@ import {
   type SortingState,
 } from '@tanstack/react-table';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -133,6 +134,26 @@ export const WorksheetView: React.FC = () => {
             {colToTags[col.name] && (
               <span className="font-mono text-[10px] font-medium text-piw-accent">
                 → {colToTags[col.name].join(', ')}
+              </span>
+            )}
+            {(col.is_frozen || col.is_constant) && (
+              <span
+                title={
+                  col.is_constant
+                    ? 'Constant / zero-variance tag'
+                    : `Frozen sensor detected (${col.frozen_run_max ?? 0} consecutive identical readings)`
+                }
+                className="rounded bg-amber-100 px-1 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-amber-800"
+              >
+                {col.is_constant ? 'CONST' : 'FROZEN'}
+              </span>
+            )}
+            {(col.bad_quality_count ?? 0) > 0 && (
+              <span
+                title={`${col.bad_quality_count} SCADA/historian bad-quality status tokens coerced to missing`}
+                className="rounded bg-red-100 px-1 py-0.5 font-mono text-[9px] font-semibold text-piw-crit"
+              >
+                Bad:{col.bad_quality_count}
               </span>
             )}
           </div>
@@ -337,6 +358,29 @@ export const WorksheetView: React.FC = () => {
           <span className="font-mono font-semibold tabular-nums">{replayRows.length.toLocaleString()}</span> of{' '}
           <span className="font-mono font-semibold tabular-nums">{dataset.rows.toLocaleString()}</span> rows.
           Statistical, FDD, and cleaning operations still run on the full dataset on the server.
+        </div>
+      )}
+
+      {dataset && ((dataset.bad_quality_total ?? 0) > 0 || (dataset.frozen_columns?.length ?? 0) > 0) && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-amber-200 bg-amber-50/90 px-4 py-1.5 text-[11px] text-amber-900">
+          <span className="inline-flex items-center gap-1.5 font-semibold">
+            <AlertTriangle className="h-3.5 w-3.5 text-amber-700" />
+            Historian Quality Diagnostics:
+          </span>
+          {(dataset.bad_quality_total ?? 0) > 0 && (
+            <span>
+              Sanitized{' '}
+              <strong className="font-mono tabular-nums">{dataset.bad_quality_total?.toLocaleString()}</strong>{' '}
+              SCADA bad-quality token{dataset.bad_quality_total === 1 ? '' : 's'} (e.g. BAD / I/O Timeout) to missing values — use{' '}
+              <strong className="font-semibold">Clean</strong> to impute.
+            </span>
+          )}
+          {(dataset.frozen_columns?.length ?? 0) > 0 && (
+            <span>
+              Frozen / flatline sensor{dataset.frozen_columns!.length === 1 ? '' : 's'} flagged:{' '}
+              <strong className="font-mono">{dataset.frozen_columns!.join(', ')}</strong> (exclude in FDD Lab before PCA).
+            </span>
+          )}
         </div>
       )}
 

@@ -37,7 +37,26 @@ export const pcaRequestSchema = z.object({
   n_components: z.number().int('n_components must be an integer.').min(1).max(100).nullable().optional(),
   variance_threshold: finiteNumber.min(0.1).max(0.9999).optional().default(0.9),
   confidence: finiteNumber.gt(0.5).lt(0.99999).optional().default(0.99),
-  baseline_rows: z.number().int('baseline_rows must be an integer.').min(5).max(50000).nullable().optional(),
+  baseline_rows: z.number().int('baseline_rows must be an integer.').min(5).max(250000).nullable().optional(),
+  baseline_start_row: z.number().int('baseline_start_row must be an integer.').min(0).max(250000).nullable().optional(),
+  baseline_end_row: z.number().int('baseline_end_row must be an integer.').min(0).max(250000).nullable().optional(),
+  lag_order: z.number().int('lag_order must be an integer between 0 and 5.').min(0).max(5).optional().default(0),
+});
+
+export const plsRequestSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100),
+  predictor_columns: z
+    .array(z.string().min(1).max(128))
+    .min(2, 'PLS Soft Sensor requires at least 2 predictor columns.')
+    .max(100),
+  target_column: z.string().trim().min(1).max(128),
+  n_components: z.number().int('n_components must be an integer.').min(1).max(12).nullable().optional(),
+  train_fraction: finiteNumber.min(0.2).max(0.95).optional().default(0.7),
+  label_column: z.string().max(128).nullable().optional(),
+  normal_label: z.string().max(128).nullable().optional(),
+  normal_only: z.boolean().optional().default(false),
+  baseline_start_row: z.number().int().min(0).max(250000).nullable().optional(),
+  baseline_end_row: z.number().int().min(0).max(250000).nullable().optional(),
 });
 
 export const pcaContributionSchema = z.object({
@@ -102,6 +121,8 @@ export const spcRequestSchema = z.object({
   label_column: z.string().max(128).nullable().optional(),
   normal_label: z.string().max(128).nullable().optional(),
   use_normal_baseline: z.boolean().optional().default(true),
+  baseline_start_row: z.number().int().min(0).max(250000).nullable().optional(),
+  baseline_end_row: z.number().int().min(0).max(250000).nullable().optional(),
 });
 
 export const capabilityRequestSchema = z.object({
@@ -143,6 +164,13 @@ const doeFactorsArraySchema = z
     'Duplicate DOE factor IDs are not allowed.'
   );
 
+const safeNullableNumericRecordSchema = z
+  .record(z.string(), finiteNumber.nullable())
+  .refine(
+    (rec) => Object.keys(rec).every(assertSafeKey),
+    'Object contains forbidden prototype key.'
+  );
+
 const doeRunRowSchema = z.object({
   std_order: z.number().int().min(1).max(10000),
   run_order: z.number().int().min(1).max(10000),
@@ -150,6 +178,7 @@ const doeRunRowSchema = z.object({
   coded: safeNumericRecordSchema,
   natural: safeNumericRecordSchema,
   response: finiteNumber.nullable(),
+  responses: safeNullableNumericRecordSchema.optional(),
 });
 
 export const doeGenerateSchema = z.object({
@@ -183,6 +212,178 @@ export const rsmAnalyzeSchema = z.object({
   surface_x_factor: safeKeySchema.optional(),
   surface_y_factor: safeKeySchema.optional(),
   hold_values: safeNumericRecordSchema.optional(),
+});
+
+const multiResponseSpecSchema = z
+  .object({
+    id: safeKeySchema,
+    name: z.string().trim().min(1).max(128),
+    units: z.string().max(32).optional().default(''),
+    goal: z.enum(['maximize', 'minimize', 'target']),
+    lower: finiteNumber,
+    upper: finiteNumber,
+    target: finiteNumber.nullable().optional(),
+    weight: finiteNumber.gt(0, 'Weight must be positive.').max(100).optional().default(1.0),
+    shape_s: finiteNumber.min(0.1).max(10).optional().default(1.0),
+    shape_t: finiteNumber.min(0.1).max(10).optional().default(1.0),
+  })
+  .refine((r) => r.upper > r.lower, {
+    message: 'Response upper bound must be strictly greater than lower bound.',
+  });
+
+export const doeMultiSimulateSchema = z.object({
+  factors: doeFactorsArraySchema,
+  runs: z.array(doeRunRowSchema).min(1).max(500),
+  noise_std: finiteNumber.min(0).max(100).optional().default(0.55),
+  seed: z.number().int().min(0).max(2147483647).optional(),
+});
+
+export const multiResponseRsmSchema = z.object({
+  factors: doeFactorsArraySchema,
+  runs: z.array(doeRunRowSchema).min(4).max(500),
+  responses: z
+    .array(multiResponseSpecSchema)
+    .min(2, 'Multi-response RSM requires at least 2 responses.')
+    .max(4, 'Multi-response RSM supports at most 4 responses.')
+    .refine(
+      (specs) => new Set(specs.map((s) => s.id)).size === specs.length,
+      'Duplicate response IDs are not allowed.'
+    ),
+  model_order: z.enum(['linear', '2fi', 'quadratic']).optional().default('quadratic'),
+  surface_x_factor: safeKeySchema.optional(),
+  surface_y_factor: safeKeySchema.optional(),
+  hold_values: safeNumericRecordSchema.optional(),
+});
+
+const safeProjectIdSchema = z
+  .string()
+  .trim()
+  .regex(/^[a-zA-Z0-9_-]{1,64}$/, 'Invalid project ID format.');
+
+const cellValueSchema = z.union([z.number(), z.string(), z.boolean(), z.null()]);
+
+const tabularDatasetSchema = z.object({
+  columns: z.array(z.string().min(1).max(128).refine(assertSafeKey, 'Forbidden column name.')).max(250),
+  rows: z.array(z.record(z.string(), cellValueSchema)).max(250000),
+  badQualityCounts: z.record(z.string(), z.number().int().min(0)).optional(),
+});
+
+const projectMetadataSchema = z.object({
+  id: safeProjectIdSchema,
+  name: z.string().trim().min(1).max(160),
+  description: z.string().max(1000).optional(),
+  createdAt: z.string().min(1).max(64),
+  updatedAt: z.string().min(1).max(64),
+  appVersion: z.string().min(1).max(32),
+});
+
+export const projectSnapshotSchema = z.object({
+  schemaVersion: z.literal('1.0'),
+  metadata: projectMetadataSchema,
+  pid: z.object({
+    nodes: z.array(z.unknown()).max(2000),
+    edges: z.array(z.unknown()).max(5000),
+    tagRegistry: z.record(z.string(), z.unknown()),
+    theme: z.enum(['dark', 'light']).optional(),
+  }),
+  dataset: z
+    .object({
+      datasetId: z.string().trim().min(1).max(100),
+      filename: z.string().trim().min(1).max(255),
+      table: tabularDatasetSchema,
+      cleaningStrategy: z.enum(['drop', 'ffill', 'mean', 'median']).nullable().optional(),
+    })
+    .nullable(),
+  analytics: z.object({
+    pcaResult: z.unknown().nullable().optional(),
+    pcaModel: z
+      .object({
+        modelId: z.string().trim().min(1).max(100),
+        datasetId: z.string().trim().min(1).max(100),
+        featureColumns: z.array(z.string()).max(100),
+        lagOrder: z.number().int().min(0).max(5).optional(),
+        mean: z.array(finiteNumber),
+        std: z.array(finiteNumber),
+        components: z.array(z.array(finiteNumber)),
+        eigenvalues: z.array(finiteNumber),
+        t2Limit: finiteNumber,
+        speLimit: finiteNumber,
+        t2Values: z.array(finiteNumber),
+        speValues: z.array(finiteNumber),
+        xScaled: z.array(z.array(finiteNumber)),
+      })
+      .nullable()
+      .optional(),
+    plsResult: z.unknown().nullable().optional(),
+    supervisedResult: z.unknown().nullable().optional(),
+    noiseStressResult: z.unknown().nullable().optional(),
+    spcResult: z.unknown().nullable().optional(),
+    capabilityResult: z.unknown().nullable().optional(),
+    regressionResult: z.unknown().nullable().optional(),
+  }),
+  doe: z
+    .object({
+      designType: z.enum([
+        'full_factorial',
+        'fractional_factorial',
+        'ccd_rotatable',
+        'ccd_face',
+        'box_behnken',
+      ]),
+      factors: doeFactorsArraySchema,
+      runs: z.array(doeRunRowSchema).max(500),
+      responseName: z.string().max(128),
+      multiResponses: z.array(multiResponseSpecSchema).max(4).optional(),
+      rsmResult: z.unknown().nullable().optional(),
+      multiRsmResult: z.unknown().nullable().optional(),
+    })
+    .nullable(),
+});
+
+export const projectSaveRequestSchema = z.object({
+  id: safeProjectIdSchema.optional(),
+  name: z.string().trim().min(1, 'Project name is required.').max(160),
+  description: z.string().max(1000).optional(),
+  dataset_id: z.string().trim().min(1).max(100).nullable().optional(),
+  pca_model_id: z.string().trim().min(1).max(100).nullable().optional(),
+  cleaning_strategy: z.enum(['drop', 'ffill', 'mean', 'median']).nullable().optional(),
+  pid: z.object({
+    nodes: z.array(z.unknown()).max(2000),
+    edges: z.array(z.unknown()).max(5000),
+    tagRegistry: z.record(z.string(), z.unknown()),
+    theme: z.enum(['dark', 'light']).optional(),
+  }),
+  analytics: z
+    .object({
+      pcaResult: z.unknown().nullable().optional(),
+      plsResult: z.unknown().nullable().optional(),
+      supervisedResult: z.unknown().nullable().optional(),
+      noiseStressResult: z.unknown().nullable().optional(),
+      spcResult: z.unknown().nullable().optional(),
+      capabilityResult: z.unknown().nullable().optional(),
+      regressionResult: z.unknown().nullable().optional(),
+    })
+    .optional()
+    .default({}),
+  doe: z
+    .object({
+      designType: z.enum([
+        'full_factorial',
+        'fractional_factorial',
+        'ccd_rotatable',
+        'ccd_face',
+        'box_behnken',
+      ]),
+      factors: doeFactorsArraySchema,
+      runs: z.array(doeRunRowSchema).max(500),
+      responseName: z.string().max(128),
+      multiResponses: z.array(multiResponseSpecSchema).max(4).optional(),
+      rsmResult: z.unknown().nullable().optional(),
+      multiRsmResult: z.unknown().nullable().optional(),
+    })
+    .nullable()
+    .optional()
+    .default(null),
 });
 
 export function parseOrThrow<T>(schema: z.ZodType<T>, input: unknown): T {

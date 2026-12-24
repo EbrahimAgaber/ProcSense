@@ -66,14 +66,17 @@
 │                 Unified Node.js / Express Server (server.ts)               │
 │   Port 3000 · Vite Dev Middleware (dev) / Static dist/ Serving (prod)      │
 │                                                                            │
-│   Express API Router (server/routes.ts) — 13 REST Endpoints                │
-│   ├── server/dataService.ts   (CSV/XLSX ingestion, profiling, cleaning)    │
-│   ├── server/fddService.ts    (PCA T²/SPE, Contributions, Supervised FDD)  │
-│   ├── server/classifiers.ts   (Random Forest, GBDT/XGBoost, RBF Kernel SVM) │
-│   ├── server/statsService.ts  (SPC Charts, Capability, QR OLS Regression)  │
-│   ├── server/doeService.ts    (DOE Generator, Mechanistic CSTR, RSM Opt.)  │
-│   ├── server/mathStats.ts     (Householder QR OLS, Jacobi Eigen, t/F/Beta) │
-│   └── server/store.ts         (Session-Isolated Dataset & Model Registry)  │
+│   Express API Router (server/routes.ts) — 28 REST Endpoints                │
+│   ├── server/dataService.ts      (CSV/XLSX ingestion, SCADA quality, clean)│
+│   ├── server/fddService.ts       (PCA T²/SPE, Contributions, Supervised)   │
+│   ├── server/computeWorker.ts    (Non-blocking worker_threads + timeout)   │
+│   ├── server/classifiers.ts      (Random Forest, GBDT, RBF Kernel SVM)     │
+│   ├── server/statsService.ts     (SPC Charts, Capability, QR OLS)          │
+│   ├── server/doeService.ts       (DOE Generator, Single/Multi-Response RSM)│
+│   ├── server/cstrSimulator.ts    (Mechanistic CSTR 1- & 3-Response Pilot)  │
+│   ├── server/mathStats.ts        (Householder QR, Jacobi Eigen, t/F/Chi2)  │
+│   ├── server/storage/            (IProjectStore: Local FS / Memory)        │
+│   └── server/store.ts            (Session-Isolated Dataset & Model Cache)  │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -85,41 +88,50 @@
 ├── vite.config.ts                     # Vite build config (root: frontend/, outDir: dist/)
 ├── tsconfig.server.json               # Strict TypeScript config for server/
 ├── package.json                       # Unified dependencies and npm scripts
+├── Dockerfile                         # Multi-stage Node 20 Alpine non-root container
+├── docker-compose.yml                 # Local-only air-gapped compose deployment
+├── VALIDATION.md                      # Independent mathematical validation report
+├── LICENSE_DECISION.md                # Commercial licensing strategy options (owner sign-off)
 ├── metadata.json                      # Application manifest metadata
+├── docs/academic_labs/                # 3 ready-to-teach Chemical Engineering lab packs
 ├── sample_data/
 │   └── cstr_fault_dataset_ready.csv   # 1,500-row Exothermic CSTR benchmark dataset
 ├── server/
 │   ├── types.ts                       # Shared backend DTOs & mathematical result types
-│   ├── store.ts                       # In-memory dataset & trained PCA model cache
-│   ├── routes.ts                      # Express API router (/api/*)
-│   ├── mathStats.ts                   # Pure TS math, distributions & linear algebra library
-│   ├── dataService.ts                 # CSV/XLSX parser, schema profiler, missing-value cleaner
-│   ├── classifiers.ts                 # Pure TS Random Forest, GBDT, Linear SVM, stratified splits
+│   ├── store.ts                       # Session-isolated dataset & trained PCA model cache
+│   ├── storage/ProjectStore.ts        # Pluggable IProjectStore (LocalFile + InMemory)
+│   ├── routes.ts                      # Express API router (26 /api/* endpoints)
+│   ├── validation.ts                  # Zod request & .procsense.json schema validators
+│   ├── errors.ts                      # Structured HTTP error classes (400/401/404/408/413)
+│   ├── mathStats.ts                   # Pure TS math, distributions (Normal/t/F/Chi2) & QR/Jacobi
+│   ├── dataService.ts                 # CSV/XLSX parser, SCADA bad-quality sanitizer, frozen detector
+│   ├── classifiers.ts                 # Pure TS Random Forest, GBDT, One-vs-Rest RBF Kernel SVM
+│   ├── computeWorker.ts               # Non-blocking Node.js worker_threads pool + timeout guard
 │   ├── fddService.ts                  # PCA monitoring, contributions, supervised FDD, noise test
-│   ├── statsService.ts                # SPC (I-MR/Xbar-R/EWMA/CUSUM), Capability, Regression
-│   ├── doeService.ts                  # DOE matrix builder, CSTR simulator, RSM OLS & optimizer
-│   ├── fdd.test.ts                    # Unit tests for math, CSV cleaning, PCA & FDD
-│   ├── stats.test.ts                  # Unit tests for Phase 3 SPC, Capability & Regression
-│   └── doe.test.ts                    # Unit tests for Phase 4 DOE matrices, RSM & optimizer
+│   ├── statsService.ts                # SPC (I-MR/Xbar-R/EWMA/CUSUM), Capability, QR Regression
+│   ├── cstrSimulator.ts               # Mechanistic Exothermic CSTR simulator (1 & 3 responses)
+│   ├── doeService.ts                  # DOE matrix builder, single & multi-response RSM optimizer
+│   └── *.test.ts                      # 9 automated test suites (35 passing tests)
 └── frontend/
-    ├── index.html                     # Entry HTML with Google Fonts & SVG favicon
+    ├── index.html                     # Entry HTML & SVG favicon
     ├── tailwind.config.js             # Unified piw.* light theme tokens
     ├── public/favicon.svg             # Custom geometric brand icon
     └── src/
-        ├── App.tsx                    # 3-zone top nav shell, Split P&ID layout, Live Replay
+        ├── App.tsx                    # Top nav shell, Save/Open project, Audit Report, Split P&ID
         ├── types/index.ts             # Frontend TypeScript interfaces
-        ├── api/client.ts              # Typed Fetch API wrapper
+        ├── api/client.ts              # Typed Fetch API wrapper (26 endpoints)
+        ├── utils/lttb.ts              # Largest-Triangle-Three-Buckets visual decimation
+        ├── utils/auditReportGenerator.ts # Offline HTML & branded multi-page PDF report builder
         ├── store/useWorkbenchStore.ts # Global Zustand state & live topology overlay engine
         ├── data/defaultCstrFlowsheet.ts # Default 14-node ISA-5.1 CSTR flowsheet & tag specs
         └── components/
-            ├── common/BrandLogo.tsx   # Brand mark & lockup component
-            ├── common/PlotlyChart.tsx # Light-themed Plotly wrapper with responsive sizing
+            ├── common/                # BrandLogo, PlotlyChart, AuditReportModal
             ├── pid/                   # PIDStudio, ISAEquipmentNodes, PIDPalette, TagInspector
-            ├── worksheet/             # WorksheetView (upload, cleaning, tag mapping, grid)
-            ├── replay/                # LiveReplayBar (time scrubber, playback speed, alarm status)
-            ├── fdd/                   # FDDLabView (PCA, Supervised FDD, Noise Stress-Test)
-            ├── stats/                 # SPCStatsView (SPC Charts, Capability, OLS Regression)
-            └── doe/                   # DOERSMView (Design Matrix, RSM & ANOVA, 2D/3D Surface)
+            ├── worksheet/             # WorksheetView (upload, quality alerts, cleaning, tag map)
+            ├── replay/                # LiveReplayBar (time scrubber, playback speed, alarms)
+            ├── fdd/                   # FDDLabView (PCA + Golden-Batch window, Supervised, Noise)
+            ├── stats/                 # SPCStatsView (SPC + Baseline window, Capability, OLS)
+            └── doe/                   # DOERSMView (Design, ANOVA, Single & Multi-Response Surface)
 ```
 
 ### Core Dependencies
@@ -127,9 +139,9 @@
 | Layer | Package | Purpose |
 | :--- | :--- | :--- |
 | **UI & State** | `react@18.3`, `zustand@5.0`, `tailwindcss@3.4`, `lucide-react@0.460` | Component rendering, persistent global state, utility styling, icons |
-| **Flowsheet CAD** | `@xyflow/react@12.3`, `html-to-image@1.11`, `jspdf@2.5` | Interactive ISA-5.1 flowsheet graph, PNG/PDF export |
-| **Data Visualization** | `plotly.js-dist-min@2.35`, `@tanstack/react-table@8.20` | Interactive 2D/3D scientific charts, high-density worksheet table |
-| **Backend & Ingestion** | `express@4.21`, `multer@1.4`, `csv-parse@5.6`, `xlsx@0.18` | REST API server, multipart uploads (up to 25 MB), CSV/Excel parsing |
+| **Flowsheet CAD & Reports** | `@xyflow/react@12.3`, `html-to-image@1.11`, `jspdf@2.5` | Interactive ISA-5.1 flowsheet graph, PNG/PDF flowsheet & audit report export |
+| **Data Visualization** | `plotly.js-dist-min@2.35`, `@tanstack/react-table@8.20` | Interactive 2D/3D scientific charts, overlaid desirability contours, worksheet grid |
+| **Backend & Ingestion** | `express@4.21`, `multer@1.4`, `csv-parse@5.6`, `xlsx@0.18`, `zod@3.24` | REST API server, multipart uploads (configurable `MAX_UPLOAD_MB=50`), CSV/Excel parsing, schema validation |
 
 ---
 
@@ -164,7 +176,8 @@ The application follows a **Swiss-Engineering Light** design constitution (`fron
 - **Canvas Controls & Export:** Light blueprint canvas / dark schematic toggle, top-right MiniMap, JSON flowsheet export/import, PNG/PDF export, and one-click Reset to Default Exothermic CSTR.
 
 ### 4.2 Phase 1 — Process Data Worksheet & Tag Mapping
-- **File Ingestion:** Upload custom `.csv`, `.tsv`, `.xlsx`, or `.xls` historian datasets (up to 25 MB) or reload the built-in 1,500-row Exothermic CSTR dataset.
+- **File Ingestion:** Upload custom `.csv`, `.tsv`, `.xlsx`, or `.xls` historian datasets (configurable `MAX_UPLOAD_MB`, default `50 MB`, up to 100,000 rows) or reload the built-in 1,500-row Exothermic CSTR dataset.
+- **Historian Quality Diagnostics:** Automatically sanitizes 37 SCADA/historian bad-quality status tokens (`BAD`, `I/O Timeout`, `Calc Failed`, `Comm Fail`, `#VALUE!`, etc.) to missing values and flags constant or frozen/flatline transmitters with one-click exclusion in FDD Lab.
 - **Column Profiling:** Automatic numeric/categorical type detection, missing-value counts, mean/std/min/max summaries, and missing-data imputation (`Forward Fill`, `Mean`, `Median`, `Drop Rows`).
 - **Tag-to-Column Auto-Mapping:** Automatically matches dataset columns (e.g., `TT-101`, `TC-101.OP`) to P&ID Tag Registry entries, with manual dropdown overrides.
 - **High-Density Grid:** Paginated, searchable `@tanstack/react-table` grid highlighting the currently active **Live Replay** row.
@@ -256,25 +269,38 @@ Given standardized $n \times m$ normal matrix $Z$ with top $a$ eigenvectors $P \
 
 ## 6. REST API Contract Reference
 
-Base path: `/api` (mounted in `server.ts` via `server/routes.ts`). Errors return JSON `{ "detail": "<reason>" }` with `400`, `404`, or `500` status codes.
+Base path: `/api` (mounted in `server.ts` via `server/routes.ts`, **28 active REST endpoints**). All endpoints except `GET /api/health` and `POST /api/session` require a `Bearer` session token issued by `POST /api/session`. Errors return JSON `{ "detail": "<reason>" }` with `400`, `401`, `404`, `408`, `413`, or `500` status codes.
 
-| Method | Endpoint | Module | Description |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/api/health` | Core | Service liveness check (`{ status: "ok", service: "process-intelligence-workbench" }`) |
-| `POST` | `/api/data/upload` | Worksheet | Multipart file upload (`file`, `.csv`/`.tsv`/`.xlsx`/`.xls`, max 25 MB); returns `DatasetInfo` |
-| `POST` | `/api/data/load-sample` | Worksheet | Loads built-in 1,500-row Exothermic CSTR benchmark dataset (`sample_cstr_v1`) |
-| `GET` | `/api/data/:datasetId/rows` | Worksheet | Paginated row fetch (`?offset=0&limit=5000`) |
-| `POST` | `/api/data/clean` | Worksheet | Imputes/cleans missing values (`drop` \| `ffill` \| `mean` \| `median`) on selected columns |
-| `POST` | `/api/fdd/pca` | FDD Lab | Fits PCA on normal rows; returns $T^2$/SPE trajectories, limits, variance explained, and `model_id` |
-| `POST` | `/api/fdd/pca/contributions` | FDD Lab | Computes sensor-level $T^2$ & SPE contributions for a given `model_id` and `row_index` |
-| `POST` | `/api/fdd/supervised/train` | FDD Lab | Trains `random_forest` \| `xgboost` \| `svm`; returns metrics, confusion matrix, feature importance, and alarm delay comparison |
-| `POST` | `/api/fdd/noise-stress-test` | FDD Lab | Runs ISA instrument-noise degradation & noise-augmentation recovery benchmark |
-| `POST` | `/api/stats/spc` | SPC & Stats | Runs `imr` \| `xbar_r` \| `ewma` \| `cusum` control charts + Western Electric rules 1–4 |
-| `POST` | `/api/stats/capability` | SPC & Stats | Computes $C_p/C_{pk}/P_p/P_{pk}/C_{pm}$, PPM, histogram, Q-Q plot, and Anderson-Darling normality |
-| `POST` | `/api/stats/regression` | SPC & Stats | Fits Multiple Linear Regression with coefficients, VIF, ANOVA, residuals, and correlation matrix |
-| `POST` | `/api/doe/generate` | DOE & RSM | Generates 2–4 factor DOE matrix (`ccd_rotatable`, `ccd_face`, `box_behnken`, `full_factorial`, `fractional_factorial`) |
-| `POST` | `/api/doe/simulate` | DOE & RSM | Simulates realistic nonlinear Exothermic CSTR Product Yield (%) responses with configurable noise |
-| `POST` | `/api/doe/analyze` | DOE & RSM | Fits RSM OLS, PRESS $R^2$, Lack-of-Fit ANOVA, main effects, 25×25 surface grid, profiler slices & optimal setpoints |
+| # | Method | Endpoint | Module | Description |
+| :---: | :--- | :--- | :--- | :--- |
+| 1 | `GET` | `/api/health` | Core | Service liveness check (`{ status: "ok", service: "process-intelligence-workbench" }`) |
+| 2 | `POST` | `/api/session` | Core | Issues a scoped session bearer token isolating datasets, PCA models, and saved projects |
+| 3 | `GET` | `/api/data` | Worksheet | Lists active datasets loaded in the current session |
+| 4 | `POST` | `/api/data/upload` | Worksheet | Multipart upload (`file`, `.csv`/`.tsv`/`.xlsx`/`.xls`, configurable `MAX_UPLOAD_MB=50`); sanitizes SCADA bad-quality tokens & flags frozen sensors |
+| 5 | `POST` | `/api/data/load-sample` | Worksheet | Loads built-in 1,500-row Exothermic CSTR benchmark dataset (`sample_cstr_v1`) |
+| 6 | `POST` | `/api/data/load-sample-historian` | Worksheet | Loads 600-row unlabeled SCADA historian benchmark with bad-quality tokens, frozen `PT-101`, and thermal drift |
+| 7 | `GET` | `/api/data/:datasetId/rows` | Worksheet | Paginated row fetch (`?offset=0&limit=5000`) |
+| 8 | `GET` | `/api/data/:datasetId/export` | Worksheet | Exports active dataset as formula-sanitized `.csv` or `.xlsx` (`?format=csv\|xlsx`) |
+| 9 | `DELETE` | `/api/data/:datasetId` | Worksheet | Removes a dataset from session memory |
+| 10 | `POST` | `/api/data/clean` | Worksheet | Imputes/cleans missing values (`drop` \| `ffill` \| `mean` \| `median`) on selected columns |
+| 11 | `POST` | `/api/fdd/pca` | FDD Lab | Fits Static PCA (`lag_order=0`) or Dynamic PCA (`lag_order=1..5`) on labeled `Normal` rows or an unlabeled `baseline_start_row..baseline_end_row` golden-batch window; returns $T^2$/SPE trajectories, UCLs, and `model_id` |
+| 12 | `POST` | `/api/fdd/pca/contributions` | FDD Lab | Computes lag-aggregated Alcala & Qin (2009) physical sensor-level $T^2$ & SPE contributions for a given `model_id` and `row_index` |
+| 13 | `POST` | `/api/fdd/pls` | FDD Lab | Fits deterministic NIPALS PLS1 soft-sensor model with chronological validation ($R^2$, $Q^2$, RMSEC/RMSEP), VIP importance scores, and latent $T^2$ domain extrapolation detection |
+| 14 | `POST` | `/api/fdd/supervised/train` | FDD Lab | Offloads `random_forest` \| `xgboost` \| `svm` (RBF Kernel) training to Node.js `worker_threads` (with `TRAINING_TIMEOUT_MS` HTTP `408` guard) |
+| 15 | `POST` | `/api/fdd/noise-stress-test` | FDD Lab | Runs ISA instrument-noise degradation & test-blind noise-augmentation CRN benchmark in `worker_threads` |
+| 16 | `POST` | `/api/stats/spc` | SPC & Stats | Runs `imr` \| `xbar_r` \| `ewma` \| `cusum` control charts (labeled or baseline row window) + Nelson/Western Electric rules 1–4 |
+| 17 | `POST` | `/api/stats/capability` | SPC & Stats | Computes $C_p/C_{pk}/P_p/P_{pk}/C_{pm}$, PPM, histogram, Q-Q plot, and Anderson–Darling $A^{2*}$ normality |
+| 18 | `POST` | `/api/stats/regression` | SPC & Stats | Fits Householder QR OLS regression with coefficients, VIF, ANOVA, residuals, and correlation matrix |
+| 19 | `POST` | `/api/doe/generate` | DOE & RSM | Generates 2–4 factor DOE matrix (`ccd_rotatable`, `ccd_face`, `box_behnken`, `full_factorial`, `fractional_factorial`) |
+| 20 | `POST` | `/api/doe/simulate` | DOE & RSM | Simulates mechanistic Exothermic CSTR Product Yield (%) responses with configurable noise |
+| 21 | `POST` | `/api/doe/analyze` | DOE & RSM | Fits single-response RSM OLS, PRESS $R^2$, Lack-of-Fit ANOVA, main effects, 25×25 surface grid, profiler slices & optimal setpoints |
+| 22 | `POST` | `/api/doe/simulate-multi` | DOE & RSM | Simulates 3 competing mechanistic CSTR responses (`yield_pct`, `impurity_pct`, `cooling_duty_kw`) |
+| 23 | `POST` | `/api/doe/analyze-multi` | DOE & RSM | Fits 2–4 independent RSM models, computes Derringer–Suich composite desirability $D$, feasibility checks, and 25×25 overlaid sweet-spot contour grids |
+| 24 | `GET` | `/api/projects` | Projects | Lists saved `.procsense.json` project snapshots for the active session |
+| 25 | `POST` | `/api/projects/save` | Projects | Persists a versioned `schemaVersion: "1.0"` project snapshot (P&ID, tags, dataset, fitted analytics, DOE) via `IProjectStore` |
+| 26 | `GET` | `/api/projects/:id/export` | Projects | Downloads a portable `.procsense.json` (or `.procsense.json.gz` with `?gzip=1`) snapshot |
+| 27 | `POST` | `/api/projects/import` | Projects | Validates `schemaVersion: "1.0"` snapshot, restores dataset & refits PCA model handles cleanly |
+| 28 | `DELETE` | `/api/projects/:id` | Projects | Deletes a saved project snapshot from storage |
 
 ---
 
@@ -299,22 +325,28 @@ Base path: `/api` (mounted in `server.ts` via `server/routes.ts`). Errors return
 
 ## 8. Verification, Automated Testing & Quality Assurance
 
-### Automated Test Suite (13 / 13 Passing)
+### Automated Test Suite (35 / 35 Passing across 9 Suites)
 Run via Node's built-in test runner (`node:test` + `tsx`):
 ```bash
-npx --yes tsx --test server/fdd.test.ts server/stats.test.ts server/doe.test.ts
+npx --yes tsx --test server/fdd.test.ts server/stats.test.ts server/doe.test.ts server/routes.test.ts server/validation.test.ts server/projectStore.test.ts server/multiDoe.test.ts server/historianWorker.test.ts server/reportGenerator.test.ts
 ```
 
 | Test File | Coverage | Status |
-| :--- | :--- | :--- |
-| `server/fdd.test.ts` (4 tests) | Statistical quantiles, Jacobi eigendecomposition accuracy, CSV parsing & missing-value imputation, full CSTR PCA + contributions + supervised FDD + noise stress-test | **4 / 4 Pass** |
-| `server/stats.test.ts` (5 tests) | Normal/t/F p-value table accuracy, SPC Rule 1/2/EWMA/CUSUM detection, $C_p/C_{pk}/P_p/P_{pk}/C_{pm}$ + Anderson-Darling normality, exact OLS + ANOVA + VIF recovery, live CSTR execution | **5 / 5 Pass** |
-| `server/doe.test.ts` (4 tests) | Run counts & $\alpha$ across all 5 DOE designs, exact synthetic quadratic surface recovery + PRESS $R^2$ + Lack-of-Fit, end-to-end CSTR simulation + surface grid + target optimization, automatic full-rank step-down (`2^k` → `2FI`) | **4 / 4 Pass** |
+| :--- | :--- | :---: |
+| `server/fdd.test.ts` (7 tests) | Statistical quantiles, Jacobi eigendecomposition, CSV cleaning, CSTR physics invariants, **True RBF Kernel SVM concentric rings**, PCA gated contributions, chronological FDD & test-blind noise stress-test | **7 / 7 Pass** |
+| `server/stats.test.ts` (7 tests) | Normal/$t$/$F$ tables, SPC Rule 1/2/4/EWMA/CUSUM, $C_p/C_{pk}/P_p/P_{pk}/C_{pm}$ + Anderson–Darling, exact OLS/ANOVA/VIF, live CSTR execution, QR OLS conditioning | **7 / 7 Pass** |
+| `server/doe.test.ts` (7 tests) | All 5 DOE designs, quadratic recovery + PRESS $R^2$ + Lack-of-Fit, CSTR simulation + surface + target optimization, automatic step-down, spherical/Box–Behnken region bounds | **7 / 7 Pass** |
+| `server/routes.test.ts` (1 test) | Full HTTP auth, multi-tenant session isolation, Zod validation, zip-bomb & CSV formula guards, non-blocking worker ML | **1 / 1 Pass** |
+| `server/validation.test.ts` (5 tests) | Independent mathematical validation suite vs. `scipy.stats`, `statsmodels`, NIST StRD Norris, Montgomery SPC/RSM (`VALIDATION.md`) | **5 / 5 Pass** |
+| `server/projectStore.test.ts` (2 tests) | Full `.procsense.json` + `.gz` save/export/import round-trip, `schemaVersion` & path-traversal rejection | **2 / 2 Pass** |
+| `server/multiDoe.test.ts` (3 tests) | Derringer–Suich $d_i$ & composite $D$, 3-response CSTR overlaid sweet-spot contour, infeasible bound detection | **3 / 3 Pass** |
+| `server/historianWorker.test.ts` (3 tests) | SCADA bad-quality sanitization, frozen sensor detection, unlabeled PCA/SPC, 30k-row `worker_threads` parity & `/api/health < 100ms`, HTTP `408` timeout guard | **3 / 3 Pass** |
+| `server/reportGenerator.test.ts` (1 test) | Offline HTML report generation, strict XSS escaping, raster-only logo whitelist (blocks SVG/`javascript:`), zero CDN URLs | **1 / 1 Pass** |
 
 ### Static Typechecking, Build & Visual QA
 - **Strict TypeScript Check:** `npm run lint` (`tsc --noEmit` across both `frontend/tsconfig.json` and `tsconfig.server.json`) — **0 errors**.
 - **Production Bundle:** `npm run build` (Vite production build) — **0 errors**.
-- **Real-Browser Visual Verification:** Audited via headless Chromium (`playwright-cli`) at `1440×900` across all 5 modules, all sub-tabs, and Split P&ID view — **0 console errors** and **0 layout overlaps**.
+- **Independent Numerical Validation:** See [`VALIDATION.md`](./VALIDATION.md) for side-by-side numeric comparisons against reference libraries.
 
 ---
 
@@ -349,19 +381,15 @@ This section is tailored for **technical reviewers, academic evaluators, and eng
 4. **SPC & Stats:** Inspect **I-MR / EWMA / CUSUM** charts, click an out-of-control point to confirm Live Replay synchronization, verify **Capability ($C_p/C_{pk}$ + Q-Q Normality)**, and run **OLS Regression + VIF + Correlation Matrix**.
 5. **DOE & RSM:** Explore the pre-populated 3-factor **Central Composite Design**, switch to **RSM & ANOVA** (verify PRESS $R^2$ and Lack-of-Fit $p$-value), then open **Response Surface & Optimizer** to orbit the 3D surface, drag the Coolant Flow hold slider, and test `Hit Target Value` optimization.
 
-### Known Current Limitations (Transparent Audit)
-1. **Ephemeral Server-Side Dataset Storage:** Uploaded datasets and fitted PCA models are stored in-memory (`server/store.ts`) without database persistence; restarting the server resets uploaded datasets (though P&ID flowsheets & tag registries persist in browser `localStorage`).
-2. **Single-Response DOE Optimization:** Phase 4 currently optimizes one response variable ($Y$) per experiment; industrial plants often require multi-response desirability ($D = (d_1 \cdot d_2 \cdots d_m)^{1/m}$, e.g., maximizing Yield while minimizing Energy Cost & Byproduct Impurity).
-3. **Linear SVM Kernel Only:** The pure TypeScript SVM in `server/classifiers.ts` uses an L2-regularized linear hinge-loss formulation (One-vs-Rest); nonlinear RBF kernels are not yet implemented for highly curved decision boundaries.
-4. **No Multi-User Authentication / Project Workspaces:** Designed as a single-user engineering workbench without role-based access control or cloud-shared project snapshots.
-5. **Synchronous Compute on Main Event Loop:** Large datasets (>25,000 rows) trained with Random Forest / GBDT execute synchronously on the Node.js event loop rather than in Worker Threads.
+### Known Current Limitations (Transparent Audit — Post-P0/P1 Remediation)
+1. **Single-Node Session Workspace (No Enterprise Multi-User RBAC Yet):** While projects persist durably to disk (`DATA_DIR`) and export/import cleanly via `.procsense.json` through the pluggable `IProjectStore` interface, multi-user authentication (SSO/OIDC), role-based access control (RBAC), and real-time collaborative workspaces are deferred to P2.
+2. **Static PCA Only (No Dynamic PCA / PLS Yet):** Multivariate monitoring implements static PCA ($T^2$/SPE) with Alcala & Qin (2009) contributions; time-lagged Dynamic PCA (DPCA) and Partial Least Squares (PLS) soft-sensors for strongly autocorrelated plants are scoped for P2.
+3. **Offline Batch Ingestion (No Live OPC-UA / MQTT Connector Yet):** ProcSense analyzes exported historian CSV/XLSX files up to `50 MB` (configurable) and `100,000` rows; live plant streaming connectors (OPC-UA / MQTT) are planned for P2.
 
-### Prioritized Improvement Roadmap (Post-Review Recommendations)
+### Remaining P2 Enterprise Roadmap (Post-Pilot)
 
 | Priority | Initiative | Engineering Impact |
 | :--- | :--- | :--- |
-| **P0 — High** | **Multi-Response RSM Optimization & Overlaid Contour Sweet-Spot Plots** | Enable simultaneous desirability optimization across 2–4 responses (e.g., Yield, Selectivity, Steam Duty) with shaded feasible operating windows on the 2D contour plot. |
-| **P0 — High** | **Persistent Cloud Project Storage & Report Export (PDF/HTML)** | Persist flowsheets, datasets, trained models, and DOE studies in a database (Firestore or PostgreSQL) and add one-click printable engineering audit reports combining P&ID, ANOVA, SPC, and FDD tables. |
-| **P1 — Medium** | **Direct DOE-to-P&ID Setpoint Push & Historian Import into DOE** | Allow reviewers/engineers to send optimal RSM setpoints directly to P&ID controller specs (`TC-101`, `LC-101`) and import real plant experimental campaigns directly from the Worksheet into DOE Run Sheets. |
-| **P1 — Medium** | **Dynamic PCA (DPCA), PLS & Kernel SVM in Worker Threads** | Add time-lagged Dynamic PCA for autocorrelated chemical processes, Partial Least Squares (PLS) soft-sensors, and RBF-kernel SVM offloaded to Node `worker_threads` for non-blocking large-dataset training. |
-| **P2 — Polish** | **Advanced P&ID Features & OPC-UA / MQTT Streaming Bridge** | Add undo/redo history, multi-select alignment guides, custom ISA-5.1 symbol libraries, and an optional live WebSocket/MQTT connector for streaming real-time pilot-plant telemetry. |
+| **P2 — Enterprise** | **Multi-User Authentication (RBAC) & Shared Cloud Workspaces** | Implement PostgreSQL / Firestore adapters behind `IProjectStore` with team roles (`Admin`, `Lead Engineer`, `Reviewer`) and audit trails. |
+| **P2 — Advanced Analytics** | **Dynamic PCA (DPCA) & Partial Least Squares (PLS)** | Add time-lagged Dynamic PCA for autocorrelated continuous plants and PLS quality soft-sensors. |
+| **P2 — Connectivity** | **OPC-UA / MQTT Streaming Bridge & Advanced P&ID CAD** | Optional live telemetry streaming connector plus P&ID undo/redo history and custom ISA symbol libraries. |

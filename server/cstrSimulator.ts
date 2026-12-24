@@ -393,3 +393,74 @@ export function simulateMechanisticCstrYield(params: {
   const yieldFrac = (k1 * tau) / ((1 + k1 * tau) * (1 + k2 * tau));
   return clamp(yieldFrac * 100.0, 0, 100);
 }
+
+export interface MechanisticCstrMultiResponse {
+  yield_pct: number;
+  impurity_pct: number;
+  cooling_duty_kw: number;
+}
+
+/**
+ * Multi-Response Steady-State Exothermic CSTR Solver (A -> B -> C) returning
+ * competing industrial objectives for Multi-Response DOE / Desirability optimization:
+ *   - yield_pct: Desired intermediate B yield (%) — maximize
+ *   - impurity_pct: Over-reaction byproduct C (%) — minimize
+ *   - cooling_duty_kw: Jacket heat-removal utility load (kW) — minimize
+ */
+export function simulateMechanisticCstrMultiResponse(params: {
+  tempK: number;
+  feedFlowLMin: number;
+  thirdNatural?: number;
+  thirdKind?: 'concentration' | 'coolant' | 'catalyst';
+  fourthNatural?: number;
+  reactorVolumeL?: number;
+}): MechanisticCstrMultiResponse {
+  const V = params.reactorVolumeL ?? 1000.0;
+  const T = clamp(params.tempK, 270, 460);
+  const F = Math.max(5.0, params.feedFlowLMin);
+
+  let tEff = T;
+  let k1Mod = 1.0;
+  let k2Mod = 1.0;
+  let ca0 = CA0_NOM;
+
+  if (params.thirdNatural !== undefined) {
+    if (params.thirdKind === 'concentration') {
+      ca0 = clamp(params.thirdNatural, 0.1, 5.0);
+      k1Mod *= Math.pow(ca0 / 1.0, 0.22);
+      k2Mod *= Math.pow(ca0 / 1.0, 0.55);
+    } else if (params.thirdKind === 'coolant') {
+      const fc = clamp(params.thirdNatural, 10, 250);
+      const hotSpotPenalty = 6.5 * Math.pow(80.0 / fc, 0.45) - 6.5;
+      tEff += hotSpotPenalty;
+    } else {
+      const rel = clamp(params.thirdNatural, 0.01, 1000);
+      k1Mod *= 1 + 0.04 * Math.log(rel / 1.0 + 1);
+    }
+  }
+
+  if (params.fourthNatural !== undefined && Number.isFinite(params.fourthNatural)) {
+    k1Mod *= 1 + 0.02 * Math.tanh(params.fourthNatural * 0.01);
+  }
+
+  const tau = V / F;
+  const T_ref = 335.0;
+  const k1 = 0.88 * k1Mod * Math.exp(-5200 * (1 / tEff - 1 / T_ref));
+  const k2 = 0.0042 * k2Mod * Math.exp(-9800 * (1 / tEff - 1 / T_ref));
+
+  const denom = (1 + k1 * tau) * (1 + k2 * tau);
+  const convA = (k1 * tau) / (1 + k1 * tau);
+  const yieldFrac = (k1 * tau) / denom;
+  const impurityFrac = (k1 * k2 * tau * tau) / denom;
+
+  // Exothermic heat generation minus sensible feed heating, converted from kJ/min to kW
+  const qGenKjMin = F * ca0 * (290.0 * convA + 145.0 * impurityFrac);
+  const qSensKjMin = F * RHO_CP * (T - T_IN_NOM) * 0.35;
+  const qCoolKw = clamp((qGenKjMin - qSensKjMin) / 60.0 + 0.08 * (T - 300.0) * (F / 100.0), 5, 1200);
+
+  return {
+    yield_pct: clamp(yieldFrac * 100.0, 0, 100),
+    impurity_pct: clamp(impurityFrac * 100.0, 0, 100),
+    cooling_duty_kw: qCoolKw,
+  };
+}

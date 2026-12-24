@@ -1,8 +1,12 @@
-import React, { Suspense, lazy, useEffect } from 'react';
-import { Columns2, Loader2 } from 'lucide-react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { Columns2, Compass, FileText, FolderOpen, Loader2, X } from 'lucide-react';
 import { api } from './api/client';
+import { AuditReportModal } from './components/common/AuditReportModal';
+import { AuditTourBar } from './components/common/AuditTourBar';
 import { BrandLockup } from './components/common/BrandLogo';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
+import { ProjectLibraryModal } from './components/common/ProjectLibraryModal';
+import { QuickStartModal } from './components/common/QuickStartModal';
 import { PIDStudio } from './components/pid/PIDStudio';
 import { LiveReplayBar } from './components/replay/LiveReplayBar';
 import { useWorkbenchStore } from './store/useWorkbenchStore';
@@ -20,6 +24,8 @@ const SPCStatsView = lazy(() =>
 const DOERSMView = lazy(() =>
   import('./components/doe/DOERSMView').then((m) => ({ default: m.DOERSMView }))
 );
+
+const QUICKSTART_DISMISSED_KEY = 'procsense-quickstart-strip-dismissed-v1';
 
 const ModuleLoadingFallback: React.FC<{ label: string }> = ({ label }) => (
   <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 bg-piw-canvas text-xs text-piw-inkMuted">
@@ -46,6 +52,32 @@ export const App: React.FC = () => {
   const setSplitView = useWorkbenchStore((s) => s.setSplitView);
   const setDataset = useWorkbenchStore((s) => s.setDataset);
   const autoMapColumns = useWorkbenchStore((s) => s.autoMapColumns);
+
+  const [reportModalOpen, setReportModalOpen] = useState(false);
+  const [projectLibraryOpen, setProjectLibraryOpen] = useState(false);
+  const [quickStartOpen, setQuickStartOpen] = useState(false);
+  const [tourActive, setTourActive] = useState(false);
+  const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [showWelcomeStrip, setShowWelcomeStrip] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(QUICKSTART_DISMISSED_KEY) !== '1';
+    } catch {
+      return true;
+    }
+  });
+
+  const handleNotify = useCallback((kind: 'ok' | 'err', text: string) => {
+    setBanner({ kind, text });
+  }, []);
+
+  const dismissWelcomeStrip = () => {
+    setShowWelcomeStrip(false);
+    try {
+      window.localStorage.setItem(QUICKSTART_DISMISSED_KEY, '1');
+    } catch {
+      // ignore storage restrictions
+    }
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -112,12 +144,12 @@ export const App: React.FC = () => {
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-piw-canvas text-piw-ink">
       {/* Three-Zone Top Navigation Bar */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-8 border-b border-piw-border bg-piw-surface px-5">
+      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-piw-border bg-piw-surface px-5">
         {/* Zone 1: Brand Lockup */}
         <BrandLockup />
 
         {/* Zone 2: Clean Single-Line Text Navigation */}
-        <nav aria-label="Primary modules" className="flex h-full items-center gap-7 overflow-x-auto">
+        <nav aria-label="Primary modules" className="flex h-full items-center gap-6 overflow-x-auto">
           {NAV_ITEMS.map(({ id, label }) => {
             const active = activeModule === id;
             return (
@@ -143,13 +175,40 @@ export const App: React.FC = () => {
           })}
         </nav>
 
-        {/* Zone 3: Single Primary Workspace Action */}
-        <div className="flex items-center shrink-0">
+        {/* Zone 3: Quick Start, Saved Project Library, Branded Report & Split P&ID */}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setQuickStartOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-piw-accentBorder bg-piw-accentSoft px-2.5 py-1.5 text-xs font-semibold text-piw-accent transition-colors hover:bg-blue-100 whitespace-nowrap shrink-0"
+            title="Switch benchmark scenarios or start the 60-second consultancy audit tour"
+          >
+            <Compass className="h-3.5 w-3.5" />
+            Quick Start
+          </button>
+          <button
+            type="button"
+            onClick={() => setProjectLibraryOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 text-xs font-medium text-piw-ink transition-colors hover:bg-piw-subtle whitespace-nowrap shrink-0"
+            title="Open air-gapped saved project library (.procsense.json)"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            Projects
+          </button>
+          <button
+            type="button"
+            onClick={() => setReportModalOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 text-xs font-medium text-piw-ink transition-colors hover:bg-piw-subtle whitespace-nowrap shrink-0"
+            title="Export branded client-deliverable HTML / PDF diagnostic audit report"
+          >
+            <FileText className="h-3.5 w-3.5" />
+            Audit Report
+          </button>
           <button
             onClick={() => setSplitView(!splitView)}
             disabled={splitDisabled}
             aria-pressed={splitView && !splitDisabled}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-45 ${
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-45 ${
               splitView && !splitDisabled
                 ? 'border-piw-accentBorder bg-piw-accentSoft text-piw-accent'
                 : 'border-piw-borderStrong bg-piw-surface text-piw-ink hover:bg-piw-subtle'
@@ -165,6 +224,68 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {/* Non-intrusive Quick-Start & 60-Second Tour Strip */}
+      {showWelcomeStrip && !banner && !tourActive && (
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-blue-200/80 bg-blue-50/70 px-5 py-1.5 text-[11.5px] text-slate-700">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-piw-accent">Consultancy Evaluator?</span>
+            <span>
+              Click any P&amp;ID sensor (e.g. <span className="font-mono font-semibold">TT-101</span>) for its inline Trend &amp; SPC drawer, pick a benchmark scenario, or take the 60-second audit tour.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                dismissWelcomeStrip();
+                setTourActive(true);
+              }}
+              className="rounded-md bg-piw-accent px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-blue-700"
+            >
+              Start 60s Tour
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                dismissWelcomeStrip();
+                setQuickStartOpen(true);
+              }}
+              className="rounded-md border border-blue-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-piw-accent hover:bg-blue-50"
+            >
+              Benchmarks
+            </button>
+            <button
+              type="button"
+              onClick={dismissWelcomeStrip}
+              aria-label="Dismiss welcome tip"
+              className="rounded p-0.5 text-slate-400 hover:bg-black/5 hover:text-slate-700"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {banner && (
+        <div
+          className={`flex shrink-0 items-center justify-between border-b px-5 py-1.5 text-xs ${
+            banner.kind === 'ok'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : 'border-red-200 bg-red-50 text-red-700'
+          }`}
+        >
+          <span>{banner.text}</span>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="rounded p-0.5 hover:bg-black/5"
+            aria-label="Dismiss notification"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Main Workspace */}
       <main className="flex flex-1 overflow-hidden">
@@ -192,6 +313,31 @@ export const App: React.FC = () => {
 
       {/* Bottom Live P&ID Replay Bar */}
       <LiveReplayBar />
+
+      {/* Guided 60-Second Consultancy Audit Tour */}
+      <AuditTourBar
+        active={tourActive}
+        onClose={() => setTourActive(false)}
+        onOpenReportModal={() => setReportModalOpen(true)}
+        onNotify={handleNotify}
+      />
+
+      {/* Modals */}
+      <QuickStartModal
+        open={quickStartOpen}
+        onClose={() => setQuickStartOpen(false)}
+        onStartTour={() => {
+          dismissWelcomeStrip();
+          setTourActive(true);
+        }}
+        onNotify={handleNotify}
+      />
+      <ProjectLibraryModal
+        open={projectLibraryOpen}
+        onClose={() => setProjectLibraryOpen(false)}
+        onNotify={handleNotify}
+      />
+      <AuditReportModal open={reportModalOpen} onClose={() => setReportModalOpen(false)} />
     </div>
   );
 };

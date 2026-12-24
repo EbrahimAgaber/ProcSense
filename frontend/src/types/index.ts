@@ -47,6 +47,10 @@ export interface ColumnSummary {
   dtype: string;
   is_numeric: boolean;
   missing_count: number;
+  bad_quality_count?: number;
+  is_constant?: boolean;
+  is_frozen?: boolean;
+  frozen_run_max?: number;
   mean?: number | null;
   std?: number | null;
   min?: number | null;
@@ -63,6 +67,8 @@ export interface DatasetInfo {
   cols: number;
   columns: ColumnSummary[];
   preview: Record<string, unknown>[];
+  bad_quality_total?: number;
+  frozen_columns?: string[];
 }
 
 export interface PCAResult {
@@ -70,6 +76,8 @@ export interface PCAResult {
   dataset_id: string;
   feature_columns: string[];
   n_components: number;
+  lag_order?: number;
+  augmented_feature_count?: number;
   explained_variance_ratio: number[];
   cumulative_variance: number[];
   t2_limit: number;
@@ -84,6 +92,43 @@ export interface PCAResult {
   detection_rate_fault?: number | null;
   baseline_warning?: string | null;
   constant_columns?: string[];
+}
+
+export interface PLSVipItem {
+  feature: string;
+  vip: number;
+  coef_std: number;
+  coef_natural: number;
+}
+
+export interface PLSResult {
+  dataset_id: string;
+  target_column: string;
+  predictor_columns: string[];
+  n_components: number;
+  n_train: number;
+  n_val: number;
+  n_total: number;
+  r2_cal: number;
+  q2_val: number;
+  rmsec: number;
+  rmsep: number;
+  mae_val: number;
+  bias_val: number;
+  x_var_explained: number[];
+  y_var_explained: number[];
+  vip_scores: PLSVipItem[];
+  intercept_natural: number;
+  timestamps: (number | string)[];
+  actual: number[];
+  predicted: number[];
+  residuals: number[];
+  is_val: boolean[];
+  t2_values: number[];
+  t2_limit: number;
+  extrapolation_rate_val: number;
+  equation_summary: string;
+  warning: string | null;
 }
 
 export interface PCAContribution {
@@ -315,6 +360,7 @@ export interface DOERunRow {
   coded: Record<string, number>;
   natural: Record<string, number>;
   response: number | null;
+  responses?: Record<string, number | null>;
 }
 
 export interface DOEGenerateResult {
@@ -399,6 +445,125 @@ export interface RSMResult {
   optimization: RSMOptimizationResult;
   profiler_slices: RSMProfileSlice[];
   aliasing_note?: string;
+}
+
+export interface MultiResponseSpec {
+  id: string;
+  name: string;
+  units?: string;
+  goal: OptimizationGoal;
+  lower: number;
+  upper: number;
+  target?: number | null;
+  weight?: number;
+  shape_s?: number;
+  shape_t?: number;
+}
+
+export interface DOEMultiSimulateResult {
+  runs: DOERunRow[];
+  response_specs: MultiResponseSpec[];
+}
+
+export interface MultiResponseModelSummary {
+  response_id: string;
+  response_name: string;
+  units: string;
+  goal: OptimizationGoal;
+  lower: number;
+  upper: number;
+  target: number | null;
+  weight: number;
+  model_order: RSMModelOrder;
+  n_runs: number;
+  r_squared: number;
+  adj_r_squared: number;
+  pred_r_squared: number;
+  rmse: number;
+  f_stat: number;
+  f_pvalue: number;
+  lack_of_fit_p: number | null;
+  coded_equation: string;
+  terms: RSMTermResult[];
+  anova: AnovaRow[];
+  predicted_at_optimum: number;
+  ci_low_95: number;
+  ci_high_95: number;
+  individual_desirability: number;
+}
+
+export interface MultiResponseRSMResult {
+  feasible: boolean;
+  feasibility_message: string | null;
+  composite_desirability: number;
+  optimal_coded: Record<string, number>;
+  optimal_natural: Record<string, number>;
+  models: MultiResponseModelSummary[];
+  surface_x_id: string;
+  surface_y_id: string;
+  surface_x_natural: number[];
+  surface_y_natural: number[];
+  desirability_grid: number[][];
+  feasible_mask: boolean[][];
+  feasible_fraction: number;
+  response_grids: Record<string, number[][]>;
+}
+
+export interface ProjectListItem {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  schemaVersion: '1.0';
+  hasDataset: boolean;
+  datasetFilename: string | null;
+}
+
+export interface ProjectImportResponse {
+  project: ProjectListItem;
+  storage_backend: 'filesystem' | 'memory';
+  snapshot: {
+    schemaVersion: '1.0';
+    metadata: {
+      id: string;
+      name: string;
+      description?: string;
+      createdAt: string;
+      updatedAt: string;
+      appVersion: string;
+    };
+    pid: {
+      nodes: PIDNode[];
+      edges: PIDEdge[];
+      tagRegistry: Record<string, TagSpec>;
+      theme?: 'dark' | 'light';
+    };
+    dataset: {
+      datasetId: string;
+      filename: string;
+      cleaningStrategy?: 'drop' | 'ffill' | 'mean' | 'median' | null;
+    } | null;
+    analytics: {
+      pcaResult?: PCAResult | null;
+      plsResult?: PLSResult | null;
+      supervisedResult?: SupervisedFDDResult | null;
+      noiseStressResult?: NoiseStressTestResult | null;
+      spcResult?: SPCResult | null;
+      capabilityResult?: CapabilityResult | null;
+      regressionResult?: RegressionResult | null;
+    };
+    doe: {
+      designType: DOEDesignType;
+      factors: DOEFactorSpec[];
+      runs: DOERunRow[];
+      responseName: string;
+      multiResponses?: MultiResponseSpec[];
+      rsmResult?: RSMResult | null;
+      multiRsmResult?: MultiResponseRSMResult | null;
+    } | null;
+  };
+  dataset_info: DatasetInfo | null;
+  rows: Record<string, unknown>[];
 }
 
 
