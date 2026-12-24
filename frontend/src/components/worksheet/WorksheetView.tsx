@@ -9,6 +9,7 @@ import {
   type SortingState,
 } from '@tanstack/react-table';
 import {
+  ArrowUpDown,
   Database,
   FileSpreadsheet,
   Link2,
@@ -98,20 +99,22 @@ export const WorksheetView: React.FC = () => {
   const columns = useMemo<ColumnDef<Record<string, unknown>>[]>(() => {
     if (!dataset) return [];
     return dataset.columns.map((col) => ({
-      accessorKey: col.name,
+      id: col.name,
+      accessorFn: (row) => row[col.name],
+      meta: { isNumeric: col.is_numeric },
       header: () => (
-        <div className="flex flex-col text-left">
-          <div className="flex items-center gap-1">
-            <span className="font-mono text-[11px] font-bold text-slate-100">{col.name}</span>
+        <div className="flex flex-col whitespace-nowrap text-left">
+          <div className="flex items-center gap-1.5">
+            <span className="font-mono text-[11px] font-semibold text-piw-ink">{col.name}</span>
             {colToTags[col.name] && (
-              <span className="rounded bg-sky-500/20 px-1 py-0.2 font-mono text-[9px] text-sky-300">
-                → {colToTags[col.name].join(',')}
+              <span className="font-mono text-[10px] font-medium text-piw-accent">
+                → {colToTags[col.name].join(', ')}
               </span>
             )}
           </div>
-          <span className="text-[9px] font-normal text-slate-400">
+          <span className="font-mono tabular-nums text-[10px] font-normal text-piw-inkMuted">
             {col.is_numeric && col.mean !== undefined && col.mean !== null
-              ? `μ=${col.mean.toFixed(2)} σ=${(col.std ?? 0).toFixed(2)}`
+              ? `μ=${col.mean.toFixed(1)} · σ=${(col.std ?? 0).toFixed(1)}`
               : col.dtype}
           </span>
         </div>
@@ -119,20 +122,33 @@ export const WorksheetView: React.FC = () => {
       cell: (info) => {
         const v = info.getValue();
         if (v === null || v === undefined) {
-          return <span className="text-red-400/80">NaN</span>;
+          return <span className="font-mono text-piw-crit">NaN</span>;
         }
         if (typeof v === 'number') {
-          return <span className="font-mono">{Number.isInteger(v) ? v : v.toFixed(3)}</span>;
+          return (
+            <span className="block text-right font-mono tabular-nums text-piw-ink">
+              {Number.isInteger(v) ? v : v.toFixed(3)}
+            </span>
+          );
         }
         const s = String(v);
         if (col.name.toLowerCase().includes('fault') && s !== 'Normal' && s !== '0') {
           return (
-            <span className="rounded bg-red-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-red-300">
+            <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-piw-crit">
+              <span aria-hidden="true">✖</span>
               {s}
             </span>
           );
         }
-        return <span className="font-mono text-slate-300">{s}</span>;
+        if (col.name.toLowerCase().includes('fault') && s === 'Normal') {
+          return (
+            <span className="inline-flex items-center gap-1 font-mono text-[11px] font-medium text-piw-nominal">
+              <span aria-hidden="true">●</span>
+              Normal
+            </span>
+          );
+        }
+        return <span className="font-mono text-piw-inkSecondary">{s}</span>;
       },
     }));
   }, [dataset, colToTags]);
@@ -157,15 +173,14 @@ export const WorksheetView: React.FC = () => {
   );
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-dcs-bg text-xs">
+    <div className="flex h-full w-full flex-col overflow-hidden bg-piw-canvas text-xs text-piw-ink">
       {/* Top Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-dcs-border bg-dcs-surface px-4 py-2">
-        <div className="flex items-center gap-2">
-          <FileSpreadsheet className="h-4 w-4 text-sky-400" />
-          <span className="text-sm font-semibold text-slate-100">Data Worksheet &amp; Tag Mapper</span>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-piw-border bg-piw-surface px-4 py-2">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 className="text-[13px] font-semibold text-piw-ink">Data Worksheet</h1>
           {dataset && (
-            <span className="rounded bg-dcs-panel px-2 py-0.5 font-mono text-[11px] text-emerald-300">
-              {dataset.filename} ({dataset.rows.toLocaleString()} × {dataset.cols})
+            <span className="font-mono tabular-nums text-[11px] text-piw-inkMuted">
+              {dataset.filename} · {dataset.rows.toLocaleString()} rows × {dataset.cols} cols
             </span>
           )}
         </div>
@@ -174,18 +189,18 @@ export const WorksheetView: React.FC = () => {
           <button
             onClick={handleLoadSample}
             disabled={loading}
-            className="flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            className="flex items-center gap-1.5 rounded-md bg-piw-accent px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover disabled:opacity-50"
           >
             <Database className="h-3.5 w-3.5" />
-            Load Sample CSTR CSV
+            Load Sample CSTR
           </button>
 
           <button
             onClick={() => fileInputRef.current?.click()}
             disabled={loading}
-            className="flex items-center gap-1.5 rounded-md border border-dcs-border bg-dcs-panel px-3 py-1.5 font-medium text-slate-200 hover:border-sky-400 disabled:opacity-50"
+            className="flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-3 py-1.5 text-xs font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink disabled:opacity-50"
           >
-            <Upload className="h-3.5 w-3.5 text-sky-400" />
+            <Upload className="h-3.5 w-3.5 text-piw-inkMuted" />
             Upload CSV / Excel
           </button>
           <input
@@ -198,32 +213,34 @@ export const WorksheetView: React.FC = () => {
 
           {dataset && (
             <>
-              <div className="flex items-center gap-1 rounded-md border border-dcs-border bg-dcs-bg px-1.5 py-0.5">
+              <div className="flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-1.5 py-0.5">
                 <select
+                  aria-label="Missing value cleaning strategy"
                   value={cleanStrategy}
                   onChange={(e) => setCleanStrategy(e.target.value as typeof cleanStrategy)}
-                  className="bg-transparent text-[11px] text-slate-200 focus:outline-none"
+                  className="bg-transparent py-0.5 text-[11px] text-piw-ink focus:outline-none"
                 >
-                  <option value="ffill" className="bg-dcs-surface">Forward Fill NaNs</option>
-                  <option value="mean" className="bg-dcs-surface">Impute Mean</option>
-                  <option value="median" className="bg-dcs-surface">Impute Median</option>
-                  <option value="drop" className="bg-dcs-surface">Drop Missing Rows</option>
+                  <option value="ffill">Forward Fill NaNs</option>
+                  <option value="mean">Impute Mean</option>
+                  <option value="median">Impute Median</option>
+                  <option value="drop">Drop Missing Rows</option>
                 </select>
                 <button
                   onClick={handleClean}
                   disabled={loading}
-                  className="flex items-center gap-1 rounded bg-dcs-panel px-2 py-1 text-[11px] text-amber-300 hover:bg-slate-800"
+                  className="flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink"
                 >
-                  <Sparkles className="h-3 w-3" /> Clean
+                  <Sparkles className="h-3 w-3 text-piw-accent" /> Clean
                 </button>
               </div>
 
               <button
                 onClick={() => setShowMapper((v) => !v)}
-                className={`flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-[11px] font-medium ${
+                aria-pressed={showMapper}
+                className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
                   showMapper
-                    ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
-                    : 'border-dcs-border bg-dcs-panel text-slate-300'
+                    ? 'border-piw-accentBorder bg-piw-accentSoft text-piw-accent'
+                    : 'border-piw-borderStrong bg-piw-surface text-piw-inkSecondary hover:bg-piw-hover hover:text-piw-ink'
                 }`}
               >
                 <Link2 className="h-3.5 w-3.5" /> Tag Mapper
@@ -234,34 +251,37 @@ export const WorksheetView: React.FC = () => {
       </div>
 
       {error && (
-        <div className="border-b border-red-500/40 bg-red-950/50 px-4 py-2 text-red-300">
+        <div
+          role="alert"
+          className="border-b border-red-200 bg-piw-critSoft px-4 py-2 text-xs font-medium text-piw-crit"
+        >
           {error}
         </div>
       )}
 
       {!dataset ? (
-        <div className="flex flex-1 flex-col items-center justify-center gap-4 p-8 text-center">
-          <div className="rounded-2xl border border-dcs-border bg-dcs-surface/80 p-8 shadow-xl max-w-lg">
-            <FileSpreadsheet className="mx-auto mb-3 h-10 w-10 text-sky-400" />
-            <h2 className="text-base font-semibold text-slate-100">No Process Dataset Loaded</h2>
-            <p className="mt-1 text-xs text-slate-400">
-              Load the built-in physics-informed Exothermic CSTR dataset (1,500 timestamps, 4 fault modes)
-              or upload your own Aspen Plus Dynamics / DCS historian CSV or Excel file.
+        <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
+          <div className="max-w-lg rounded-xl border border-piw-border bg-piw-surface p-8 shadow-card">
+            <FileSpreadsheet className="mx-auto mb-3 h-9 w-9 text-piw-accent" />
+            <h2 className="text-base font-semibold text-piw-ink">No Process Dataset Loaded</h2>
+            <p className="mt-1.5 text-xs leading-relaxed text-piw-inkSecondary">
+              Load the built-in Exothermic CSTR historian dataset (1,500 timestamps, 4 fault modes)
+              or upload your own Aspen Plus Dynamics or DCS CSV/Excel file.
             </p>
-            <div className="mt-5 flex justify-center gap-3">
+            <div className="mt-5 flex justify-center gap-2.5">
               <button
                 onClick={handleLoadSample}
                 disabled={loading}
-                className="flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 font-semibold text-white hover:bg-sky-500"
+                className="flex items-center gap-1.5 rounded-md bg-piw-accent px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover"
               >
                 <Database className="h-4 w-4" />
                 {loading ? 'Loading...' : 'Load Sample CSTR Dataset'}
               </button>
               <button
                 onClick={() => fileInputRef.current?.click()}
-                className="flex items-center gap-1.5 rounded-lg border border-dcs-border bg-dcs-panel px-4 py-2 font-medium text-slate-200 hover:border-sky-400"
+                className="flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-4 py-2 text-xs font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink"
               >
-                <Upload className="h-4 w-4 text-sky-400" />
+                <Upload className="h-4 w-4 text-piw-inkMuted" />
                 Upload CSV / XLSX
               </button>
             </div>
@@ -269,23 +289,26 @@ export const WorksheetView: React.FC = () => {
         </div>
       ) : (
         <div className="flex flex-1 overflow-hidden">
-          {/* Main Minitab-style Spreadsheet Grid */}
-          <div className="flex flex-1 flex-col overflow-hidden">
+          {/* Main High-Density Spreadsheet Grid */}
+          <div className="flex flex-1 flex-col overflow-hidden bg-piw-surface">
             <div className="flex-1 overflow-auto">
               <table className="w-full border-collapse text-left text-[11px]">
-                <thead className="sticky top-0 z-10 bg-dcs-panel shadow-sm">
+                <thead className="sticky top-0 z-10 bg-piw-canvas">
                   {table.getHeaderGroups().map((hg) => (
                     <tr key={hg.id}>
-                      <th className="border-b border-r border-dcs-border px-2 py-2 font-mono text-[10px] text-slate-500">
+                      <th className="w-12 border-b border-r border-piw-border px-2.5 py-2 text-right font-mono text-[10px] font-medium text-piw-inkMuted">
                         #
                       </th>
                       {hg.headers.map((header) => (
                         <th
                           key={header.id}
                           onClick={header.column.getToggleSortingHandler()}
-                          className="cursor-pointer select-none border-b border-r border-dcs-border px-2.5 py-2 hover:bg-slate-800/80"
+                          className="cursor-pointer select-none whitespace-nowrap border-b border-r border-piw-border px-2.5 py-2 transition-colors hover:bg-piw-subtle"
                         >
-                          {flexRender(header.column.columnDef.header, header.getContext())}
+                          <div className="flex items-center justify-between gap-2">
+                            {flexRender(header.column.columnDef.header, header.getContext())}
+                            <ArrowUpDown className="h-3 w-3 shrink-0 text-piw-borderStrong" />
+                          </div>
                         </th>
                       ))}
                     </tr>
@@ -295,15 +318,15 @@ export const WorksheetView: React.FC = () => {
                   {table.getRowModel().rows.map((row) => (
                     <tr
                       key={row.id}
-                      className="border-b border-dcs-border/50 hover:bg-sky-500/10"
+                      className="border-b border-piw-border transition-colors hover:bg-piw-accentSoft/40"
                     >
-                      <td className="border-r border-dcs-border/60 bg-dcs-surface/50 px-2 py-1 font-mono text-[10px] text-slate-500">
+                      <td className="border-r border-piw-border bg-piw-canvas/70 px-2.5 py-1.5 text-right font-mono tabular-nums text-[10px] text-piw-inkMuted">
                         {row.index}
                       </td>
                       {row.getVisibleCells().map((cell) => (
                         <td
                           key={cell.id}
-                          className="whitespace-nowrap border-r border-dcs-border/40 px-2.5 py-1 text-slate-200"
+                          className="whitespace-nowrap border-r border-piw-border/70 px-3 py-1.5 text-piw-ink"
                         >
                           {flexRender(cell.column.columnDef.cell, cell.getContext())}
                         </td>
@@ -315,30 +338,28 @@ export const WorksheetView: React.FC = () => {
             </div>
 
             {/* Pagination Footer */}
-            <div className="flex items-center justify-between border-t border-dcs-border bg-dcs-surface px-3 py-1.5 text-[11px] text-slate-400">
-              <div>
+            <div className="flex items-center justify-between border-t border-piw-border bg-piw-canvas px-4 py-2 text-[11px] text-piw-inkSecondary">
+              <div className="font-mono tabular-nums">
                 Page{' '}
-                <span className="font-mono font-semibold text-slate-200">
+                <span className="font-semibold text-piw-ink">
                   {table.getState().pagination.pageIndex + 1}
                 </span>{' '}
                 of{' '}
-                <span className="font-mono font-semibold text-slate-200">
-                  {table.getPageCount()}
-                </span>{' '}
-                ({replayRows.length.toLocaleString()} rows loaded)
+                <span className="font-semibold text-piw-ink">{table.getPageCount()}</span> ·{' '}
+                {replayRows.length.toLocaleString()} rows loaded
               </div>
               <div className="flex items-center gap-1.5">
                 <button
                   onClick={() => table.previousPage()}
                   disabled={!table.getCanPreviousPage()}
-                  className="rounded border border-dcs-border bg-dcs-panel px-2 py-0.5 text-slate-200 disabled:opacity-40"
+                  className="rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-[11px] font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink disabled:opacity-40"
                 >
-                  Prev
+                  Previous
                 </button>
                 <button
                   onClick={() => table.nextPage()}
                   disabled={!table.getCanNextPage()}
-                  className="rounded border border-dcs-border bg-dcs-panel px-2 py-0.5 text-slate-200 disabled:opacity-40"
+                  className="rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-[11px] font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink disabled:opacity-40"
                 >
                   Next
                 </button>
@@ -348,43 +369,45 @@ export const WorksheetView: React.FC = () => {
 
           {/* Right Panel: CSV Column <-> P&ID Tag Mapper */}
           {showMapper && (
-            <div className="flex w-72 shrink-0 flex-col border-l border-dcs-border bg-dcs-surface p-3">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-sky-400">
-                  P&amp;ID Tag ↔ CSV Mapping
-                </span>
+            <aside
+              aria-label="Tag Mapper"
+              className="flex w-72 shrink-0 flex-col border-l border-piw-border bg-piw-surface p-4"
+            >
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="text-[13px] font-semibold text-piw-ink">Tag Mapping</span>
                 <button
                   onClick={autoMapColumns}
-                  className="flex items-center gap-1 rounded bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-300 hover:bg-sky-500/30"
+                  className="flex items-center gap-1 rounded-md border border-piw-accentBorder bg-piw-accentSoft px-2 py-1 text-[11px] font-semibold text-piw-accent transition-colors hover:bg-blue-100"
                 >
                   <Wand2 className="h-3 w-3" /> Auto-Map
                 </button>
               </div>
-              <p className="mb-2.5 text-[10px] text-slate-400">
-                Link each P&amp;ID sensor, controller, or valve to a dataset column for live readouts,
-                DCS alarm checks, and PCA/FDD overlays.
+              <p className="mb-3 text-[11px] leading-relaxed text-piw-inkMuted">
+                Bind P&amp;ID sensors, controllers, and valves to dataset columns for live readouts,
+                DCS alarms, and FDD overlays.
               </p>
 
-              <div className="flex-1 space-y-2 overflow-y-auto pr-0.5">
+              <div className="flex-1 divide-y divide-piw-border overflow-y-auto border-t border-piw-border pr-0.5">
                 {instrumentTags.map((spec) => (
-                  <div
-                    key={spec.tagId}
-                    className="rounded-lg border border-dcs-border bg-dcs-bg/80 p-2"
-                  >
+                  <div key={spec.tagId} className="py-2.5">
                     <div className="mb-1 flex items-center justify-between">
-                      <span className="font-mono text-xs font-bold text-slate-100">
+                      <label
+                        htmlFor={`map-${spec.tagId}`}
+                        className="font-mono text-[11px] font-semibold text-piw-ink"
+                      >
                         {spec.tagId}
-                      </span>
-                      <span className="rounded bg-dcs-panel px-1.5 py-0.5 font-mono text-[9px] text-slate-400">
+                      </label>
+                      <span className="font-mono text-[10px] text-piw-inkMuted">
                         {spec.instrumentClass}
                       </span>
                     </div>
                     <select
+                      id={`map-${spec.tagId}`}
                       value={spec.mappedColumn ?? ''}
                       onChange={(e) => mapColumnToTag(spec.tagId, e.target.value || undefined)}
-                      className="w-full rounded border border-dcs-border bg-dcs-surface px-1.5 py-1 font-mono text-[11px] text-slate-200 focus:border-sky-400 focus:outline-none"
+                      className="w-full rounded-md border border-piw-borderStrong bg-piw-surface px-2 py-1 font-mono text-[11px] text-piw-ink transition-colors focus:border-piw-accent focus:outline-none"
                     >
-                      <option value="">— Unmapped —</option>
+                      <option value="">Unmapped</option>
                       {dataset.columns.map((c) => (
                         <option key={c.name} value={c.name}>
                           {c.name}
@@ -394,7 +417,7 @@ export const WorksheetView: React.FC = () => {
                   </div>
                 ))}
               </div>
-            </div>
+            </aside>
           )}
         </div>
       )}

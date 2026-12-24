@@ -1,0 +1,1565 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  BarChart3,
+  Database,
+  Play,
+  SlidersHorizontal,
+  TrendingUp,
+} from 'lucide-react';
+import { api } from '../../api/client';
+import { useWorkbenchStore } from '../../store/useWorkbenchStore';
+import type { SPCChartType, SPCSeries } from '../../types';
+import { PlotlyChart } from '../common/PlotlyChart';
+
+type StatsTab = 'spc' | 'capability' | 'regression';
+
+const LIGHT_INPUT_CLASS =
+  'rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 font-mono text-xs text-piw-ink transition-colors focus:border-piw-accent focus:outline-none';
+
+function formatPValue(p: number | null | undefined): string {
+  if (p === null || p === undefined || !Number.isFinite(p)) return '—';
+  if (p < 0.0001) return '< 0.0001';
+  return p.toFixed(4);
+}
+
+function formatPLabel(p: number | null | undefined): string {
+  if (p === null || p === undefined || !Number.isFinite(p)) return 'p = —';
+  if (p < 0.0001) return 'p < 0.0001';
+  return `p = ${p.toFixed(4)}`;
+}
+
+function buildLimitArray(limit: number | number[], len: number): number[] {
+  return Array.isArray(limit) ? limit : new Array(len).fill(limit);
+}
+
+export const SPCStatsView: React.FC = () => {
+  const dataset = useWorkbenchStore((s) => s.dataset);
+  const setDataset = useWorkbenchStore((s) => s.setDataset);
+  const autoMapColumns = useWorkbenchStore((s) => s.autoMapColumns);
+  const tagRegistry = useWorkbenchStore((s) => s.tagRegistry);
+  const splitView = useWorkbenchStore((s) => s.splitView);
+  const replayIndex = useWorkbenchStore((s) => s.replayIndex);
+  const setReplayIndex = useWorkbenchStore((s) => s.setReplayIndex);
+
+  const spcResult = useWorkbenchStore((s) => s.spcResult);
+  const setSpcResult = useWorkbenchStore((s) => s.setSpcResult);
+  const capabilityResult = useWorkbenchStore((s) => s.capabilityResult);
+  const setCapabilityResult = useWorkbenchStore((s) => s.setCapabilityResult);
+  const regressionResult = useWorkbenchStore((s) => s.regressionResult);
+  const setRegressionResult = useWorkbenchStore((s) => s.setRegressionResult);
+
+  const [tab, setTab] = useState<StatsTab>('spc');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const autoRanRef = useRef<string | null>(null);
+
+  const numericCols = useMemo(
+    () =>
+      (dataset?.columns ?? [])
+        .filter(
+          (c) =>
+            c.is_numeric &&
+            !c.name.toLowerCase().includes('time') &&
+            !c.name.toLowerCase().includes('fault_id')
+        )
+        .map((c) => c.name),
+    [dataset]
+  );
+
+  const labelCol = useMemo(() => {
+    const names = (dataset?.columns ?? []).map((c) => c.name);
+    return (
+      names.find((c) => c.toLowerCase() === 'fault_label') ||
+      names.find((c) => c.toLowerCase().includes('fault')) ||
+      ''
+    );
+  }, [dataset]);
+
+  const colToSpec = useMemo(() => {
+    const map: Record<string, { tagId: string; description: string; units: string; lo?: number; hi?: number; normalMin?: number; normalMax?: number }> = {};
+    for (const spec of Object.values(tagRegistry)) {
+      if (spec.mappedColumn) {
+        map[spec.mappedColumn] = spec;
+      }
+    }
+    return map;
+  }, [tagRegistry]);
+
+  // SPC state (initialized from persisted result so Split View toggles stay in sync)
+  const [spcColumn, setSpcColumn] = useState<string>(() => spcResult?.column ?? 'TT-101');
+  const [chartType, setChartType] = useState<SPCChartType>(() => spcResult?.chart_type ?? 'imr');
+  const [subgroupSize, setSubgroupSize] = useState<number>(5);
+  const [ewmaLambda, setEwmaLambda] = useState<number>(0.2);
+  const [ewmaL, setEwmaL] = useState<number>(3.0);
+  const [cusumK, setCusumK] = useState<number>(0.5);
+  const [cusumH, setCusumH] = useState<number>(5.0);
+  const [useNormalBaseline, setUseNormalBaseline] = useState<boolean>(true);
+
+  // Capability state
+  const [capColumn, setCapColumn] = useState<string>(() => capabilityResult?.column ?? 'LT-101');
+  const [lsl, setLsl] = useState<number>(() => capabilityResult?.lsl ?? 48);
+  const [usl, setUsl] = useState<number>(() => capabilityResult?.usl ?? 70);
+  const [target, setTarget] = useState<number>(() => capabilityResult?.target ?? 59);
+  const [capNormalOnly, setCapNormalOnly] = useState<boolean>(true);
+
+  // Regression state
+  const [responseCol, setResponseCol] = useState<string>(
+    () => regressionResult?.response_column ?? 'AT-101'
+  );
+  const [predictorCols, setPredictorCols] = useState<string[]>(
+    () => regressionResult?.predictor_columns ?? []
+  );
+  const [regNormalOnly, setRegNormalOnly] = useState<boolean>(false);
+
+  // Helper to infer sensible LSL / USL / Target from Tag Registry or column statistics
+  const syncSpecLimitsForColumn = useCallback(
+    (colName: string) => {
+      const spec = colToSpec[colName];
+      const summary = dataset?.columns.find((c) => c.name === colName);
+      if (spec && spec.lo !== undefined && spec.hi !== undefined && spec.hi > spec.lo) {
+        setLsl(Number(spec.lo.toFixed(3)));
+        setUsl(Number(spec.hi.toFixed(3)));
+        setTarget(Number(((spec.lo + spec.hi) / 2).toFixed(3)));
+        return;
+      }
+      if (summary && summary.mean !== null && summary.mean !== undefined) {
+        const std = Math.max(summary.std ?? 1, 0.05);
+        setLsl(Number((summary.mean - 3 * std).toFixed(3)));
+        setUsl(Number((summary.mean + 3 * std).toFixed(3)));
+        setTarget(Number(summary.mean.toFixed(3)));
+      }
+    },
+    [colToSpec, dataset]
+  );
+
+  // Sync defaults when dataset changes (preserving active selections if valid)
+  useEffect(() => {
+    if (!dataset || numericCols.length === 0) return;
+    if (!numericCols.includes(spcColumn)) {
+      setSpcColumn(numericCols.includes('TT-101') ? 'TT-101' : numericCols[0]);
+    }
+    if (!numericCols.includes(capColumn)) {
+      const defaultCap = numericCols.includes('LT-101') ? 'LT-101' : numericCols[0];
+      setCapColumn(defaultCap);
+      syncSpecLimitsForColumn(defaultCap);
+    } else if (!capabilityResult) {
+      syncSpecLimitsForColumn(capColumn);
+    }
+    const validResp = numericCols.includes(responseCol)
+      ? responseCol
+      : numericCols.includes('AT-101')
+        ? 'AT-101'
+        : numericCols[numericCols.length - 1];
+    if (validResp !== responseCol) setResponseCol(validResp);
+    if (predictorCols.length === 0) {
+      setPredictorCols(numericCols.filter((c) => c !== validResp));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dataset?.dataset_id, numericCols]);
+
+  const handleLoadSample = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const info = await api.loadSampleCstr();
+      const rowRes = await api.getDatasetRows(info.dataset_id, 0, Math.min(info.rows, 5000));
+      setDataset(info, rowRes.rows);
+      autoMapColumns();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load sample dataset.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRunSPC = useCallback(
+    async (overrideCol?: string) => {
+      if (!dataset) return;
+      const col = overrideCol ?? spcColumn;
+      if (!col) return;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await api.runSPC({
+          dataset_id: dataset.dataset_id,
+          column: col,
+          chart_type: chartType,
+          subgroup_size: subgroupSize,
+          ewma_lambda: ewmaLambda,
+          ewma_L: ewmaL,
+          cusum_k: cusumK,
+          cusum_h: cusumH,
+          label_column: labelCol || undefined,
+          normal_label: 'Normal',
+          use_normal_baseline: useNormalBaseline,
+        });
+        setSpcResult(res);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'SPC calculation failed.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [
+      dataset,
+      spcColumn,
+      chartType,
+      subgroupSize,
+      ewmaLambda,
+      ewmaL,
+      cusumK,
+      cusumH,
+      labelCol,
+      useNormalBaseline,
+      setSpcResult,
+    ]
+  );
+
+  // Auto-run initial I-MR chart once per loaded dataset so the workspace opens with live engineering data
+  useEffect(() => {
+    if (!dataset || numericCols.length === 0) return;
+    if (spcResult || autoRanRef.current === dataset.dataset_id) return;
+    autoRanRef.current = dataset.dataset_id;
+    const defaultCol = numericCols.includes('TT-101') ? 'TT-101' : numericCols[0];
+    void handleRunSPC(defaultCol);
+  }, [dataset, numericCols, spcResult, handleRunSPC]);
+
+  const handleRunCapability = async () => {
+    if (!dataset || !capColumn) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.runCapability({
+        dataset_id: dataset.dataset_id,
+        column: capColumn,
+        lsl,
+        usl,
+        target,
+        label_column: labelCol || undefined,
+        normal_label: 'Normal',
+        normal_only: capNormalOnly,
+      });
+      setCapabilityResult(res);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Capability calculation failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRunRegression = async () => {
+    if (!dataset || !responseCol || predictorCols.length === 0) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.runRegression({
+        dataset_id: dataset.dataset_id,
+        response_column: responseCol,
+        predictor_columns: predictorCols,
+        label_column: labelCol || undefined,
+        normal_label: 'Normal',
+        normal_only: regNormalOnly,
+      });
+      setRegressionResult(res);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Regression failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const renderControlChart = (series: SPCSeries, height = 270) => {
+    const n = series.x.length;
+    const uclArr = buildLimitArray(series.ucl, n);
+    const lclArr = buildLimitArray(series.lcl, n);
+    const clArr = new Array(n).fill(series.cl);
+
+    const oocX: (string | number)[] = [];
+    const oocY: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (series.ooc_mask[i]) {
+        oocX.push(series.x[i]);
+        oocY.push(series.values[i]);
+      }
+    }
+
+    const traces: Record<string, unknown>[] = [
+      {
+        x: series.x,
+        y: series.values,
+        type: 'scatter',
+        mode: 'lines',
+        name: series.secondary_values ? 'Upper CUSUM (C⁺)' : series.y_label,
+        line: { color: '#1D4ED8', width: 1.7 },
+      },
+    ];
+
+    if (series.secondary_values && series.secondary_values.length === n) {
+      traces.push({
+        x: series.x,
+        y: series.secondary_values,
+        type: 'scatter',
+        mode: 'lines',
+        name: series.secondary_name ?? 'Lower',
+        line: { color: '#7C3AED', width: 1.7 },
+      });
+    }
+
+    traces.push(
+      {
+        x: series.x,
+        y: uclArr,
+        type: 'scatter',
+        mode: 'lines',
+        name: 'UCL',
+        line: { color: '#DC2626', width: 1.4, dash: 'dash' },
+      },
+      {
+        x: series.x,
+        y: clArr,
+        type: 'scatter',
+        mode: 'lines',
+        name: 'CL',
+        line: { color: '#64748B', width: 1.2, dash: 'dot' },
+      },
+      {
+        x: series.x,
+        y: lclArr,
+        type: 'scatter',
+        mode: 'lines',
+        name: 'LCL',
+        line: { color: '#DC2626', width: 1.4, dash: 'dash' },
+      }
+    );
+
+    if (oocX.length > 0) {
+      traces.push({
+        x: oocX,
+        y: oocY,
+        type: 'scatter',
+        mode: 'markers',
+        name: 'Out of Control',
+        marker: { color: '#DC2626', size: 5.5, symbol: 'circle' },
+      });
+    }
+
+    // Highlight active Live P&ID Replay timestamp if present
+    const replayMatch = series.row_indices.findIndex((r) => r >= replayIndex);
+    if (replayMatch >= 0) {
+      traces.push({
+        x: [series.x[replayMatch]],
+        y: [series.values[replayMatch]],
+        type: 'scatter',
+        mode: 'markers',
+        name: 'Replay Cursor',
+        marker: {
+          color: '#D97706',
+          size: 9,
+          line: { color: '#FFFFFF', width: 1.5 },
+        },
+      });
+    }
+
+    const uclLabel = Array.isArray(series.ucl)
+      ? series.ucl[series.ucl.length - 1]
+      : series.ucl;
+    const lclLabel = Array.isArray(series.lcl)
+      ? series.lcl[series.lcl.length - 1]
+      : series.lcl;
+
+    return (
+      <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+        <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <h3 className="text-[13px] font-semibold text-piw-ink">{series.title}</h3>
+            <p className="text-[11px] text-piw-inkMuted">
+              Click any sample point to sync Live P&amp;ID Replay to that timestamp
+            </p>
+          </div>
+          <div className="font-mono tabular-nums text-[11px] text-piw-inkMuted">
+            <span className="text-piw-crit">UCL {uclLabel.toFixed(3)}</span> ·{' '}
+            <span className="text-piw-ink">CL {series.cl.toFixed(3)}</span> ·{' '}
+            <span className="text-piw-crit">LCL {lclLabel.toFixed(3)}</span>
+          </div>
+        </div>
+        <PlotlyChart
+          height={height}
+          data={traces}
+          layout={{
+            xaxis: { title: 'Sample / Time (min)' },
+            yaxis: { title: series.y_label },
+            showlegend: Boolean(series.secondary_values),
+            legend: { orientation: 'h', y: 1.14 },
+          }}
+          onPointClick={(ptIdx, curveNum) => {
+            if (curveNum === 0 && series.row_indices[ptIdx] !== undefined) {
+              setReplayIndex(series.row_indices[ptIdx]);
+            }
+          }}
+        />
+      </div>
+    );
+  };
+
+  if (!dataset) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center bg-piw-canvas p-8 text-center">
+        <div className="max-w-md rounded-xl border border-piw-border bg-piw-surface p-8 shadow-card">
+          <BarChart3 className="mx-auto mb-3 h-9 w-9 text-piw-accent" />
+          <h2 className="text-base font-semibold text-piw-ink">SPC &amp; Stats Ready</h2>
+          <p className="mt-1.5 text-xs leading-relaxed text-piw-inkSecondary">
+            Load the Exothermic CSTR historian dataset (or upload your own CSV/Excel file) to run
+            Shewhart I-MR / Xbar-R / EWMA / CUSUM control charts, Cp/Cpk process capability, and
+            multivariate OLS regression.
+          </p>
+          <button
+            onClick={handleLoadSample}
+            disabled={loading}
+            className="mt-5 inline-flex items-center gap-2 rounded-md bg-piw-accent px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover"
+          >
+            <Database className="h-4 w-4" />
+            {loading ? 'Loading...' : 'Load Sample CSTR Dataset'}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const spcSpec = colToSpec[spcColumn];
+  const capSpec = colToSpec[capColumn];
+
+  const cpkColor =
+    !capabilityResult
+      ? 'text-piw-ink'
+      : capabilityResult.cpk >= 1.33
+        ? 'text-piw-nominal'
+        : capabilityResult.cpk >= 1.0
+          ? 'text-piw-warn'
+          : 'text-piw-crit';
+
+  return (
+    <div className="flex h-full w-full flex-col overflow-hidden bg-piw-canvas text-xs text-piw-ink">
+      {/* Sub-navigation bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-piw-border bg-piw-surface px-4 py-2">
+        <div
+          role="tablist"
+          aria-label="SPC and statistical analysis modes"
+          className="inline-flex items-center rounded-lg bg-piw-subtle p-0.5"
+        >
+          {(
+            [
+              { id: 'spc', label: 'Control Charts (SPC)', icon: Activity },
+              { id: 'capability', label: 'Process Capability (Cp/Cpk)', icon: SlidersHorizontal },
+              { id: 'regression', label: 'Regression & Correlation', icon: TrendingUp },
+            ] as const
+          ).map(({ id, label, icon: Icon }) => {
+            const active = tab === id;
+            return (
+              <button
+                key={id}
+                role="tab"
+                aria-selected={active}
+                onClick={() => setTab(id)}
+                className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                  active
+                    ? 'bg-piw-surface font-semibold text-piw-ink shadow-xs'
+                    : 'text-piw-inkSecondary hover:text-piw-ink'
+                }`}
+              >
+                <Icon className={`h-3.5 w-3.5 ${active ? 'text-piw-accent' : 'text-piw-inkMuted'}`} />
+                {label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="font-mono tabular-nums text-[11px] text-piw-inkMuted">
+          {dataset.filename} · {dataset.rows.toLocaleString()} rows · {numericCols.length} tags
+        </div>
+      </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="border-b border-red-200 bg-piw-critSoft px-4 py-2 text-xs font-medium text-piw-crit"
+        >
+          {error}
+        </div>
+      )}
+
+      {/* Main Scroll Area */}
+      <div className="flex-1 overflow-y-auto p-5">
+        <div className="mx-auto max-w-7xl space-y-5">
+          {/* TAB 1: CONTROL CHARTS (SPC) */}
+          {tab === 'spc' && (
+            <div className="space-y-5">
+              {/* Config Bar */}
+              <div className="flex flex-wrap items-end gap-4 rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                <div>
+                  <label htmlFor="spc-col" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                    Process Tag / Variable
+                  </label>
+                  <select
+                    id="spc-col"
+                    value={spcColumn}
+                    onChange={(e) => setSpcColumn(e.target.value)}
+                    className={LIGHT_INPUT_CLASS}
+                  >
+                    {numericCols.map((c) => {
+                      const s = colToSpec[c];
+                      return (
+                        <option key={c} value={c}>
+                          {s ? `${c} · ${s.description}` : c}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="spc-type" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                    Control Chart Type
+                  </label>
+                  <select
+                    id="spc-type"
+                    value={chartType}
+                    onChange={(e) => setChartType(e.target.value as SPCChartType)}
+                    className={LIGHT_INPUT_CLASS}
+                  >
+                    <option value="imr">I-MR (Individuals &amp; Moving Range)</option>
+                    <option value="xbar_r">Xbar-R (Subgroup Mean &amp; Range)</option>
+                    <option value="ewma">EWMA (Drift Sensitive)</option>
+                    <option value="cusum">CUSUM (Two-Sided Tabular)</option>
+                  </select>
+                </div>
+
+                {chartType === 'xbar_r' && (
+                  <div>
+                    <label htmlFor="spc-subgroup" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                      Subgroup Size (n)
+                    </label>
+                    <input
+                      id="spc-subgroup"
+                      type="number"
+                      min={2}
+                      max={10}
+                      value={subgroupSize}
+                      onChange={(e) => setSubgroupSize(Number(e.target.value))}
+                      className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                    />
+                  </div>
+                )}
+
+                {chartType === 'ewma' && (
+                  <>
+                    <div>
+                      <label htmlFor="spc-lambda" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                        Weight (λ)
+                      </label>
+                      <input
+                        id="spc-lambda"
+                        type="number"
+                        step="0.05"
+                        min={0.05}
+                        max={0.8}
+                        value={ewmaLambda}
+                        onChange={(e) => setEwmaLambda(Number(e.target.value))}
+                        className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="spc-L" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                        Width (Lσ)
+                      </label>
+                      <input
+                        id="spc-L"
+                        type="number"
+                        step="0.1"
+                        min={1.5}
+                        max={5}
+                        value={ewmaL}
+                        onChange={(e) => setEwmaL(Number(e.target.value))}
+                        className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                      />
+                    </div>
+                  </>
+                )}
+
+                {chartType === 'cusum' && (
+                  <>
+                    <div>
+                      <label htmlFor="spc-k" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                        Slack (kσ)
+                      </label>
+                      <input
+                        id="spc-k"
+                        type="number"
+                        step="0.1"
+                        min={0.1}
+                        max={2}
+                        value={cusumK}
+                        onChange={(e) => setCusumK(Number(e.target.value))}
+                        className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="spc-h" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                        Threshold (hσ)
+                      </label>
+                      <input
+                        id="spc-h"
+                        type="number"
+                        step="0.5"
+                        min={1.5}
+                        max={10}
+                        value={cusumH}
+                        onChange={(e) => setCusumH(Number(e.target.value))}
+                        className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                      />
+                    </div>
+                  </>
+                )}
+
+                {labelCol && (
+                  <label className="flex cursor-pointer items-center gap-2 pb-1.5 text-xs text-piw-inkSecondary">
+                    <input
+                      type="checkbox"
+                      checked={useNormalBaseline}
+                      onChange={(e) => setUseNormalBaseline(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-piw-borderStrong accent-piw-accent"
+                    />
+                    Normal-only baseline limits
+                  </label>
+                )}
+
+                <button
+                  onClick={() => handleRunSPC()}
+                  disabled={loading}
+                  className="flex items-center gap-1.5 rounded-md bg-piw-accent px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {loading ? 'Computing...' : 'Compute Control Chart'}
+                </button>
+
+                {spcSpec && (
+                  <span className="ml-auto font-mono text-[11px] text-piw-inkMuted">
+                    {spcSpec.tagId} · {spcSpec.units || 'unitless'}
+                  </span>
+                )}
+              </div>
+
+              {spcResult && (
+                <>
+                  {/* 4-Column Hairline KPI Strip */}
+                  <div
+                    className={`grid grid-cols-2 divide-y divide-piw-border overflow-hidden rounded-xl border border-piw-border bg-piw-surface shadow-xs ${
+                      splitView ? 'sm:divide-x' : 'md:grid-cols-4 md:divide-x md:divide-y-0'
+                    }`}
+                  >
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">
+                        Baseline Centerline (CL)
+                      </div>
+                      <div className="mt-1 font-mono tabular-nums text-2xl font-bold text-piw-ink">
+                        {spcResult.mean.toFixed(3)}
+                      </div>
+                      <div className="mt-0.5 font-mono tabular-nums text-[10px] text-piw-inkMuted">
+                        n = {spcResult.baseline_count.toLocaleString()} baseline samples
+                      </div>
+                    </div>
+
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">
+                        Within-Subgroup σ
+                      </div>
+                      <div className="mt-1 font-mono tabular-nums text-2xl font-bold text-piw-accent">
+                        {spcResult.sigma_within.toFixed(4)}
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-piw-inkMuted">
+                        Short-term process noise
+                      </div>
+                    </div>
+
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">Overall σ</div>
+                      <div className="mt-1 font-mono tabular-nums text-2xl font-bold text-piw-inkSecondary">
+                        {spcResult.sigma_overall.toFixed(4)}
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-piw-inkMuted">
+                        Long-term baseline spread
+                      </div>
+                    </div>
+
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">
+                        Out-of-Control Status
+                      </div>
+                      <div
+                        className={`mt-1 font-mono tabular-nums text-2xl font-bold ${
+                          spcResult.ooc_count === 0 ? 'text-piw-nominal' : 'text-piw-crit'
+                        }`}
+                      >
+                        {spcResult.ooc_count === 0
+                          ? '● In Control'
+                          : `▲ ${spcResult.ooc_count} (${(spcResult.ooc_rate * 100).toFixed(1)}%)`}
+                      </div>
+                      <div className="mt-0.5 font-mono tabular-nums text-[10px] text-piw-inkMuted">
+                        {spcResult.violations.length} Western Electric alerts logged
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Primary + Secondary Control Charts */}
+                  {renderControlChart(spcResult.primary_chart, 275)}
+                  {spcResult.secondary_chart && renderControlChart(spcResult.secondary_chart, 225)}
+
+                  {/* Western Electric / Rule Violations Table */}
+                  <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                    <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                      <h3 className="text-[13px] font-semibold text-piw-ink">
+                        Out-of-Control Rule Violations ({spcResult.violations.length})
+                      </h3>
+                      <span className="text-[11px] text-piw-inkMuted">
+                        Click any violation row to jump Live P&amp;ID Replay to that exact event
+                      </span>
+                    </div>
+                    {spcResult.violations.length === 0 ? (
+                      <div className="py-4 text-center font-mono text-xs text-piw-nominal">
+                        ● Process is in statistical control — no Western Electric rule violations detected.
+                      </div>
+                    ) : (
+                      <div className="max-h-60 overflow-y-auto">
+                        <table className="w-full border-collapse text-left font-mono text-[11px]">
+                          <thead className="sticky top-0 bg-piw-surface border-b border-piw-border text-[10px] font-semibold uppercase tracking-wide text-piw-inkMuted">
+                            <tr>
+                              <th className="py-2 pr-4">Row</th>
+                              <th className="py-2 pr-4">Timestamp</th>
+                              <th className="py-2 pr-4">Value</th>
+                              <th className="py-2 pr-4">Rule Triggered</th>
+                              <th className="py-2">Diagnostic Note</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-piw-border">
+                            {spcResult.violations.slice(0, 60).map((v, idx) => (
+                              <tr
+                                key={`${v.row_index}-${v.rule}-${idx}`}
+                                onClick={() => setReplayIndex(v.row_index)}
+                                className="cursor-pointer transition-colors hover:bg-piw-accentSoft/45"
+                              >
+                                <td className="py-1.5 pr-4 tabular-nums text-piw-inkSecondary">
+                                  #{v.row_index}
+                                </td>
+                                <td className="py-1.5 pr-4 tabular-nums text-piw-ink">
+                                  {v.timestamp}
+                                </td>
+                                <td className="py-1.5 pr-4 tabular-nums font-semibold text-piw-ink">
+                                  {v.value.toFixed(4)}
+                                </td>
+                                <td
+                                  className={`py-1.5 pr-4 font-semibold ${
+                                    v.severity === 'crit' ? 'text-piw-crit' : 'text-piw-warn'
+                                  }`}
+                                >
+                                  {v.severity === 'crit' ? '✖ ' : '▲ '}
+                                  {v.rule}
+                                </td>
+                                <td className="py-1.5 font-sans text-piw-inkSecondary">
+                                  {v.description}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: PROCESS CAPABILITY (Cp / Cpk & Normality) */}
+          {tab === 'capability' && (
+            <div className="space-y-5">
+              {/* Config Bar */}
+              <div className="flex flex-wrap items-end gap-4 rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                <div>
+                  <label htmlFor="cap-col" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                    Process Tag / Variable
+                  </label>
+                  <select
+                    id="cap-col"
+                    value={capColumn}
+                    onChange={(e) => {
+                      setCapColumn(e.target.value);
+                      syncSpecLimitsForColumn(e.target.value);
+                    }}
+                    className={LIGHT_INPUT_CLASS}
+                  >
+                    {numericCols.map((c) => {
+                      const s = colToSpec[c];
+                      return (
+                        <option key={c} value={c}>
+                          {s ? `${c} · ${s.description}` : c}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="cap-lsl" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                    Lower Spec (LSL)
+                  </label>
+                  <input
+                    id="cap-lsl"
+                    type="number"
+                    step="any"
+                    value={lsl}
+                    onChange={(e) => setLsl(Number(e.target.value))}
+                    className={`w-24 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="cap-target" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                    Target (T)
+                  </label>
+                  <input
+                    id="cap-target"
+                    type="number"
+                    step="any"
+                    value={target}
+                    onChange={(e) => setTarget(Number(e.target.value))}
+                    className={`w-24 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="cap-usl" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                    Upper Spec (USL)
+                  </label>
+                  <input
+                    id="cap-usl"
+                    type="number"
+                    step="any"
+                    value={usl}
+                    onChange={(e) => setUsl(Number(e.target.value))}
+                    className={`w-24 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                  />
+                </div>
+
+                {labelCol && (
+                  <label className="flex cursor-pointer items-center gap-2 pb-1.5 text-xs text-piw-inkSecondary">
+                    <input
+                      type="checkbox"
+                      checked={capNormalOnly}
+                      onChange={(e) => setCapNormalOnly(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-piw-borderStrong accent-piw-accent"
+                    />
+                    Normal rows only
+                  </label>
+                )}
+
+                <button
+                  onClick={handleRunCapability}
+                  disabled={loading}
+                  className="flex items-center gap-1.5 rounded-md bg-piw-accent px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {loading ? 'Analyzing...' : 'Compute Capability'}
+                </button>
+
+                {capSpec && (
+                  <span className="ml-auto font-mono text-[11px] text-piw-inkMuted">
+                    Auto-populated from {capSpec.tagId} DCS limits ({capSpec.units})
+                  </span>
+                )}
+              </div>
+
+              {capabilityResult && (
+                <>
+                  {/* 5-Column Hairline KPI Strip */}
+                  <div
+                    className={`grid grid-cols-2 divide-y divide-piw-border overflow-hidden rounded-xl border border-piw-border bg-piw-surface shadow-xs ${
+                      splitView ? 'sm:grid-cols-3 sm:divide-x' : 'md:grid-cols-5 md:divide-x md:divide-y-0'
+                    }`}
+                  >
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">Cp (Potential)</div>
+                      <div className="mt-1 font-mono tabular-nums text-2xl font-bold text-piw-accent">
+                        {capabilityResult.cp.toFixed(2)}
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-piw-inkMuted">Within-σ spread</div>
+                    </div>
+
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">Cpk (Actual)</div>
+                      <div className={`mt-1 font-mono tabular-nums text-2xl font-bold ${cpkColor}`}>
+                        {capabilityResult.cpk.toFixed(2)}
+                      </div>
+                      <div className="mt-0.5 text-[10px] text-piw-inkMuted">
+                        {capabilityResult.cpk >= 1.33
+                          ? '● Capable (≥ 1.33)'
+                          : capabilityResult.cpk >= 1.0
+                            ? '▲ Marginal (1.0–1.33)'
+                            : '✖ Not Capable (< 1.0)'}
+                      </div>
+                    </div>
+
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">Ppk (Overall)</div>
+                      <div className="mt-1 font-mono tabular-nums text-2xl font-bold text-piw-ink">
+                        {capabilityResult.ppk.toFixed(2)}
+                      </div>
+                      <div className="mt-0.5 font-mono tabular-nums text-[10px] text-piw-inkMuted">
+                        Pp = {capabilityResult.pp.toFixed(2)} · Cpm = {capabilityResult.cpm.toFixed(2)}
+                      </div>
+                    </div>
+
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">Sigma Level</div>
+                      <div className="mt-1 font-mono tabular-nums text-2xl font-bold text-piw-ink">
+                        {capabilityResult.sigma_level.toFixed(2)}σ
+                      </div>
+                      <div className="mt-0.5 font-mono tabular-nums text-[10px] text-piw-inkMuted">
+                        n = {capabilityResult.n.toLocaleString()} samples
+                      </div>
+                    </div>
+
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">
+                        Expected Defect Rate
+                      </div>
+                      <div
+                        className={`mt-1 font-mono tabular-nums text-2xl font-bold ${
+                          capabilityResult.ppm_total_expected < 1000
+                            ? 'text-piw-nominal'
+                            : capabilityResult.ppm_total_expected < 20000
+                              ? 'text-piw-warn'
+                              : 'text-piw-crit'
+                        }`}
+                      >
+                        {capabilityResult.ppm_total_expected.toLocaleString(undefined, {
+                          maximumFractionDigits: 0,
+                        })}{' '}
+                        <span className="text-sm font-medium">PPM</span>
+                      </div>
+                      <div className="mt-0.5 font-mono tabular-nums text-[10px] text-piw-inkMuted">
+                        Observed: {capabilityResult.ppm_observed.toFixed(0)} PPM
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Capability Histogram + Normal Q-Q Plot */}
+                  <div className={`grid grid-cols-1 gap-5 ${splitView ? '' : 'xl:grid-cols-2'}`}>
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                      <div className="mb-2 flex items-baseline justify-between gap-2">
+                        <div>
+                          <h3 className="text-[13px] font-semibold text-piw-ink">
+                            Process Capability Histogram — {capabilityResult.column}
+                          </h3>
+                          <p className="text-[11px] text-piw-inkMuted">
+                            Solid blue = Within-σ curve · Dashed slate = Overall-σ curve
+                          </p>
+                        </div>
+                        <span className="font-mono tabular-nums text-[11px] text-piw-inkMuted">
+                          LSL {capabilityResult.lsl} · T {capabilityResult.target} · USL{' '}
+                          {capabilityResult.usl}
+                        </span>
+                      </div>
+                      <PlotlyChart
+                        height={300}
+                        data={[
+                          {
+                            x: capabilityResult.histogram_values,
+                            type: 'histogram',
+                            histnorm: 'probability density',
+                            nbinsx: 32,
+                            name: 'Observed',
+                            marker: {
+                              color: 'rgba(29, 78, 216, 0.18)',
+                              line: { color: '#1D4ED8', width: 0.8 },
+                            },
+                          },
+                          {
+                            x: capabilityResult.curve_x,
+                            y: capabilityResult.curve_within_y,
+                            type: 'scatter',
+                            mode: 'lines',
+                            name: 'Within σ',
+                            line: { color: '#1D4ED8', width: 2 },
+                          },
+                          {
+                            x: capabilityResult.curve_x,
+                            y: capabilityResult.curve_overall_y,
+                            type: 'scatter',
+                            mode: 'lines',
+                            name: 'Overall σ',
+                            line: { color: '#475569', width: 1.8, dash: 'dash' },
+                          },
+                        ]}
+                        layout={{
+                          xaxis: { title: capabilityResult.column },
+                          yaxis: { title: 'Probability Density' },
+                          legend: { orientation: 'h', y: 1.13 },
+                          shapes: [
+                            {
+                              type: 'line',
+                              x0: capabilityResult.lsl,
+                              x1: capabilityResult.lsl,
+                              y0: 0,
+                              y1: 1,
+                              yref: 'paper',
+                              line: { color: '#DC2626', width: 1.6, dash: 'dash' },
+                            },
+                            {
+                              type: 'line',
+                              x0: capabilityResult.usl,
+                              x1: capabilityResult.usl,
+                              y0: 0,
+                              y1: 1,
+                              yref: 'paper',
+                              line: { color: '#DC2626', width: 1.6, dash: 'dash' },
+                            },
+                            {
+                              type: 'line',
+                              x0: capabilityResult.target,
+                              x1: capabilityResult.target,
+                              y0: 0,
+                              y1: 1,
+                              yref: 'paper',
+                              line: { color: '#15803D', width: 1.4, dash: 'dot' },
+                            },
+                          ],
+                        }}
+                      />
+                    </div>
+
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                        <div>
+                          <h3 className="text-[13px] font-semibold text-piw-ink">
+                            Normal Probability Plot (Q-Q)
+                          </h3>
+                          <p className="text-[11px] text-piw-inkMuted">
+                            Anderson-Darling normality verification for parametric Cp/Cpk
+                          </p>
+                        </div>
+                        <span
+                          className={`font-mono tabular-nums text-[11px] font-semibold ${
+                            capabilityResult.is_normal ? 'text-piw-nominal' : 'text-piw-warn'
+                          }`}
+                        >
+                          {capabilityResult.is_normal ? '● Normal' : '▲ Non-Normal'} · A² ={' '}
+                          {capabilityResult.ad_statistic.toFixed(3)} ·{' '}
+                          {formatPLabel(capabilityResult.ad_pvalue)}
+                        </span>
+                      </div>
+                      <PlotlyChart
+                        height={300}
+                        data={[
+                          {
+                            x: capabilityResult.qq_theoretical,
+                            y: capabilityResult.qq_observed,
+                            type: 'scatter',
+                            mode: 'markers',
+                            name: 'Sample Quantiles',
+                            marker: { color: '#1D4ED8', size: 5, opacity: 0.8 },
+                          },
+                          {
+                            x: capabilityResult.qq_theoretical,
+                            y: capabilityResult.qq_fit_y,
+                            type: 'scatter',
+                            mode: 'lines',
+                            name: 'Normal Reference',
+                            line: { color: '#DC2626', width: 1.6, dash: 'dash' },
+                          },
+                        ]}
+                        layout={{
+                          xaxis: { title: 'Theoretical Normal Quantile (Z)' },
+                          yaxis: { title: `Observed ${capabilityResult.column}` },
+                          showlegend: false,
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Detailed Minitab Capability Breakdown */}
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                      <h3 className="mb-2.5 text-xs font-semibold text-piw-ink">Process Summary</h3>
+                      <dl className="space-y-1.5 font-mono tabular-nums text-[11px]">
+                        {[
+                          ['Sample Mean (x̄)', capabilityResult.mean.toFixed(4)],
+                          ['Within σ (MR̄/d₂)', capabilityResult.std_within.toFixed(4)],
+                          ['Overall σ (s)', capabilityResult.std_overall.toFixed(4)],
+                          ['Observed Min / Max', `${capabilityResult.min.toFixed(2)} / ${capabilityResult.max.toFixed(2)}`],
+                        ].map(([k, v]) => (
+                          <div key={k} className="flex justify-between border-b border-piw-border/60 pb-1 last:border-0">
+                            <dt className="font-sans text-piw-inkMuted">{k}</dt>
+                            <dd className="font-semibold text-piw-ink">{v}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                      <h3 className="mb-2.5 text-xs font-semibold text-piw-ink">Capability Indices</h3>
+                      <dl className="space-y-1.5 font-mono tabular-nums text-[11px]">
+                        {[
+                          ['Cp (Potential)', capabilityResult.cp.toFixed(3)],
+                          ['CPL / CPU', `${capabilityResult.cpl.toFixed(3)} / ${capabilityResult.cpu.toFixed(3)}`],
+                          ['Pp / Ppk (Overall)', `${capabilityResult.pp.toFixed(3)} / ${capabilityResult.ppk.toFixed(3)}`],
+                          ['Cpm (Taguchi Target)', capabilityResult.cpm.toFixed(3)],
+                        ].map(([k, v]) => (
+                          <div key={k} className="flex justify-between border-b border-piw-border/60 pb-1 last:border-0">
+                            <dt className="font-sans text-piw-inkMuted">{k}</dt>
+                            <dd className="font-semibold text-piw-ink">{v}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                      <h3 className="mb-2.5 text-xs font-semibold text-piw-ink">Out-of-Spec Performance</h3>
+                      <dl className="space-y-1.5 font-mono tabular-nums text-[11px]">
+                        {[
+                          ['Expected PPM < LSL', capabilityResult.ppm_below_lsl_expected.toFixed(1)],
+                          ['Expected PPM > USL', capabilityResult.ppm_above_usl_expected.toFixed(1)],
+                          ['Expected Total PPM', capabilityResult.ppm_total_expected.toFixed(1)],
+                          ['Observed Total PPM', capabilityResult.ppm_observed.toFixed(1)],
+                        ].map(([k, v]) => (
+                          <div key={k} className="flex justify-between border-b border-piw-border/60 pb-1 last:border-0">
+                            <dt className="font-sans text-piw-inkMuted">{k}</dt>
+                            <dd className="font-semibold text-piw-ink">{v}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB 3: REGRESSION & CORRELATION */}
+          {tab === 'regression' && (
+            <div className="space-y-5">
+              {/* Config Bar */}
+              <section className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                <div className="mb-3 flex flex-wrap items-end justify-between gap-4">
+                  <div className="flex flex-wrap items-end gap-4">
+                    <div>
+                      <label htmlFor="reg-resp" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                        Response Variable (Y)
+                      </label>
+                      <select
+                        id="reg-resp"
+                        value={responseCol}
+                        onChange={(e) => {
+                          const nextResp = e.target.value;
+                          setResponseCol(nextResp);
+                          setPredictorCols(numericCols.filter((c) => c !== nextResp));
+                        }}
+                        className={LIGHT_INPUT_CLASS}
+                      >
+                        {numericCols.map((c) => {
+                          const s = colToSpec[c];
+                          return (
+                            <option key={c} value={c}>
+                              {s ? `${c} · ${s.description}` : c}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+
+                    {labelCol && (
+                      <label className="flex cursor-pointer items-center gap-2 pb-1.5 text-xs text-piw-inkSecondary">
+                        <input
+                          type="checkbox"
+                          checked={regNormalOnly}
+                          onChange={(e) => setRegNormalOnly(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded border-piw-borderStrong accent-piw-accent"
+                        />
+                        Normal rows only
+                      </label>
+                    )}
+
+                    <button
+                      onClick={handleRunRegression}
+                      disabled={loading || predictorCols.length === 0}
+                      className="flex items-center gap-1.5 rounded-md bg-piw-accent px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover disabled:opacity-50"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      {loading ? 'Fitting OLS...' : 'Fit OLS Regression'}
+                    </button>
+                  </div>
+
+                  <span className="font-mono text-[11px] text-piw-inkMuted">
+                    {predictorCols.length} predictors selected
+                  </span>
+                </div>
+
+                <div className="border-t border-piw-border pt-3">
+                  <div className="mb-1.5 text-[11px] font-medium text-piw-inkSecondary">
+                    Predictor Variables (X)
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {numericCols
+                      .filter((c) => c !== responseCol)
+                      .map((col) => {
+                        const active = predictorCols.includes(col);
+                        return (
+                          <button
+                            key={col}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() =>
+                              setPredictorCols((prev) =>
+                                prev.includes(col) ? prev.filter((x) => x !== col) : [...prev, col]
+                              )
+                            }
+                            className={`rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
+                              active
+                                ? 'border-piw-accentBorder bg-piw-accentSoft text-piw-accent'
+                                : 'border-piw-border bg-piw-canvas text-piw-inkMuted hover:border-piw-borderStrong hover:text-piw-ink'
+                            }`}
+                          >
+                            {col}
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+              </section>
+
+              {regressionResult && (
+                <>
+                  {/* 4-Column Hairline KPI Strip */}
+                  <div
+                    className={`grid grid-cols-2 divide-y divide-piw-border overflow-hidden rounded-xl border border-piw-border bg-piw-surface shadow-xs ${
+                      splitView ? 'sm:divide-x' : 'md:grid-cols-4 md:divide-x md:divide-y-0'
+                    }`}
+                  >
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">R² (Explained Var.)</div>
+                      <div className="mt-1 font-mono tabular-nums text-2xl font-bold text-piw-accent">
+                        {(regressionResult.r_squared * 100).toFixed(2)}%
+                      </div>
+                    </div>
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">Adjusted R²</div>
+                      <div className="mt-1 font-mono tabular-nums text-2xl font-bold text-piw-nominal">
+                        {(regressionResult.adj_r_squared * 100).toFixed(2)}%
+                      </div>
+                    </div>
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">RMSE (Std. Error S)</div>
+                      <div className="mt-1 font-mono tabular-nums text-2xl font-bold text-piw-ink">
+                        {regressionResult.rmse.toFixed(4)}
+                      </div>
+                    </div>
+                    <div className="p-4">
+                      <div className="text-[11px] font-medium text-piw-inkMuted">Model F-Statistic</div>
+                      <div className="mt-1 font-mono tabular-nums text-2xl font-bold text-piw-ink">
+                        {regressionResult.f_stat.toFixed(1)}
+                      </div>
+                      <div className="mt-0.5 font-mono text-[10px] text-piw-inkMuted">
+                        {formatPLabel(regressionResult.f_pvalue)} · n = {regressionResult.n.toLocaleString()}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Fitted Regression Equation */}
+                  <div className="rounded-xl border border-piw-border bg-piw-surface px-4 py-3 shadow-xs">
+                    <div className="mb-1 text-[11px] font-semibold text-piw-inkSecondary">
+                      Fitted OLS Regression Equation
+                    </div>
+                    <div className="overflow-x-auto font-mono text-xs text-piw-ink">
+                      {regressionResult.equation}
+                    </div>
+                  </div>
+
+                  {/* Actual vs Fitted + Residuals vs Fitted */}
+                  <div className={`grid grid-cols-1 gap-5 ${splitView ? '' : 'xl:grid-cols-2'}`}>
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                      <h3 className="mb-2 text-[13px] font-semibold text-piw-ink">
+                        Actual vs. Fitted — {regressionResult.response_column}
+                      </h3>
+                      <PlotlyChart
+                        height={280}
+                        data={[
+                          {
+                            x: regressionResult.fitted,
+                            y: regressionResult.actual,
+                            type: 'scatter',
+                            mode: 'markers',
+                            name: 'Observations',
+                            marker: { color: '#1D4ED8', size: 5, opacity: 0.72 },
+                          },
+                          {
+                            x: [
+                              Math.min(...regressionResult.actual, ...regressionResult.fitted),
+                              Math.max(...regressionResult.actual, ...regressionResult.fitted),
+                            ],
+                            y: [
+                              Math.min(...regressionResult.actual, ...regressionResult.fitted),
+                              Math.max(...regressionResult.actual, ...regressionResult.fitted),
+                            ],
+                            type: 'scatter',
+                            mode: 'lines',
+                            name: '45° Ideal',
+                            line: { color: '#DC2626', width: 1.5, dash: 'dash' },
+                          },
+                        ]}
+                        layout={{
+                          xaxis: { title: `Fitted ${regressionResult.response_column}` },
+                          yaxis: { title: `Observed ${regressionResult.response_column}` },
+                          showlegend: false,
+                        }}
+                        onPointClick={(ptIdx, curveNum) => {
+                          if (curveNum === 0 && regressionResult.row_indices[ptIdx] !== undefined) {
+                            setReplayIndex(regressionResult.row_indices[ptIdx]);
+                          }
+                        }}
+                      />
+                    </div>
+
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                      <h3 className="mb-2 text-[13px] font-semibold text-piw-ink">
+                        Residuals vs. Fitted Values
+                      </h3>
+                      <PlotlyChart
+                        height={280}
+                        data={[
+                          {
+                            x: regressionResult.fitted,
+                            y: regressionResult.residuals,
+                            type: 'scatter',
+                            mode: 'markers',
+                            name: 'Residuals',
+                            marker: { color: '#475569', size: 5, opacity: 0.72 },
+                          },
+                          {
+                            x: [
+                              Math.min(...regressionResult.fitted),
+                              Math.max(...regressionResult.fitted),
+                            ],
+                            y: [0, 0],
+                            type: 'scatter',
+                            mode: 'lines',
+                            name: 'Zero Line',
+                            line: { color: '#DC2626', width: 1.4, dash: 'dash' },
+                          },
+                        ]}
+                        layout={{
+                          xaxis: { title: `Fitted ${regressionResult.response_column}` },
+                          yaxis: { title: 'Residual (y − ŷ)' },
+                          showlegend: false,
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Standardized Effects Pareto + Pearson Correlation Heatmap */}
+                  <div className={`grid grid-cols-1 gap-5 ${splitView ? '' : 'xl:grid-cols-2'}`}>
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                      <div className="mb-2 flex items-baseline justify-between gap-2">
+                        <h3 className="text-[13px] font-semibold text-piw-ink">
+                          Pareto Chart of Standardized Effects (|t-Stat|)
+                        </h3>
+                        <span className="font-mono tabular-nums text-[11px] text-piw-crit">
+                          α = 0.05 cutoff: t = {regressionResult.t_critical_05.toFixed(2)}
+                        </span>
+                      </div>
+                      {(() => {
+                        const predTerms = regressionResult.coefficients
+                          .filter((c) => c.term !== 'Intercept')
+                          .sort((a, b) => Math.abs(a.t_stat) - Math.abs(b.t_stat));
+                        return (
+                          <PlotlyChart
+                            height={305}
+                            data={[
+                              {
+                                x: predTerms.map((c) => Math.abs(c.t_stat)),
+                                y: predTerms.map((c) => c.term),
+                                type: 'bar',
+                                orientation: 'h',
+                                marker: {
+                                  color: predTerms.map((c) =>
+                                    c.significant ? '#1D4ED8' : '#94A3B8'
+                                  ),
+                                },
+                              },
+                            ]}
+                            layout={{
+                              xaxis: { title: 'Standardized Effect |t|' },
+                              yaxis: { automargin: true },
+                              margin: { t: 16, r: 18, b: 44, l: 92 },
+                              shapes: [
+                                {
+                                  type: 'line',
+                                  x0: regressionResult.t_critical_05,
+                                  x1: regressionResult.t_critical_05,
+                                  y0: 0,
+                                  y1: 1,
+                                  yref: 'paper',
+                                  line: { color: '#DC2626', width: 1.6, dash: 'dash' },
+                                },
+                              ],
+                            }}
+                          />
+                        );
+                      })()}
+                    </div>
+
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                      <h3 className="mb-2 text-[13px] font-semibold text-piw-ink">
+                        Pearson Correlation Matrix (r)
+                      </h3>
+                      <PlotlyChart
+                        height={305}
+                        data={[
+                          {
+                            z: regressionResult.correlation_matrix,
+                            x: regressionResult.correlation_labels,
+                            y: regressionResult.correlation_labels,
+                            type: 'heatmap',
+                            zmin: -1,
+                            zmax: 1,
+                            colorscale: [
+                              [0, '#B91C1C'],
+                              [0.25, '#FCA5A5'],
+                              [0.5, '#F8FAFC'],
+                              [0.75, '#93C5FD'],
+                              [1, '#1D4ED8'],
+                            ],
+                            texttemplate: '%{z:.2f}',
+                            showscale: false,
+                          },
+                        ]}
+                        layout={{
+                          xaxis: { tickangle: -30, automargin: true },
+                          yaxis: { autorange: 'reversed', automargin: true },
+                          margin: { t: 14, r: 16, b: 78, l: 88 },
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* OLS Coefficients & ANOVA Tables */}
+                  <div className={`grid grid-cols-1 gap-5 ${splitView ? '' : 'xl:grid-cols-3'}`}>
+                    <div className={`rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs ${splitView ? '' : 'xl:col-span-2'}`}>
+                      <h3 className="mb-3 text-[13px] font-semibold text-piw-ink">
+                        Regression Coefficients &amp; Multicollinearity (VIF)
+                      </h3>
+                      <div className="overflow-x-auto">
+                        <table className="w-full border-collapse text-left font-mono text-[11px]">
+                          <thead className="border-b border-piw-border text-[10px] font-semibold uppercase tracking-wide text-piw-inkMuted">
+                            <tr>
+                              <th className="py-2 pr-3">Term</th>
+                              <th className="py-2 pr-3 text-right">Coef</th>
+                              <th className="py-2 pr-3 text-right">SE Coef</th>
+                              <th className="py-2 pr-3 text-right">t-Value</th>
+                              <th className="py-2 pr-3 text-right">p-Value</th>
+                              <th className="py-2 pr-3 text-right">VIF</th>
+                              <th className="py-2">Status</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-piw-border tabular-nums">
+                            {regressionResult.coefficients.map((c) => (
+                              <tr key={c.term} className="hover:bg-piw-canvas">
+                                <td className="py-1.5 pr-3 font-semibold text-piw-ink">{c.term}</td>
+                                <td className="py-1.5 pr-3 text-right text-piw-ink">
+                                  {c.estimate.toFixed(4)}
+                                </td>
+                                <td className="py-1.5 pr-3 text-right text-piw-inkSecondary">
+                                  {c.std_error.toFixed(4)}
+                                </td>
+                                <td className="py-1.5 pr-3 text-right text-piw-ink">
+                                  {c.t_stat.toFixed(2)}
+                                </td>
+                                <td
+                                  className={`py-1.5 pr-3 text-right font-semibold ${
+                                    c.significant ? 'text-piw-accent' : 'text-piw-inkMuted'
+                                  }`}
+                                >
+                                  {formatPValue(c.p_value)}
+                                </td>
+                                <td
+                                  className={`py-1.5 pr-3 text-right ${
+                                    c.vif !== null && c.vif > 10
+                                      ? 'font-semibold text-piw-crit'
+                                      : c.vif !== null && c.vif > 5
+                                        ? 'font-semibold text-piw-warn'
+                                        : 'text-piw-inkSecondary'
+                                  }`}
+                                >
+                                  {c.vif !== null ? c.vif.toFixed(2) : '—'}
+                                </td>
+                                <td className="py-1.5 font-sans text-[11px]">
+                                  {c.significant ? (
+                                    <span className="font-medium text-piw-nominal">● Significant</span>
+                                  ) : (
+                                    <span className="text-piw-inkMuted">Not sig.</span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                      <h3 className="mb-3 text-[13px] font-semibold text-piw-ink">
+                        Analysis of Variance (ANOVA)
+                      </h3>
+                      <div className="overflow-x-auto">
+                        <table className="w-full border-collapse text-left font-mono text-[11px]">
+                          <thead className="border-b border-piw-border text-[10px] font-semibold uppercase tracking-wide text-piw-inkMuted">
+                            <tr>
+                              <th className="py-2 pr-2">Source</th>
+                              <th className="py-2 pr-2 text-right">DF</th>
+                              <th className="py-2 pr-2 text-right">SS</th>
+                              <th className="py-2 pr-2 text-right">MS</th>
+                              <th className="py-2 text-right">p</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-piw-border tabular-nums">
+                            {regressionResult.anova.map((row) => (
+                              <tr key={row.source}>
+                                <td className="py-2 pr-2 font-sans font-medium text-piw-ink">
+                                  {row.source}
+                                </td>
+                                <td className="py-2 pr-2 text-right text-piw-inkSecondary">
+                                  {row.df}
+                                </td>
+                                <td className="py-2 pr-2 text-right text-piw-ink">
+                                  {row.ss.toFixed(3)}
+                                </td>
+                                <td className="py-2 pr-2 text-right text-piw-inkSecondary">
+                                  {row.ms !== null ? row.ms.toFixed(4) : '—'}
+                                </td>
+                                <td className="py-2 text-right font-semibold text-piw-accent">
+                                  {formatPValue(row.p_value)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

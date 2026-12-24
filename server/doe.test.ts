@@ -1,0 +1,203 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  analyzeRsmModel,
+  generateDoeDesign,
+  simulatePilotResponses,
+} from './doeService.ts';
+import type { DOEFactorSpec } from './types.ts';
+
+const CSTR_FACTORS: DOEFactorSpec[] = [
+  { id: 'A', name: 'Reactor Temp (TT-101)', units: 'K', low: 305, high: 345 },
+  { id: 'B', name: 'Feed Flow (FT-101)', units: 'L/min', low: 80, high: 120 },
+  { id: 'C', name: 'Coolant Flow (FT-102)', units: 'L/min', low: 60, high: 100 },
+];
+
+test('DOE design generator produces exact run counts and alpha values', () => {
+  const full = generateDoeDesign({
+    design_type: 'full_factorial',
+    factors: CSTR_FACTORS,
+    center_points: 3,
+    randomize: false,
+  });
+  assert.equal(full.runs.length, 11); // 2^3 + 3
+  assert.equal(full.supports_quadratic, false);
+
+  const frac = generateDoeDesign({
+    design_type: 'fractional_factorial',
+    factors: CSTR_FACTORS,
+    center_points: 3,
+    randomize: false,
+  });
+  assert.equal(frac.runs.length, 7); // 2^(3-1) + 3
+  assert.equal(frac.supports_quadratic, false);
+
+  const ccdRot = generateDoeDesign({
+    design_type: 'ccd_rotatable',
+    factors: CSTR_FACTORS,
+    center_points: 3,
+    randomize: false,
+  });
+  assert.equal(ccdRot.runs.length, 17); // 8 corners + 6 axial + 3 center
+  assert.ok(Math.abs(ccdRot.alpha - Math.pow(8, 0.25)) < 1e-3);
+  assert.equal(ccdRot.supports_quadratic, true);
+
+  const ccdFace = generateDoeDesign({
+    design_type: 'ccd_face',
+    factors: CSTR_FACTORS,
+    center_points: 3,
+    randomize: false,
+  });
+  assert.equal(ccdFace.runs.length, 17);
+  assert.equal(ccdFace.alpha, 1.0);
+  assert.equal(ccdFace.supports_quadratic, true);
+
+  const bbd = generateDoeDesign({
+    design_type: 'box_behnken',
+    factors: CSTR_FACTORS,
+    center_points: 3,
+    randomize: false,
+  });
+  assert.equal(bbd.runs.length, 15); // 12 edge midpoints + 3 center
+  assert.equal(bbd.supports_quadratic, true);
+});
+
+test('RSM quadratic model recovers exact synthetic surface coefficients & PRESS R²', () => {
+  const design = generateDoeDesign({
+    design_type: 'ccd_rotatable',
+    factors: CSTR_FACTORS,
+    center_points: 4,
+    randomize: false,
+  });
+
+  // Exact noiseless quadratic surface:
+  // Y = 85 + 4*A - 3*B + 2*C - 5*A^2 - 4*B^2 - 2.5*C^2 + 1.5*A*B - 1.0*A*C + 0.5*B*C
+  // Add tiny replicate noise at center points so Pure Error > 0 for LOF F-test
+  const noiseOffsets = [0.02, -0.02, 0.01, -0.01];
+  let centerIdx = 0;
+  const runs = design.runs.map((r) => {
+    const a = r.coded.A;
+    const b = r.coded.B;
+    const c = r.coded.C;
+    const exact =
+      85 +
+      4 * a -
+      3 * b +
+      2 * c -
+      5 * a * a -
+      4 * b * b -
+      2.5 * c * c +
+      1.5 * a * b -
+      1.0 * a * c +
+      0.5 * b * c;
+    const eps = r.point_type === 'Center' ? noiseOffsets[centerIdx++ % noiseOffsets.length] : 0;
+    return { ...r, response: Number((exact + eps).toFixed(6)) };
+  });
+
+  const res = analyzeRsmModel({
+    factors: CSTR_FACTORS,
+    runs,
+    response_name: 'Synthetic Yield (%)',
+    model_order: 'quadratic',
+    goal: 'maximize',
+  });
+
+  assert.equal(res.model_order, 'quadratic');
+  assert.ok(res.r_squared > 0.999, `Expected R² > 0.999, got ${res.r_squared}`);
+  assert.ok(res.pred_r_squared > 0.99, `Expected PRESS R² > 0.99, got ${res.pred_r_squared}`);
+  assert.ok(res.lack_of_fit_p !== null && res.lack_of_fit_p > 0.05, `Expected adequate LOF, got p=${res.lack_of_fit_p}`);
+
+  const termMap = new Map(res.terms.map((t) => [t.term, t.coef]));
+  assert.ok(Math.abs((termMap.get('Intercept') ?? 0) - 85) < 0.05);
+  assert.ok(Math.abs((termMap.get('A') ?? 0) - 4) < 0.05);
+  assert.ok(Math.abs((termMap.get('B') ?? 0) - -3) < 0.05);
+  assert.ok(Math.abs((termMap.get('A²') ?? 0) - -5) < 0.05);
+  assert.ok(Math.abs((termMap.get('A·B') ?? 0) - 1.5) < 0.05);
+
+  // Analytical maximum of exact quadratic: grad = 0 gives A ≈ 0.31, B ≈ -0.29, C ≈ 0.31, Y* ≈ 86.37
+  assert.ok(res.optimization.predicted_response > 86.0);
+  assert.ok(res.optimization.desirability > 0.9);
+  assert.ok(
+    res.optimization.ci_low_95 <= res.optimization.predicted_response &&
+      res.optimization.predicted_response <= res.optimization.ci_high_95
+  );
+});
+
+test('End-to-end CSTR pilot simulation, RSM analysis, surface grid, and target optimization', () => {
+  const design = generateDoeDesign({
+    design_type: 'ccd_rotatable',
+    factors: CSTR_FACTORS,
+    center_points: 4,
+    randomize: true,
+    seed: 101,
+  });
+
+  const sim = simulatePilotResponses({
+    factors: CSTR_FACTORS,
+    runs: design.runs,
+    noise_std: 0.45,
+    seed: 202,
+  });
+  assert.equal(sim.runs.length, design.runs.length);
+  assert.ok(sim.runs.every((r) => typeof r.response === 'number' && Number.isFinite(r.response)));
+
+  const maxRes = analyzeRsmModel({
+    factors: CSTR_FACTORS,
+    runs: sim.runs,
+    response_name: sim.response_name,
+    model_order: 'quadratic',
+    goal: 'maximize',
+    surface_x_factor: 'A',
+    surface_y_factor: 'B',
+  });
+
+  assert.ok(maxRes.r_squared > 0.92, `Expected strong CSTR R², got ${maxRes.r_squared}`);
+  assert.equal(maxRes.surface_x_natural.length, 25);
+  assert.equal(maxRes.surface_y_natural.length, 25);
+  assert.equal(maxRes.surface_z.length, 25);
+  assert.equal(maxRes.surface_z[0].length, 25);
+  assert.equal(maxRes.profiler_slices.length, 3);
+  assert.equal(maxRes.main_effects.length, 3);
+  assert.ok(maxRes.anova.some((row) => row.source.trim() === 'Lack-of-Fit'));
+  assert.ok(maxRes.anova.some((row) => row.source.trim() === 'Pure Error'));
+
+  // Target optimization test
+  const targetVal = 84.0;
+  const targetRes = analyzeRsmModel({
+    factors: CSTR_FACTORS,
+    runs: sim.runs,
+    response_name: sim.response_name,
+    model_order: 'quadratic',
+    goal: 'target',
+    target_value: targetVal,
+  });
+  assert.ok(
+    Math.abs(targetRes.optimization.predicted_response - targetVal) < 0.75,
+    `Expected target response near ${targetVal}, got ${targetRes.optimization.predicted_response}`
+  );
+  assert.ok(targetRes.optimization.desirability > 0.85);
+});
+
+test('Full factorial 2^k automatically steps down from quadratic to 2FI without singular matrix', () => {
+  const design = generateDoeDesign({
+    design_type: 'full_factorial',
+    factors: CSTR_FACTORS,
+    center_points: 3,
+    randomize: false,
+  });
+  const sim = simulatePilotResponses({
+    factors: CSTR_FACTORS,
+    runs: design.runs,
+    noise_std: 0.3,
+    seed: 77,
+  });
+  const res = analyzeRsmModel({
+    factors: CSTR_FACTORS,
+    runs: sim.runs,
+    model_order: 'quadratic', // should gracefully step down to 2fi
+    goal: 'maximize',
+  });
+  assert.equal(res.model_order, '2fi');
+  assert.ok(Number.isFinite(res.r_squared));
+  assert.ok(res.terms.every((t) => t.kind !== 'square'));
+});

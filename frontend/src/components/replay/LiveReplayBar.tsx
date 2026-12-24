@@ -28,7 +28,6 @@ export const LiveReplayBar: React.FC = () => {
   const faultNodeMap = useWorkbenchStore((s) => s.faultNodeMap);
   const pcaContribution = useWorkbenchStore((s) => s.pcaContribution);
 
-  // Playback timer
   useEffect(() => {
     if (!isPlaying || replayRows.length === 0) return;
     const intervalMs = Math.max(60, Math.round(500 / playbackSpeed));
@@ -44,7 +43,6 @@ export const LiveReplayBar: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [isPlaying, playbackSpeed, replayRows.length, setIsPlaying, setReplayIndex]);
 
-  // Keep PCA contribution synced when scrubbing if PCA is fitted
   useEffect(() => {
     if (!pcaResult || isPlaying) return;
     let cancelled = false;
@@ -75,8 +73,8 @@ export const LiveReplayBar: React.FC = () => {
 
   if (replayRows.length === 0) {
     return (
-      <div className="flex items-center justify-between border-t border-dcs-border bg-dcs-surface px-4 py-1.5 text-[11px] text-slate-500">
-        <span>Live P&amp;ID Replay: Load a dataset in the Worksheet or FDD Lab to animate tags &amp; fault alerts.</span>
+      <div className="flex items-center justify-between border-t border-piw-border bg-piw-surface px-5 py-2 text-xs text-piw-inkMuted">
+        <span>Live P&amp;ID Replay — Load a dataset in Worksheet or FDD Lab to scrub process states.</span>
       </div>
     );
   }
@@ -90,60 +88,68 @@ export const LiveReplayBar: React.FC = () => {
     (mlFault && mlFault !== 'Normal') || (!mlFault && actualFault !== 'Normal' && actualFault !== '—');
 
   return (
-    <div className="border-t border-dcs-border bg-dcs-surface text-xs">
-      <div className="flex items-center justify-between px-4 py-1.5">
-        <div className="flex items-center gap-2">
+    <div className="border-t border-piw-border bg-piw-surface text-xs">
+      <div className="flex items-center justify-between gap-4 px-5 py-2">
+        <div className="flex items-center gap-3 min-w-0">
           <button
             onClick={() => setReplayBarOpen(!replayBarOpen)}
-            className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-            title="Collapse/Expand Live Replay"
+            aria-expanded={replayBarOpen}
+            aria-label={replayBarOpen ? 'Collapse Live Replay controls' : 'Expand Live Replay controls'}
+            className="rounded-md p-1 text-piw-inkMuted transition-colors hover:bg-piw-subtle hover:text-piw-ink"
           >
             {replayBarOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
           </button>
-          <span className="font-semibold text-slate-200">Live P&amp;ID Replay</span>
-          <span className="rounded bg-dcs-panel px-2 py-0.5 font-mono text-[10px] text-sky-300">
-            t = {String(timestampVal)} min (Row {replayIndex}/{replayRows.length - 1})
+          <span className="font-semibold text-piw-ink whitespace-nowrap">Live Replay</span>
+          <span className="text-piw-borderStrong" aria-hidden="true">/</span>
+          <span className="font-mono tabular-nums text-[11px] text-piw-inkSecondary whitespace-nowrap">
+            t = {String(timestampVal)} min · Row {replayIndex.toLocaleString()} / {(replayRows.length - 1).toLocaleString()}
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-3 font-mono tabular-nums text-[11px] whitespace-nowrap shrink-0">
           <span
-            className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold ${
-              isFaulted ? 'bg-red-600/90 text-white' : 'bg-emerald-500/20 text-emerald-300'
+            className={`font-semibold ${
+              isFaulted ? 'text-piw-crit' : 'text-piw-nominal'
             }`}
           >
+            {isFaulted ? '✖ ' : '● '}
             {mlFault
-              ? `ML: ${mlFault} (${((mlConf ?? 0) * 100).toFixed(0)}%)`
-              : `State: ${actualFault}`}
+              ? `ML: ${mlFault.replace(/_/g, ' ')} (${((mlConf ?? 0) * 100).toFixed(0)}%)`
+              : actualFault.replace(/_/g, ' ')}
           </span>
           {activeAlarmCount > 0 && (
-            <span className="rounded bg-amber-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-300">
-              {activeAlarmCount} Active Alerts
-            </span>
+            <>
+              <span className="text-piw-borderStrong" aria-hidden="true">·</span>
+              <span className="font-semibold text-piw-warn">
+                ▲ {activeAlarmCount} {activeAlarmCount === 1 ? 'Alert' : 'Alerts'}
+              </span>
+            </>
           )}
         </div>
       </div>
 
       {replayBarOpen && (
-        <div className="flex items-center gap-3 border-t border-dcs-border/60 bg-dcs-bg/60 px-4 py-2">
-          <div className="flex items-center gap-1">
+        <div className="flex items-center gap-3.5 border-t border-piw-border bg-piw-canvas px-5 py-2">
+          <div className="flex items-center gap-1.5">
             <button
               onClick={() => setReplayIndex(Math.max(0, replayIndex - 10))}
-              className="rounded border border-dcs-border bg-dcs-panel p-1 text-slate-200 hover:border-sky-400"
+              aria-label="Step back 10 rows"
+              className="rounded-md border border-piw-borderStrong bg-piw-surface p-1.5 text-piw-inkSecondary transition-colors hover:bg-piw-subtle hover:text-piw-ink"
               title="Back 10 steps"
             >
               <SkipBack className="h-3.5 w-3.5" />
             </button>
             <button
               onClick={() => setIsPlaying(!isPlaying)}
-              className="flex items-center gap-1 rounded bg-sky-600 px-2.5 py-1 font-semibold text-white hover:bg-sky-500"
+              className="inline-flex items-center gap-1.5 rounded-md bg-piw-accent px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover whitespace-nowrap shrink-0"
             >
               {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
               {isPlaying ? 'Pause' : 'Play'}
             </button>
             <button
               onClick={() => setReplayIndex(Math.min(replayRows.length - 1, replayIndex + 10))}
-              className="rounded border border-dcs-border bg-dcs-panel p-1 text-slate-200 hover:border-sky-400"
+              aria-label="Step forward 10 rows"
+              className="rounded-md border border-piw-borderStrong bg-piw-surface p-1.5 text-piw-inkSecondary transition-colors hover:bg-piw-subtle hover:text-piw-ink"
               title="Forward 10 steps"
             >
               <SkipForward className="h-3.5 w-3.5" />
@@ -152,22 +158,27 @@ export const LiveReplayBar: React.FC = () => {
 
           <input
             type="range"
+            aria-label="Replay timeline position"
             min={0}
             max={replayRows.length - 1}
             value={replayIndex}
             onChange={(e) => setReplayIndex(Number(e.target.value))}
-            className="flex-1 accent-sky-400"
+            className="flex-1 cursor-pointer accent-piw-accent"
           />
 
-          <div className="flex items-center gap-1 font-mono text-[10px]">
+          <div
+            className="flex items-center gap-0.5 rounded-md border border-piw-border bg-piw-surface p-0.5 font-mono tabular-nums text-[11px]"
+            role="group"
+            aria-label="Playback speed"
+          >
             {[1, 2, 5, 10].map((spd) => (
               <button
                 key={spd}
                 onClick={() => setPlaybackSpeed(spd)}
-                className={`rounded px-1.5 py-0.5 ${
+                className={`rounded px-2 py-0.5 transition-colors ${
                   playbackSpeed === spd
-                    ? 'bg-sky-500/25 text-sky-300 ring-1 ring-sky-400/60'
-                    : 'bg-dcs-panel text-slate-400 hover:text-slate-200'
+                    ? 'bg-piw-accentSoft font-semibold text-piw-accent'
+                    : 'text-piw-inkMuted hover:text-piw-ink'
                 }`}
               >
                 {spd}×

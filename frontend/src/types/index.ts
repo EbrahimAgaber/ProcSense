@@ -145,3 +145,227 @@ export interface NoiseStressTestResult {
 }
 
 export type ActiveModule = 'pid' | 'worksheet' | 'fdd' | 'stats' | 'doe';
+
+export type SPCChartType = 'imr' | 'xbar_r' | 'ewma' | 'cusum';
+
+export interface SPCViolation {
+  index: number;
+  row_index: number;
+  timestamp: string | number;
+  value: number;
+  rule: string;
+  description: string;
+  severity: 'crit' | 'warn';
+}
+
+export interface SPCSeries {
+  title: string;
+  y_label: string;
+  x: (string | number)[];
+  row_indices: number[];
+  values: number[];
+  secondary_values?: number[] | null;
+  secondary_name?: string | null;
+  cl: number;
+  ucl: number | number[];
+  lcl: number | number[];
+  ooc_mask: boolean[];
+}
+
+export interface SPCResult {
+  column: string;
+  chart_type: SPCChartType;
+  n_points: number;
+  baseline_count: number;
+  mean: number;
+  sigma_within: number;
+  sigma_overall: number;
+  ooc_count: number;
+  ooc_rate: number;
+  primary_chart: SPCSeries;
+  secondary_chart: SPCSeries | null;
+  violations: SPCViolation[];
+}
+
+export interface CapabilityResult {
+  column: string;
+  n: number;
+  mean: number;
+  std_overall: number;
+  std_within: number;
+  min: number;
+  max: number;
+  lsl: number;
+  usl: number;
+  target: number;
+  cp: number;
+  cpk: number;
+  cpl: number;
+  cpu: number;
+  pp: number;
+  ppk: number;
+  cpm: number;
+  sigma_level: number;
+  ppm_below_lsl_expected: number;
+  ppm_above_usl_expected: number;
+  ppm_total_expected: number;
+  ppm_observed: number;
+  ad_statistic: number;
+  ad_pvalue: number;
+  is_normal: boolean;
+  histogram_values: number[];
+  curve_x: number[];
+  curve_within_y: number[];
+  curve_overall_y: number[];
+  qq_theoretical: number[];
+  qq_observed: number[];
+  qq_fit_y: number[];
+}
+
+export interface RegressionCoefficient {
+  term: string;
+  estimate: number;
+  std_error: number;
+  t_stat: number;
+  p_value: number;
+  vif: number | null;
+  significant: boolean;
+}
+
+export interface AnovaRow {
+  source: string;
+  df: number;
+  ss: number;
+  ms: number | null;
+  f_stat: number | null;
+  p_value: number | null;
+}
+
+export interface RegressionResult {
+  response_column: string;
+  predictor_columns: string[];
+  n: number;
+  r_squared: number;
+  adj_r_squared: number;
+  rmse: number;
+  f_stat: number;
+  f_pvalue: number;
+  t_critical_05: number;
+  equation: string;
+  coefficients: RegressionCoefficient[];
+  anova: AnovaRow[];
+  actual: number[];
+  fitted: number[];
+  residuals: number[];
+  row_indices: number[];
+  correlation_labels: string[];
+  correlation_matrix: number[][];
+}
+
+// --- Phase 4: DOE & Response Surface Methodology (RSM) ---
+
+export type DOEDesignType = 'full_factorial' | 'fractional_factorial' | 'ccd_rotatable' | 'ccd_face' | 'box_behnken';
+export type RSMModelOrder = 'linear' | '2fi' | 'quadratic';
+export type OptimizationGoal = 'maximize' | 'minimize' | 'target';
+
+export interface DOEFactorSpec {
+  id: string;
+  name: string;
+  units: string;
+  low: number;
+  high: number;
+}
+
+export interface DOERunRow {
+  std_order: number;
+  run_order: number;
+  point_type: 'Corner' | 'Axial' | 'Center';
+  coded: Record<string, number>;
+  natural: Record<string, number>;
+  response: number | null;
+}
+
+export interface DOEGenerateResult {
+  design_type: DOEDesignType;
+  alpha: number;
+  factors: DOEFactorSpec[];
+  runs: DOERunRow[];
+  supports_quadratic: boolean;
+}
+
+export interface DOESimulateResult {
+  runs: DOERunRow[];
+  response_name: string;
+}
+
+export interface RSMTermResult {
+  term: string;
+  label: string;
+  kind: 'intercept' | 'linear' | 'square' | 'interaction';
+  coef: number;
+  effect: number | null;
+  std_error: number;
+  t_stat: number;
+  p_value: number;
+  significant: boolean;
+}
+
+export interface RSMMainEffectPoint {
+  factor_id: string;
+  factor_name: string;
+  levels_natural: number[];
+  levels_coded: number[];
+  means: number[];
+}
+
+export interface RSMProfileSlice {
+  factor_id: string;
+  factor_name: string;
+  units: string;
+  x_natural: number[];
+  y_pred: number[];
+  opt_natural: number;
+}
+
+export interface RSMOptimizationResult {
+  goal: OptimizationGoal;
+  target_value: number | null;
+  optimal_coded: Record<string, number>;
+  optimal_natural: Record<string, number>;
+  predicted_response: number;
+  ci_low_95: number;
+  ci_high_95: number;
+  desirability: number;
+}
+
+export interface RSMResult {
+  response_name: string;
+  model_order: RSMModelOrder;
+  n_runs: number;
+  r_squared: number;
+  adj_r_squared: number;
+  pred_r_squared: number;
+  rmse: number;
+  f_stat: number;
+  f_pvalue: number;
+  lack_of_fit_f: number | null;
+  lack_of_fit_p: number | null;
+  t_critical_05: number;
+  coded_equation: string;
+  terms: RSMTermResult[];
+  anova: AnovaRow[];
+  actual: number[];
+  predicted: number[];
+  residuals: number[];
+  run_orders: number[];
+  main_effects: RSMMainEffectPoint[];
+  surface_x_id: string;
+  surface_y_id: string;
+  surface_x_natural: number[];
+  surface_y_natural: number[];
+  surface_z: number[][];
+  optimization: RSMOptimizationResult;
+  profiler_slices: RSMProfileSlice[];
+}
+
+

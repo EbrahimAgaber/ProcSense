@@ -1,0 +1,497 @@
+export type CellValue = string | number | boolean | null;
+
+export interface TabularDataset {
+  columns: string[];
+  rows: Record<string, CellValue>[];
+}
+
+export interface ColumnSummary {
+  name: string;
+  dtype: string;
+  is_numeric: boolean;
+  missing_count: number;
+  mean: number | null;
+  std: number | null;
+  min: number | null;
+  max: number | null;
+  q25: number | null;
+  median: number | null;
+  q75: number | null;
+}
+
+export interface DatasetUploadResponse {
+  dataset_id: string;
+  filename: string;
+  rows: number;
+  cols: number;
+  columns: ColumnSummary[];
+  preview: Record<string, CellValue>[];
+}
+
+export interface DatasetRowsResponse {
+  dataset_id: string;
+  total_rows: number;
+  offset: number;
+  limit: number;
+  rows: Record<string, CellValue>[];
+}
+
+export interface DataCleanRequest {
+  dataset_id: string;
+  strategy?: 'drop' | 'ffill' | 'mean' | 'median';
+  columns?: string[] | null;
+}
+
+export interface PCARequest {
+  dataset_id: string;
+  feature_columns: string[];
+  label_column?: string | null;
+  normal_label?: string | null;
+  n_components?: number | null;
+  variance_threshold?: number;
+  confidence?: number;
+  baseline_rows?: number | null;
+}
+
+export interface PCAResponse {
+  model_id: string;
+  dataset_id: string;
+  feature_columns: string[];
+  n_components: number;
+  explained_variance_ratio: number[];
+  cumulative_variance: number[];
+  t2_limit: number;
+  spe_limit: number;
+  t2_values: number[];
+  spe_values: number[];
+  t2_alarms: boolean[];
+  spe_alarms: boolean[];
+  timestamps: (string | number)[];
+  labels: string[] | null;
+  alarm_rate_normal: number | null;
+  detection_rate_fault: number | null;
+}
+
+export interface PCAContributionRequest {
+  model_id: string;
+  row_index: number;
+}
+
+export interface PCAContributionResponse {
+  row_index: number;
+  t2_value: number;
+  spe_value: number;
+  t2_limit: number;
+  spe_limit: number;
+  t2_contributions: Record<string, number>;
+  spe_contributions: Record<string, number>;
+  top_sensor: string;
+}
+
+export interface TagAlarmLimit {
+  column: string;
+  tag_id: string;
+  lo?: number | null;
+  hi?: number | null;
+  lolo?: number | null;
+  hihi?: number | null;
+}
+
+export type SupervisedModelType = 'random_forest' | 'xgboost' | 'svm';
+export type SplitStrategy = 'chronological' | 'stratified';
+
+export interface SupervisedFDDRequest {
+  dataset_id: string;
+  feature_columns: string[];
+  label_column: string;
+  normal_label?: string;
+  model_type?: SupervisedModelType;
+  split_strategy?: SplitStrategy;
+  test_size?: number;
+  alarm_limits?: TagAlarmLimit[];
+}
+
+export interface EpisodeDetectionDelay {
+  fault_label: string;
+  episode_start_idx: number;
+  ml_detect_idx: number | null;
+  ml_delay_steps: number | null;
+  alarm_detect_idx: number | null;
+  alarm_delay_steps: number | null;
+  lead_time_advantage: number | null;
+}
+
+export interface SupervisedFDDResponse {
+  model_id: string;
+  model_type: string;
+  split_strategy: string;
+  classes: string[];
+  accuracy: number;
+  macro_f1: number;
+  far: number;
+  mdr: number;
+  confusion_matrix: number[][];
+  feature_importance: Record<string, number>;
+  predictions: string[];
+  prediction_confidence: number[];
+  detection_delays: EpisodeDetectionDelay[];
+}
+
+export interface InstrumentNoiseConfig {
+  column: string;
+  instrument_class?: 'TT' | 'LT' | 'FT' | 'PT' | 'AT' | 'OP' | 'CUSTOM';
+  sigma: number;
+}
+
+export interface NoiseStressTestRequest {
+  dataset_id: string;
+  feature_columns: string[];
+  label_column: string;
+  normal_label?: string;
+  model_type?: SupervisedModelType;
+  split_strategy?: SplitStrategy;
+  test_size?: number;
+  noise_configs: InstrumentNoiseConfig[];
+  noise_multiplier?: number;
+  augmentation_copies?: number;
+}
+
+export interface NoiseMetricBlock {
+  accuracy: number;
+  macro_f1: number;
+  far: number;
+  mdr: number;
+  confusion_matrix: number[][];
+}
+
+export interface NoiseStressTestResponse {
+  classes: string[];
+  model_type: string;
+  noise_multiplier: number;
+  applied_sigmas: Record<string, number>;
+  clean_on_clean: NoiseMetricBlock;
+  clean_on_noisy: NoiseMetricBlock;
+  augmented_on_noisy: NoiseMetricBlock;
+  sweep_multipliers: number[];
+  sweep_clean_far: number[];
+  sweep_clean_mdr: number[];
+  sweep_aug_far: number[];
+  sweep_aug_mdr: number[];
+}
+
+export interface DatasetEntry {
+  datasetId: string;
+  filename: string;
+  table: TabularDataset;
+}
+
+export interface PCAModelEntry {
+  modelId: string;
+  datasetId: string;
+  featureColumns: string[];
+  mean: number[];
+  std: number[];
+  components: number[][];
+  eigenvalues: number[];
+  t2Limit: number;
+  speLimit: number;
+  t2Values: number[];
+  speValues: number[];
+  xScaled: number[][];
+}
+
+export interface SupervisedModelEntry {
+  modelId: string;
+  datasetId: string;
+  modelType: SupervisedModelType;
+  featureColumns: string[];
+  labelColumn: string;
+  classes: string[];
+}
+
+// --- Phase 3: SPC & Stats (Minitab Core) ---
+
+export type SPCChartType = 'imr' | 'xbar_r' | 'ewma' | 'cusum';
+
+export interface SPCRequest {
+  dataset_id: string;
+  column: string;
+  chart_type?: SPCChartType;
+  subgroup_size?: number;
+  ewma_lambda?: number;
+  ewma_L?: number;
+  cusum_k?: number;
+  cusum_h?: number;
+  label_column?: string | null;
+  normal_label?: string | null;
+  use_normal_baseline?: boolean;
+}
+
+export interface SPCViolation {
+  index: number;
+  row_index: number;
+  timestamp: string | number;
+  value: number;
+  rule: string;
+  description: string;
+  severity: 'crit' | 'warn';
+}
+
+export interface SPCSeries {
+  title: string;
+  y_label: string;
+  x: (string | number)[];
+  row_indices: number[];
+  values: number[];
+  secondary_values?: number[] | null;
+  secondary_name?: string | null;
+  cl: number;
+  ucl: number | number[];
+  lcl: number | number[];
+  ooc_mask: boolean[];
+}
+
+export interface SPCResponse {
+  column: string;
+  chart_type: SPCChartType;
+  n_points: number;
+  baseline_count: number;
+  mean: number;
+  sigma_within: number;
+  sigma_overall: number;
+  ooc_count: number;
+  ooc_rate: number;
+  primary_chart: SPCSeries;
+  secondary_chart: SPCSeries | null;
+  violations: SPCViolation[];
+}
+
+export interface CapabilityRequest {
+  dataset_id: string;
+  column: string;
+  lsl: number;
+  usl: number;
+  target?: number | null;
+  label_column?: string | null;
+  normal_label?: string | null;
+  normal_only?: boolean;
+}
+
+export interface CapabilityResponse {
+  column: string;
+  n: number;
+  mean: number;
+  std_overall: number;
+  std_within: number;
+  min: number;
+  max: number;
+  lsl: number;
+  usl: number;
+  target: number;
+  cp: number;
+  cpk: number;
+  cpl: number;
+  cpu: number;
+  pp: number;
+  ppk: number;
+  cpm: number;
+  sigma_level: number;
+  ppm_below_lsl_expected: number;
+  ppm_above_usl_expected: number;
+  ppm_total_expected: number;
+  ppm_observed: number;
+  ad_statistic: number;
+  ad_pvalue: number;
+  is_normal: boolean;
+  histogram_values: number[];
+  curve_x: number[];
+  curve_within_y: number[];
+  curve_overall_y: number[];
+  qq_theoretical: number[];
+  qq_observed: number[];
+  qq_fit_y: number[];
+}
+
+export interface RegressionRequest {
+  dataset_id: string;
+  response_column: string;
+  predictor_columns: string[];
+  label_column?: string | null;
+  normal_label?: string | null;
+  normal_only?: boolean;
+}
+
+export interface RegressionCoefficient {
+  term: string;
+  estimate: number;
+  std_error: number;
+  t_stat: number;
+  p_value: number;
+  vif: number | null;
+  significant: boolean;
+}
+
+export interface AnovaRow {
+  source: string;
+  df: number;
+  ss: number;
+  ms: number | null;
+  f_stat: number | null;
+  p_value: number | null;
+}
+
+export interface RegressionResponse {
+  response_column: string;
+  predictor_columns: string[];
+  n: number;
+  r_squared: number;
+  adj_r_squared: number;
+  rmse: number;
+  f_stat: number;
+  f_pvalue: number;
+  t_critical_05: number;
+  equation: string;
+  coefficients: RegressionCoefficient[];
+  anova: AnovaRow[];
+  actual: number[];
+  fitted: number[];
+  residuals: number[];
+  row_indices: number[];
+  correlation_labels: string[];
+  correlation_matrix: number[][];
+}
+
+// --- Phase 4: DOE & Response Surface Methodology (RSM) ---
+
+export type DOEDesignType = 'full_factorial' | 'fractional_factorial' | 'ccd_rotatable' | 'ccd_face' | 'box_behnken';
+export type RSMModelOrder = 'linear' | '2fi' | 'quadratic';
+export type OptimizationGoal = 'maximize' | 'minimize' | 'target';
+
+export interface DOEFactorSpec {
+  id: string; // e.g. 'A', 'B', 'C', 'D'
+  name: string;
+  units: string;
+  low: number;
+  high: number;
+}
+
+export interface DOERunRow {
+  std_order: number;
+  run_order: number;
+  point_type: 'Corner' | 'Axial' | 'Center';
+  coded: Record<string, number>;
+  natural: Record<string, number>;
+  response: number | null;
+}
+
+export interface DOEGenerateRequest {
+  design_type: DOEDesignType;
+  factors: DOEFactorSpec[];
+  center_points?: number;
+  randomize?: boolean;
+  seed?: number;
+}
+
+export interface DOEGenerateResponse {
+  design_type: DOEDesignType;
+  alpha: number;
+  factors: DOEFactorSpec[];
+  runs: DOERunRow[];
+  supports_quadratic: boolean;
+}
+
+export interface DOESimulateRequest {
+  factors: DOEFactorSpec[];
+  runs: DOERunRow[];
+  noise_std?: number;
+  seed?: number;
+}
+
+export interface DOESimulateResponse {
+  runs: DOERunRow[];
+  response_name: string;
+}
+
+export interface RSMAnalyzeRequest {
+  factors: DOEFactorSpec[];
+  runs: DOERunRow[];
+  response_name?: string;
+  model_order?: RSMModelOrder;
+  goal?: OptimizationGoal;
+  target_value?: number | null;
+  surface_x_factor?: string;
+  surface_y_factor?: string;
+  hold_values?: Record<string, number>; // coded hold values for non-plotted factors
+}
+
+export interface RSMTermResult {
+  term: string;
+  label: string;
+  kind: 'intercept' | 'linear' | 'square' | 'interaction';
+  coef: number;
+  effect: number | null;
+  std_error: number;
+  t_stat: number;
+  p_value: number;
+  significant: boolean;
+}
+
+export interface RSMMainEffectPoint {
+  factor_id: string;
+  factor_name: string;
+  levels_natural: number[];
+  levels_coded: number[];
+  means: number[];
+}
+
+export interface RSMProfileSlice {
+  factor_id: string;
+  factor_name: string;
+  units: string;
+  x_natural: number[];
+  y_pred: number[];
+  opt_natural: number;
+}
+
+export interface RSMOptimizationResult {
+  goal: OptimizationGoal;
+  target_value: number | null;
+  optimal_coded: Record<string, number>;
+  optimal_natural: Record<string, number>;
+  predicted_response: number;
+  ci_low_95: number;
+  ci_high_95: number;
+  desirability: number;
+}
+
+export interface RSMAnalyzeResponse {
+  response_name: string;
+  model_order: RSMModelOrder;
+  n_runs: number;
+  r_squared: number;
+  adj_r_squared: number;
+  pred_r_squared: number;
+  rmse: number;
+  f_stat: number;
+  f_pvalue: number;
+  lack_of_fit_f: number | null;
+  lack_of_fit_p: number | null;
+  t_critical_05: number;
+  coded_equation: string;
+  terms: RSMTermResult[];
+  anova: AnovaRow[];
+  actual: number[];
+  predicted: number[];
+  residuals: number[];
+  run_orders: number[];
+  main_effects: RSMMainEffectPoint[];
+  surface_x_id: string;
+  surface_y_id: string;
+  surface_x_natural: number[];
+  surface_y_natural: number[];
+  surface_z: number[][];
+  optimization: RSMOptimizationResult;
+  profiler_slices: RSMProfileSlice[];
+}
+
+

@@ -10,6 +10,14 @@ interface PlotlyChartProps {
   onPointClick?: (pointIndex: number, curveNumber: number, xVal: unknown, yVal: unknown) => void;
 }
 
+const DEFAULT_AXIS_STYLE = {
+  gridcolor: '#E2E8F0',
+  zerolinecolor: '#CBD5E1',
+  linecolor: '#CBD5E1',
+  tickfont: { color: '#475569', family: '"IBM Plex Mono", ui-monospace, monospace', size: 10 },
+  titlefont: { color: '#334155', family: '"Plus Jakarta Sans", system-ui, sans-serif', size: 11 },
+};
+
 export const PlotlyChart: React.FC<PlotlyChartProps> = ({
   data,
   layout = {},
@@ -26,16 +34,38 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
     const el = containerRef.current;
     if (!el) return;
 
-    const mergedLayout = {
-      paper_bgcolor: 'rgba(17, 25, 39, 0)',
-      plot_bgcolor: 'rgba(11, 17, 27, 0.85)',
-      font: { color: '#cbd5e1', family: 'Inter, system-ui, sans-serif', size: 11 },
-      margin: { t: 34, r: 20, b: 42, l: 52 },
+    const layoutXAxis = (layout.xaxis as Record<string, unknown> | undefined) ?? {};
+    const layoutYAxis = (layout.yaxis as Record<string, unknown> | undefined) ?? {};
+    const layoutMargin = (layout.margin as Record<string, unknown> | undefined) ?? {};
+    const layoutLegend = (layout.legend as Record<string, unknown> | undefined) ?? undefined;
+
+    const mergedLayout: Record<string, unknown> = {
+      paper_bgcolor: '#FFFFFF',
+      plot_bgcolor: '#FAFBFD',
+      font: {
+        color: '#334155',
+        family: '"Plus Jakarta Sans", system-ui, -apple-system, sans-serif',
+        size: 11,
+      },
+      hoverlabel: {
+        bgcolor: '#0F172A',
+        bordercolor: '#0F172A',
+        font: { color: '#F8FAFC', family: '"IBM Plex Mono", ui-monospace, monospace', size: 11 },
+      },
       height,
-      xaxis: { gridcolor: '#1e293b', zerolinecolor: '#334155' },
-      yaxis: { gridcolor: '#1e293b', zerolinecolor: '#334155' },
       ...layout,
+      margin: { t: 28, r: 18, b: 44, l: 54, ...layoutMargin },
+      xaxis: { ...DEFAULT_AXIS_STYLE, ...layoutXAxis },
+      yaxis: { ...DEFAULT_AXIS_STYLE, ...layoutYAxis },
     };
+
+    if (layoutLegend) {
+      mergedLayout.legend = {
+        font: { color: '#475569', size: 11 },
+        bgcolor: 'rgba(255, 255, 255, 0.85)',
+        ...layoutLegend,
+      };
+    }
 
     const mergedConfig = {
       responsive: true,
@@ -46,7 +76,9 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
 
     Plotly.react(el, data, mergedLayout, mergedConfig);
 
-    const handleClick = (evt: { points?: Array<{ pointIndex: number; curveNumber: number; x: unknown; y: unknown }> }) => {
+    const handleClick = (evt: {
+      points?: Array<{ pointIndex: number; curveNumber: number; x: unknown; y: unknown }>;
+    }) => {
       const pt = evt.points?.[0];
       if (pt && onClickRef.current) {
         onClickRef.current(pt.pointIndex, pt.curveNumber, pt.x, pt.y);

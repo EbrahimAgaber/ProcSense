@@ -90,7 +90,6 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
     const el = wrapperRef.current?.querySelector('.react-flow') as HTMLElement | null;
     if (!el) return;
     const prevTheme = canvasTheme;
-    // Always export clean white-background engineering blueprint for reports
     if (prevTheme !== 'blueprint') {
       setCanvasTheme('blueprint');
       await new Promise((r) => setTimeout(r, 120));
@@ -128,67 +127,61 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
   };
 
   const isBlueprint = canvasTheme === 'blueprint';
+  const toolbarBtn =
+    'inline-flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-[11px] font-medium text-piw-inkSecondary transition-colors hover:bg-piw-subtle hover:text-piw-ink whitespace-nowrap shrink-0';
 
   return (
-    <div className="flex h-full w-full overflow-hidden">
+    <div className="flex h-full w-full overflow-hidden bg-piw-canvas">
       {!compact && <PIDPalette />}
 
       <div className="relative flex flex-1 flex-col overflow-hidden" ref={wrapperRef}>
         {/* Top Canvas Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-dcs-border bg-dcs-surface/90 px-3 py-1.5 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="font-semibold text-slate-200">P&amp;ID Flowsheet Canvas</span>
-            <span className="rounded bg-dcs-panel px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-piw-border bg-piw-surface px-4 py-2 text-xs">
+          <div className="flex items-center gap-2.5 whitespace-nowrap">
+            <h1 className="text-[13px] font-semibold text-piw-ink">P&amp;ID Flowsheet</h1>
+            <span className="text-piw-borderStrong" aria-hidden="true">·</span>
+            <span className="font-mono tabular-nums text-[11px] text-piw-inkMuted">
               {nodes.length} nodes · {edges.length} lines
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               onClick={() => setCanvasTheme(isBlueprint ? 'dark' : 'blueprint')}
-              className="flex items-center gap-1 rounded border border-dcs-border bg-dcs-panel px-2 py-1 text-[11px] text-slate-200 hover:border-sky-400"
-              title="Toggle Dark Control-Room vs Light Engineering Blueprint"
+              className={toolbarBtn}
+              title="Toggle Light Drafting Paper vs Dark Canvas"
             >
-              {isBlueprint ? <Moon className="h-3.5 w-3.5 text-sky-400" /> : <Sun className="h-3.5 w-3.5 text-amber-400" />}
-              {isBlueprint ? 'Dark DCS' : 'Blueprint'}
+              {isBlueprint ? (
+                <Moon className="h-3.5 w-3.5 text-piw-inkMuted" />
+              ) : (
+                <Sun className="h-3.5 w-3.5 text-piw-warn" />
+              )}
+              {isBlueprint ? 'Dark Canvas' : 'Light Paper'}
             </button>
 
-            <button
-              onClick={exportJson}
-              className="flex items-center gap-1 rounded border border-dcs-border bg-dcs-panel px-2 py-1 text-[11px] text-slate-200 hover:border-sky-400"
-              title="Export Flowsheet JSON"
-            >
-              <FileJson className="h-3.5 w-3.5 text-emerald-400" /> JSON
+            <button onClick={exportJson} className={toolbarBtn} title="Export Flowsheet JSON">
+              <FileJson className="h-3.5 w-3.5 text-piw-inkMuted" /> JSON
             </button>
 
             <button
               onClick={() => fileInputRef.current?.click()}
-              className="flex items-center gap-1 rounded border border-dcs-border bg-dcs-panel px-2 py-1 text-[11px] text-slate-200 hover:border-sky-400"
+              className={toolbarBtn}
               title="Import Flowsheet JSON"
             >
-              <Upload className="h-3.5 w-3.5 text-sky-400" /> Load
+              <Upload className="h-3.5 w-3.5 text-piw-inkMuted" /> Load
             </button>
             <input ref={fileInputRef} type="file" accept=".json" className="hidden" onChange={handleImportJson} />
 
             {!compact && (
               <>
-                <button
-                  onClick={() => exportDiagram('svg')}
-                  className="flex items-center gap-1 rounded border border-dcs-border bg-dcs-panel px-2 py-1 text-[11px] text-slate-200 hover:border-sky-400"
-                >
-                  <Download className="h-3 w-3" /> SVG
+                <button onClick={() => exportDiagram('svg')} className={toolbarBtn}>
+                  <Download className="h-3 w-3 text-piw-inkMuted" /> SVG
                 </button>
-                <button
-                  onClick={() => exportDiagram('png')}
-                  className="flex items-center gap-1 rounded border border-dcs-border bg-dcs-panel px-2 py-1 text-[11px] text-slate-200 hover:border-sky-400"
-                >
-                  <Download className="h-3 w-3" /> PNG
+                <button onClick={() => exportDiagram('png')} className={toolbarBtn}>
+                  <Download className="h-3 w-3 text-piw-inkMuted" /> PNG
                 </button>
-                <button
-                  onClick={() => exportDiagram('pdf')}
-                  className="flex items-center gap-1 rounded border border-dcs-border bg-dcs-panel px-2 py-1 text-[11px] text-slate-200 hover:border-sky-400"
-                >
-                  <Download className="h-3 w-3" /> PDF
+                <button onClick={() => exportDiagram('pdf')} className={toolbarBtn}>
+                  <Download className="h-3 w-3 text-piw-inkMuted" /> PDF
                 </button>
               </>
             )}
@@ -196,16 +189,16 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
             <button
               onClick={resetToDefaultCstr}
               title="Reset to default CSTR P&ID template"
-              className="flex items-center gap-1 rounded border border-dcs-border bg-dcs-panel px-2 py-1 text-[11px] text-slate-300 hover:border-amber-400"
+              className={toolbarBtn}
             >
-              <RotateCcw className="h-3 w-3" /> Reset CSTR
+              <RotateCcw className="h-3 w-3 text-piw-inkMuted" /> Reset CSTR
             </button>
           </div>
         </div>
 
-        {/* React Flow Area */}
+        {/* React Flow Drafting Area */}
         <div
-          className={`flex-1 ${isBlueprint ? 'bg-slate-50' : 'bg-dcs-bg'}`}
+          className={`flex-1 ${isBlueprint ? 'bg-[#FAFBFD]' : 'bg-[#0F172A]'}`}
           onDragOver={onDragOver}
           onDrop={onDrop}
         >
@@ -219,22 +212,24 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
             onNodeClick={(_, node) => setSelectedNodeId(node.id)}
             onPaneClick={() => setSelectedNodeId(null)}
             fitView
-            fitViewOptions={{ padding: 0.16 }}
+            fitViewOptions={{ padding: 0.2 }}
             snapToGrid
             snapGrid={[10, 10]}
             colorMode={isBlueprint ? 'light' : 'dark'}
           >
             <Background
               variant={BackgroundVariant.Dots}
-              gap={18}
-              size={1}
-              color={isBlueprint ? '#cbd5e1' : '#1e293b'}
+              gap={20}
+              size={1.2}
+              color={isBlueprint ? '#CBD5E1' : '#334155'}
             />
             <Controls />
             {!compact && (
               <MiniMap
-                nodeColor={isBlueprint ? '#38bdf8' : '#1e3a5f'}
-                maskColor={isBlueprint ? 'rgba(241,245,249,0.7)' : 'rgba(11,17,27,0.75)'}
+                position="top-right"
+                style={{ width: 132, height: 84 }}
+                nodeColor={isBlueprint ? '#94A3B8' : '#3B82F6'}
+                maskColor={isBlueprint ? 'rgba(241, 244, 248, 0.72)' : 'rgba(15, 23, 42, 0.75)'}
               />
             )}
           </ReactFlow>

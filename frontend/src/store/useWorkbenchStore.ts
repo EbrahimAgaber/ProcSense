@@ -19,7 +19,11 @@ import {
 import type {
   ActiveModule,
   AlarmSeverity,
+  CapabilityResult,
   DatasetInfo,
+  DOEDesignType,
+  DOEFactorSpec,
+  DOERunRow,
   EdgeStreamType,
   NoiseStressTestResult,
   PCAContribution,
@@ -27,6 +31,9 @@ import type {
   PIDEdge,
   PIDNode,
   PIDNodeKind,
+  RegressionResult,
+  RSMResult,
+  SPCResult,
   SupervisedFDDResult,
   TagSpec,
 } from '../types';
@@ -63,11 +70,23 @@ interface WorkbenchState {
   isPlaying: boolean;
   playbackSpeed: number;
 
-  // Runtime FDD Results
+  // Runtime FDD & Stats Results
   pcaResult: PCAResult | null;
   pcaContribution: PCAContribution | null;
   supervisedResult: SupervisedFDDResult | null;
   noiseResult: NoiseStressTestResult | null;
+  spcResult: SPCResult | null;
+  capabilityResult: CapabilityResult | null;
+  regressionResult: RegressionResult | null;
+
+  // Runtime Phase 4 DOE & RSM State
+  doeActiveTab: 'design' | 'anova' | 'surface';
+  doeDesignType: DOEDesignType;
+  doeFactors: DOEFactorSpec[];
+  doeRuns: DOERunRow[];
+  doeAlpha: number;
+  doeResponseName: string;
+  rsmResult: RSMResult | null;
 
   // Actions
   setActiveModule: (m: ActiveModule) => void;
@@ -103,6 +122,17 @@ interface WorkbenchState {
   setPcaContribution: (c: PCAContribution | null) => void;
   setSupervisedResult: (res: SupervisedFDDResult | null) => void;
   setNoiseResult: (res: NoiseStressTestResult | null) => void;
+  setSpcResult: (res: SPCResult | null) => void;
+  setCapabilityResult: (res: CapabilityResult | null) => void;
+  setRegressionResult: (res: RegressionResult | null) => void;
+
+  setDoeActiveTab: (tab: 'design' | 'anova' | 'surface') => void;
+  setDoeDesignType: (t: DOEDesignType) => void;
+  setDoeFactors: (factors: DOEFactorSpec[]) => void;
+  setDoeRuns: (runs: DOERunRow[]) => void;
+  setDoeAlpha: (alpha: number) => void;
+  setDoeResponseName: (name: string) => void;
+  setRsmResult: (res: RSMResult | null) => void;
 }
 
 export function evaluateAlarm(val: number | undefined, spec: TagSpec): AlarmSeverity {
@@ -141,7 +171,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
     (set, get) => ({
       activeModule: 'pid',
       splitView: false,
-      canvasTheme: 'dark',
+      canvasTheme: 'blueprint',
       edgeDrawMode: 'process',
       selectedNodeId: null,
       replayBarOpen: true,
@@ -161,6 +191,21 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       pcaContribution: null,
       supervisedResult: null,
       noiseResult: null,
+      spcResult: null,
+      capabilityResult: null,
+      regressionResult: null,
+
+      doeActiveTab: 'design',
+      doeDesignType: 'ccd_rotatable',
+      doeFactors: [
+        { id: 'A', name: 'Reactor Temp (TT-101)', units: 'K', low: 305, high: 345 },
+        { id: 'B', name: 'Feed Flow (FT-101)', units: 'L/min', low: 80, high: 120 },
+        { id: 'C', name: 'Coolant Flow (FT-102)', units: 'L/min', low: 60, high: 100 },
+      ],
+      doeRuns: [],
+      doeAlpha: 1.6818,
+      doeResponseName: 'Product Yield (%)',
+      rsmResult: null,
 
       setActiveModule: (activeModule) => set({ activeModule }),
       setSplitView: (splitView) => set({ splitView }),
@@ -187,11 +232,11 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             id: `e-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             type: 'smoothstep',
             style: isSignal
-              ? { stroke: '#f59e0b', strokeWidth: 1.8, strokeDasharray: '6 4' }
-              : { stroke: '#38bdf8', strokeWidth: 2.5 },
+              ? { stroke: '#b45309', strokeWidth: 1.75, strokeDasharray: '6 4' }
+              : { stroke: '#0369a1', strokeWidth: 2.25 },
             markerEnd: {
               type: MarkerType.ArrowClosed,
-              color: isSignal ? '#f59e0b' : '#38bdf8',
+              color: isSignal ? '#b45309' : '#0369a1',
             },
             data: { streamType: state.edgeDrawMode },
           };
@@ -343,6 +388,9 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           pcaContribution: null,
           supervisedResult: null,
           noiseResult: null,
+          spcResult: null,
+          capabilityResult: null,
+          regressionResult: null,
         }),
 
       setReplayIndex: (replayIndex) => set({ replayIndex }),
@@ -353,9 +401,20 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       setPcaContribution: (pcaContribution) => set({ pcaContribution }),
       setSupervisedResult: (supervisedResult) => set({ supervisedResult }),
       setNoiseResult: (noiseResult) => set({ noiseResult }),
+      setSpcResult: (spcResult) => set({ spcResult }),
+      setCapabilityResult: (capabilityResult) => set({ capabilityResult }),
+      setRegressionResult: (regressionResult) => set({ regressionResult }),
+
+      setDoeActiveTab: (doeActiveTab) => set({ doeActiveTab }),
+      setDoeDesignType: (doeDesignType) => set({ doeDesignType }),
+      setDoeFactors: (doeFactors) => set({ doeFactors }),
+      setDoeRuns: (doeRuns) => set({ doeRuns }),
+      setDoeAlpha: (doeAlpha) => set({ doeAlpha }),
+      setDoeResponseName: (doeResponseName) => set({ doeResponseName }),
+      setRsmResult: (rsmResult) => set({ rsmResult }),
     }),
     {
-      name: 'piw-workbench-v1',
+      name: 'piw-workbench-v2',
       partialize: (state) => ({
         nodes: state.nodes,
         edges: state.edges,

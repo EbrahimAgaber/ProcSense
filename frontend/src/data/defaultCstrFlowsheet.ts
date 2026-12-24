@@ -120,8 +120,8 @@ export const DEFAULT_CSTR_NODES: PIDNode[] = [
   },
 ];
 
-const processEdgeStyle = { stroke: '#38bdf8', strokeWidth: 2.5 };
-const signalEdgeStyle = { stroke: '#f59e0b', strokeWidth: 1.8, strokeDasharray: '6 4' };
+const processEdgeStyle = { stroke: '#0369a1', strokeWidth: 2.25 };
+const signalEdgeStyle = { stroke: '#b45309', strokeWidth: 1.75, strokeDasharray: '6 4' };
 
 export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
   // Process streams (solid)
@@ -131,7 +131,7 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     target: 'v-1',
     type: 'smoothstep',
     style: processEdgeStyle,
-    markerEnd: { type: MarkerType.ArrowClosed, color: '#38bdf8' },
+    markerEnd: { type: MarkerType.ArrowClosed, color: '#0369a1' },
     data: { streamType: 'process' },
   },
   {
@@ -140,7 +140,7 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     target: 'cstr-101',
     type: 'smoothstep',
     style: processEdgeStyle,
-    markerEnd: { type: MarkerType.ArrowClosed, color: '#38bdf8' },
+    markerEnd: { type: MarkerType.ArrowClosed, color: '#0369a1' },
     data: { streamType: 'process' },
   },
   {
@@ -149,7 +149,7 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     target: 'v-3',
     type: 'smoothstep',
     style: processEdgeStyle,
-    markerEnd: { type: MarkerType.ArrowClosed, color: '#38bdf8' },
+    markerEnd: { type: MarkerType.ArrowClosed, color: '#0369a1' },
     data: { streamType: 'process' },
   },
   {
@@ -159,7 +159,7 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     targetHandle: 'bottom',
     type: 'smoothstep',
     style: processEdgeStyle,
-    markerEnd: { type: MarkerType.ArrowClosed, color: '#38bdf8' },
+    markerEnd: { type: MarkerType.ArrowClosed, color: '#0369a1' },
     data: { streamType: 'process' },
   },
   {
@@ -169,7 +169,7 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     target: 'v-2',
     type: 'smoothstep',
     style: processEdgeStyle,
-    markerEnd: { type: MarkerType.ArrowClosed, color: '#38bdf8' },
+    markerEnd: { type: MarkerType.ArrowClosed, color: '#0369a1' },
     data: { streamType: 'process' },
   },
   {
@@ -178,7 +178,7 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     target: 'at-101',
     type: 'smoothstep',
     style: processEdgeStyle,
-    markerEnd: { type: MarkerType.ArrowClosed, color: '#38bdf8' },
+    markerEnd: { type: MarkerType.ArrowClosed, color: '#0369a1' },
     data: { streamType: 'process' },
   },
   // Control & instrument signals (dashed)
@@ -214,7 +214,7 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     target: 'tc-101',
     type: 'smoothstep',
     style: signalEdgeStyle,
-    markerEnd: { type: MarkerType.ArrowClosed, color: '#f59e0b' },
+    markerEnd: { type: MarkerType.ArrowClosed, color: '#b45309' },
     data: { streamType: 'signal' },
   },
   {
@@ -223,7 +223,7 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     target: 'v-3',
     type: 'smoothstep',
     style: signalEdgeStyle,
-    markerEnd: { type: MarkerType.ArrowClosed, color: '#f59e0b' },
+    markerEnd: { type: MarkerType.ArrowClosed, color: '#b45309' },
     data: { streamType: 'signal' },
   },
   {
@@ -250,7 +250,7 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     target: 'lc-101',
     type: 'smoothstep',
     style: signalEdgeStyle,
-    markerEnd: { type: MarkerType.ArrowClosed, color: '#f59e0b' },
+    markerEnd: { type: MarkerType.ArrowClosed, color: '#b45309' },
     data: { streamType: 'signal' },
   },
   {
@@ -259,7 +259,7 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     target: 'v-2',
     type: 'smoothstep',
     style: signalEdgeStyle,
-    markerEnd: { type: MarkerType.ArrowClosed, color: '#f59e0b' },
+    markerEnd: { type: MarkerType.ArrowClosed, color: '#b45309' },
     data: { streamType: 'signal' },
   },
 ];

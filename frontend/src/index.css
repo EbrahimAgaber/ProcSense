@@ -3,9 +3,21 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    --piw-canvas: #f7f8fa;
+    --piw-surface: #ffffff;
+    --piw-subtle: #f1f4f8;
+    --piw-border: #e2e6ec;
+    --piw-ink: #0f172a;
+    --piw-ink-secondary: #475569;
+    --piw-accent: #1d4ed8;
+    color-scheme: light;
+  }
+
   * {
     box-sizing: border-box;
   }
+
   html,
   body,
   #root {
@@ -14,55 +26,95 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
+    background-color: var(--piw-canvas);
+    color: var(--piw-ink);
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  a:focus-visible {
+    outline: 2px solid #1d4ed8;
+    outline-offset: 1px;
   }
 }
 
-/* Custom slim industrial scrollbars */
-::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
-}
-::-webkit-scrollbar-track {
-  background: #0b111b;
-}
-::-webkit-scrollbar-thumb {
-  background: #24324a;
-  border-radius: 4px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: #38bdf8;
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
-/* React Flow theme overrides */
+/* Precision light scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: #f1f4f8;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd2dc;
+  border-radius: 4px;
+  border: 2px solid #f1f4f8;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+/* React Flow precision drafting controls */
 .react-flow__controls {
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  border: 1px solid #e2e6ec !important;
+  border-radius: 8px !important;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06) !important;
+  overflow: hidden;
+}
+.react-flow__controls-button {
+  background: #ffffff !important;
+  border-bottom: 1px solid #e2e6ec !important;
+  color: #334155 !important;
+}
+.react-flow__controls-button:hover {
+  background: #f1f4f8 !important;
+  color: #0f172a !important;
+}
+.react-flow__minimap {
+  border: 1px solid #e2e6ec !important;
+  border-radius: 8px !important;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06) !important;
 }
 .react-flow__attribution {
   display: none;
 }
 
-@keyframes alarmPulse {
+/* Subtle calibrated alert pulse (respects prefers-reduced-motion) */
+@keyframes alarmRing {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.75);
+    box-shadow: 0 0 0 0 rgba(185, 28, 28, 0.28);
   }
   50% {
-    box-shadow: 0 0 18px 6px rgba(239, 68, 68, 0.45);
+    box-shadow: 0 0 0 5px rgba(185, 28, 28, 0.08);
   }
 }
 
 .alarm-pulse {
-  animation: alarmPulse 1.4s ease-in-out infinite;
+  animation: alarmRing 1.8s ease-in-out infinite;
 }
 
-@keyframes warnPulse {
+@keyframes warnRing {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.65);
+    box-shadow: 0 0 0 0 rgba(180, 83, 9, 0.24);
   }
   50% {
-    box-shadow: 0 0 14px 4px rgba(245, 158, 11, 0.35);
+    box-shadow: 0 0 0 4px rgba(180, 83, 9, 0.06);
   }
 }
 
 .warn-pulse {
-  animation: warnPulse 1.8s ease-in-out infinite;
+  animation: warnRing 2.1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .alarm-pulse,
+  .warn-pulse {
+    animation: none;
+  }
 }

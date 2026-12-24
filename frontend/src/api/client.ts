@@ -1,9 +1,21 @@
 import type {
+  CapabilityResult,
   DatasetInfo,
+  DOEDesignType,
+  DOEFactorSpec,
+  DOEGenerateResult,
+  DOERunRow,
+  DOESimulateResult,
   InstrumentClass,
   NoiseStressTestResult,
+  OptimizationGoal,
   PCAContribution,
   PCAResult,
+  RegressionResult,
+  RSMModelOrder,
+  RSMResult,
+  SPCChartType,
+  SPCResult,
   SupervisedFDDResult,
 } from '../types';
 
@@ -134,6 +146,109 @@ export const api = {
     augmentation_copies: number;
   }): Promise<NoiseStressTestResult> {
     const res = await fetch(`${API_BASE}/fdd/noise-stress-test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return handleResponse(res);
+  },
+
+  async runSPC(payload: {
+    dataset_id: string;
+    column: string;
+    chart_type: SPCChartType;
+    subgroup_size?: number;
+    ewma_lambda?: number;
+    ewma_L?: number;
+    cusum_k?: number;
+    cusum_h?: number;
+    label_column?: string;
+    normal_label?: string;
+    use_normal_baseline?: boolean;
+  }): Promise<SPCResult> {
+    const res = await fetch(`${API_BASE}/stats/spc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return handleResponse(res);
+  },
+
+  async runCapability(payload: {
+    dataset_id: string;
+    column: string;
+    lsl: number;
+    usl: number;
+    target?: number;
+    label_column?: string;
+    normal_label?: string;
+    normal_only?: boolean;
+  }): Promise<CapabilityResult> {
+    const res = await fetch(`${API_BASE}/stats/capability`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return handleResponse(res);
+  },
+
+  async runRegression(payload: {
+    dataset_id: string;
+    response_column: string;
+    predictor_columns: string[];
+    label_column?: string;
+    normal_label?: string;
+    normal_only?: boolean;
+  }): Promise<RegressionResult> {
+    const res = await fetch(`${API_BASE}/stats/regression`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return handleResponse(res);
+  },
+
+  async generateDoe(payload: {
+    design_type: DOEDesignType;
+    factors: DOEFactorSpec[];
+    center_points?: number;
+    randomize?: boolean;
+    seed?: number;
+  }): Promise<DOEGenerateResult> {
+    const res = await fetch(`${API_BASE}/doe/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return handleResponse(res);
+  },
+
+  async simulateDoe(payload: {
+    factors: DOEFactorSpec[];
+    runs: DOERunRow[];
+    noise_std?: number;
+    seed?: number;
+  }): Promise<DOESimulateResult> {
+    const res = await fetch(`${API_BASE}/doe/simulate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return handleResponse(res);
+  },
+
+  async analyzeRsm(payload: {
+    factors: DOEFactorSpec[];
+    runs: DOERunRow[];
+    response_name?: string;
+    model_order?: RSMModelOrder;
+    goal?: OptimizationGoal;
+    target_value?: number | null;
+    surface_x_factor?: string;
+    surface_y_factor?: string;
+    hold_values?: Record<string, number>;
+  }): Promise<RSMResult> {
+    const res = await fetch(`${API_BASE}/doe/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),

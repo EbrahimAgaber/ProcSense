@@ -1,33 +1,43 @@
 {
-  "name": "process-intelligence-workbench-frontend",
+  "name": "process-intelligence-workbench",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc && vite build",
-    "preview": "vite preview"
+    "dev": "tsx server.ts",
+    "start": "node server.ts",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 3000",
+    "lint": "tsc --noEmit -p frontend/tsconfig.json && tsc --noEmit -p tsconfig.server.json"
   },
   "dependencies": {
     "@tanstack/react-table": "^8.20.5",
     "@xyflow/react": "^12.3.5",
     "clsx": "^2.1.1",
+    "csv-parse": "^5.6.0",
+    "express": "^4.21.2",
     "html-to-image": "^1.11.11",
     "jspdf": "^2.5.2",
     "lucide-react": "^0.460.0",
+    "multer": "^1.4.5-lts.1",
     "plotly.js-dist-min": "^2.35.2",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "tailwind-merge": "^2.5.5",
+    "xlsx": "^0.18.5",
     "zustand": "^5.0.2"
   },
   "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/multer": "^1.4.12",
+    "@types/node": "^22.10.0",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
     "postcss": "^8.4.49",
     "tailwindcss": "^3.4.15",
+    "tsx": "^4.19.2",
     "typescript": "^5.6.3",
     "vite": "^6.0.3"
   }

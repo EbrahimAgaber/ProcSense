@@ -1,0 +1,5 @@
+{
+  "name": "Process Intelligence Workbench",
+  "description": "An integrated chemical engineering platform unifying Interactive P&ID Design (ISA-5.1), Data Worksheet & Tag Mapping, and Machine Learning Fault Detection & Diagnosis (FDD) with Live P&ID Replay.",
+  "requestFramePermissions": []
+}
