@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { parse as parseCsv } from 'csv-parse/sync';
-import ExcelJS from 'exceljs';
+import * as XLSX from 'xlsx';
+import { PayloadTooLargeError, ValidationError } from './errors.ts';
 import { quantileSorted, roundTo } from './mathStats.ts';
 import type {
   CellValue,
@@ -9,257 +10,222 @@ import type {
   TabularDataset,
 } from './types.ts';
 
-const MISSING_TOKENS = new Set([
-  '',
-  'nan',
-  'null',
-  'none',
-  'na',
-  'n/a',
-  '#n/a',
-  '#div/0!',
-  '#value!',
-  'inf',
-  '-inf',
-  '+inf',
-  'infinity',
-  '-infinity',
-  '*',
-  'bad',
-  'i/o timeout',
-]);
+const MAX_ROWS = 50_000;
+const MAX_COLS = 250;
+const MAX_ZIP_ENTRIES = 200;
+const MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024; // 50 MB
+const MAX_ZIP_COMPRESSION_RATIO = 100;
 
-// Matches standard decimal / scientific notation while rejecting hex (0x..),
-// octal (0o..), binary (0b..), and leading-zero IDs (00123).
-const STRICT_NUMBER_RE = /^[+-]?(?:(?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const FORMULA_PREFIXES = new Set(['=', '+', '-', '@', '\t', '\r']);
 
-const FORBIDDEN_HEADERS = new Set(['__proto__', 'constructor', 'prototype']);
-const VALID_CLEAN_STRATEGIES = new Set(['drop', 'ffill', 'mean', 'median']);
-
-function isMissingCell(value: CellValue | undefined): boolean {
-  return value === null || value === undefined || value === '';
+/**
+ * Neutralize spreadsheet formula injection when exporting CSV cells.
+ */
+export function sanitizeCsvCell(value: CellValue): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  let str = String(value);
+  if (str.length > 0 && FORMULA_PREFIXES.has(str[0])) {
+    str = `'${str}`;
+  }
+  if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
 }
 
-function unwrapExcelValue(raw: unknown): unknown {
-  if (raw === null || raw === undefined) return null;
-  if (raw instanceof Date) {
-    return Number.isNaN(raw.getTime()) ? null : raw.toISOString();
+export function tableToCsv(table: TabularDataset): string {
+  const header = table.columns.map((c) => sanitizeCsvCell(c)).join(',');
+  const lines = [header];
+  for (const row of table.rows) {
+    lines.push(table.columns.map((c) => sanitizeCsvCell(row[c] ?? null)).join(','));
   }
-  if (typeof raw !== 'object') return raw;
+  return lines.join('\n');
+}
 
-  const obj = raw as Record<string, unknown>;
-  if ('error' in obj) {
-    return null;
+/**
+ * Inspect ZIP Central Directory headers of an uploaded .xlsx buffer before
+ * decompression to prevent zip-bomb / excessive memory amplification attacks.
+ */
+export function assertSafeXlsxZip(buf: Buffer): void {
+  if (buf.length < 22) {
+    throw new ValidationError('Invalid Excel archive: file is truncated or corrupt.');
   }
-  if ('result' in obj) {
-    return unwrapExcelValue(obj.result);
+  // Check PK\x03\x04 local file header signature (legacy .xls uses OLE2 D0 CF 11 E0)
+  const isZip = buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
+  if (!isZip) return;
+
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 from end of buffer
+  const minOffset = Math.max(0, buf.length - 65557);
+  let eocdOffset = -1;
+  for (let i = buf.length - 22; i >= minOffset; i--) {
+    if (
+      buf[i] === 0x50 &&
+      buf[i + 1] === 0x4b &&
+      buf[i + 2] === 0x05 &&
+      buf[i + 3] === 0x06
+    ) {
+      eocdOffset = i;
+      break;
+    }
   }
-  if ('richText' in obj && Array.isArray(obj.richText)) {
-    return obj.richText
-      .map((part) => (part && typeof part === 'object' && 'text' in part ? String((part as { text?: unknown }).text ?? '') : ''))
-      .join('');
+  if (eocdOffset === -1) {
+    throw new ValidationError('Invalid Excel archive: missing ZIP central directory.');
   }
-  if ('hyperlink' in obj && 'text' in obj) {
-    return unwrapExcelValue(obj.text);
+
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+
+  if (totalEntries > MAX_ZIP_ENTRIES) {
+    throw new PayloadTooLargeError(`Excel archive contains too many entries (${totalEntries} > ${MAX_ZIP_ENTRIES}).`);
   }
-  if ('sharedFormula' in obj) {
-    return null;
+  if (cdOffset + cdSize > buf.length) {
+    throw new ValidationError('Invalid Excel archive: central directory exceeds file length.');
   }
-  return String(raw);
+
+  let cursor = cdOffset;
+  let totalUncompressed = 0;
+  let totalCompressed = 0;
+
+  for (let i = 0; i < totalEntries && cursor + 46 <= cdOffset + cdSize; i++) {
+    if (buf.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new ValidationError('Invalid Excel archive: malformed central directory entry.');
+    }
+    const compSize = buf.readUInt32LE(cursor + 20);
+    const uncompSize = buf.readUInt32LE(cursor + 24);
+    const nameLen = buf.readUInt16LE(cursor + 28);
+    const extraLen = buf.readUInt16LE(cursor + 30);
+    const commentLen = buf.readUInt16LE(cursor + 32);
+
+    // Reject ZIP64 sentinel sizes (0xFFFFFFFF) or excessive uncompressed totals
+    if (uncompSize === 0xffffffff || compSize === 0xffffffff) {
+      throw new PayloadTooLargeError('ZIP64 Excel archives are not supported.');
+    }
+
+    totalCompressed += compSize;
+    totalUncompressed += uncompSize;
+
+    if (totalUncompressed > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      throw new PayloadTooLargeError(
+        `Excel archive uncompressed content exceeds ${Math.round(MAX_ZIP_UNCOMPRESSED_BYTES / (1024 * 1024))} MB limit.`
+      );
+    }
+
+    cursor += 46 + nameLen + extraLen + commentLen;
+  }
+
+  if (totalCompressed > 0 && totalUncompressed / totalCompressed > MAX_ZIP_COMPRESSION_RATIO && totalUncompressed > 1024 * 1024) {
+    throw new PayloadTooLargeError('Excel archive rejected due to abnormal compression ratio.');
+  }
 }
 
 function normalizeCell(raw: unknown): CellValue {
-  const unwrapped = unwrapExcelValue(raw);
-  if (unwrapped === null || unwrapped === undefined) return null;
-  if (typeof unwrapped === 'number') {
-    return Number.isFinite(unwrapped) ? unwrapped : null;
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : null;
   }
-  if (typeof unwrapped === 'boolean') return unwrapped;
-  const text = String(unwrapped).trim();
-  if (MISSING_TOKENS.has(text.toLowerCase())) {
+  if (typeof raw === 'boolean') return raw;
+  const text = String(raw).trim();
+  if (text === '' || text.toLowerCase() === 'nan' || text.toLowerCase() === 'null' || text.toLowerCase() === 'none') {
     return null;
   }
-  if (STRICT_NUMBER_RE.test(text)) {
-    const num = Number(text);
-    if (Number.isFinite(num)) {
-      return num;
-    }
+  const num = Number(text);
+  if (Number.isFinite(num) && text !== '') {
+    return num;
   }
   return text;
 }
 
-function sanitizeHeaders(rawHeaders: unknown[]): string[] {
-  const seen = new Set<string>();
-  const result: string[] = [];
+const FORBIDDEN_COL_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
 
-  for (let i = 0; i < rawHeaders.length; i++) {
-    const raw = rawHeaders[i];
-    let base = raw === null || raw === undefined ? '' : String(unwrapExcelValue(raw) ?? '').trim();
-    if (base === '') {
-      base = `col_${i + 1}`;
-    }
-    if (FORBIDDEN_HEADERS.has(base)) {
-      base = `col_${base}`;
-    }
-
-    let candidate = base;
-    let suffix = 2;
-    while (seen.has(candidate) || FORBIDDEN_HEADERS.has(candidate)) {
-      candidate = `${base}_${suffix}`;
-      suffix++;
-    }
-    seen.add(candidate);
-    result.push(candidate);
-  }
-
-  return result;
-}
-
-function buildTabularDataset(rawHeaders: unknown[], rawRows: unknown[][]): TabularDataset {
-  if (rawHeaders.length === 0) {
+function normalizeRecords(rawRecords: Record<string, unknown>[]): TabularDataset {
+  if (rawRecords.length === 0) {
     return { columns: [], rows: [] };
   }
-  const columns = sanitizeHeaders(rawHeaders);
-  const rows: Record<string, CellValue>[] = rawRows.map((rawRow) => {
-    const out: Record<string, CellValue> = {};
-    for (let i = 0; i < columns.length; i++) {
-      out[columns[i]] = normalizeCell(i < rawRow.length ? rawRow[i] : null);
+  if (rawRecords.length > MAX_ROWS) {
+    throw new PayloadTooLargeError(`Dataset exceeds maximum row limit of ${MAX_ROWS.toLocaleString()}.`);
+  }
+
+  // Union of keys across first 50 rows so sparse headers aren't missed
+  const seenKeys = new Set<string>();
+  const sampleLim = Math.min(rawRecords.length, 50);
+  for (let i = 0; i < sampleLim; i++) {
+    for (const k of Object.keys(rawRecords[i])) {
+      seenKeys.add(k);
     }
-    return out;
+  }
+  const rawKeys = Array.from(seenKeys);
+  if (rawKeys.length > MAX_COLS) {
+    throw new PayloadTooLargeError(`Dataset exceeds maximum column limit of ${MAX_COLS}.`);
+  }
+
+  const keyMap = rawKeys
+    .map((k) => ({ raw: k, clean: String(k).trim() }))
+    .filter(({ clean }) => clean.length > 0 && !FORBIDDEN_COL_NAMES.has(clean));
+  const columns = keyMap.map((k) => k.clean);
+
+  const rows: Record<string, CellValue>[] = rawRecords.map((rec) => {
+    const out: Record<string, CellValue> = Object.create(null) as Record<string, CellValue>;
+    for (const { raw, clean } of keyMap) {
+      out[clean] = normalizeCell(rec[raw]);
+    }
+    return { ...out };
   });
 
   return { columns, rows };
 }
 
-function countDelimiterOutsideQuotes(line: string, delimiter: string): number {
-  let count = 0;
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        i++;
-      } else {
-        inQuotes = !inQuotes;
-      }
-    } else if (!inQuotes && ch === delimiter) {
-      count++;
-    }
-  }
-  return count;
-}
-
-function detectDelimiter(text: string): string {
-  const cleaned = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const sampleLines = cleaned
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0)
-    .slice(0, 5);
-
-  if (sampleLines.length === 0) return ',';
-
-  const candidates = [',', '\t', ';'];
-  let bestDelim = ',';
-  let bestScore = -1;
-
-  for (const delim of candidates) {
-    const counts = sampleLines.map((line) => countDelimiterOutsideQuotes(line, delim));
-    const headerCount = counts[0];
-    if (headerCount === 0) continue;
-    const consistentLines = counts.filter((c) => c === headerCount).length;
-    const score = consistentLines * 1000 + headerCount;
-    if (score > bestScore) {
-      bestScore = score;
-      bestDelim = delim;
-    }
-  }
-
-  return bestDelim;
-}
-
 export function parseCsvBuffer(content: Buffer | string): TabularDataset {
-  const text = Buffer.isBuffer(content) ? content.toString('utf8') : content;
-  const delimiter = detectDelimiter(text);
-  const matrix = parseCsv(text, {
-    columns: false,
-    delimiter,
-    skip_empty_lines: true,
-    bom: true,
-    relax_column_count: true,
-  }) as string[][];
-
-  if (matrix.length === 0) {
-    return { columns: [], rows: [] };
+  let records: Record<string, unknown>[];
+  try {
+    records = parseCsv(content, {
+      columns: true,
+      skip_empty_lines: true,
+      bom: true,
+      relax_column_count: true,
+      to_line: MAX_ROWS + 2,
+    }) as Record<string, unknown>[];
+  } catch {
+    throw new ValidationError('Failed to parse CSV file. Verify delimiters and quoting.');
   }
-  const [headerRow, ...dataRows] = matrix;
-  return buildTabularDataset(headerRow, dataRows);
+  if (records.length > MAX_ROWS) {
+    throw new PayloadTooLargeError(`CSV exceeds maximum limit of ${MAX_ROWS.toLocaleString()} rows.`);
+  }
+  return normalizeRecords(records);
 }
 
-async function parseXlsxBuffer(content: Buffer): Promise<TabularDataset> {
-  const workbook = new ExcelJS.Workbook();
-  const arrayBuffer = content.buffer.slice(
-    content.byteOffset,
-    content.byteOffset + content.byteLength
-  );
-  await workbook.xlsx.load(arrayBuffer as ArrayBuffer);
-
-  const sheet = workbook.worksheets[0];
-  if (!sheet || sheet.rowCount === 0) {
-    return { columns: [], rows: [] };
-  }
-
-  let headerRowIdx = -1;
-  let rawHeaders: unknown[] = [];
-  let maxCols = 0;
-
-  sheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
-    if (headerRowIdx !== -1) return;
-    const values = Array.isArray(row.values) ? row.values.slice(1) : [];
-    const hasContent = values.some((v) => v !== null && v !== undefined && String(unwrapExcelValue(v) ?? '').trim() !== '');
-    if (hasContent) {
-      headerRowIdx = rowNumber;
-      rawHeaders = values;
-      maxCols = values.length;
-    }
-  });
-
-  if (headerRowIdx === -1 || maxCols === 0) {
-    return { columns: [], rows: [] };
-  }
-
-  const rawRows: unknown[][] = [];
-  sheet.eachRow({ includeEmpty: false }, (row, rowNumber) => {
-    if (rowNumber <= headerRowIdx) return;
-    const rowVals: unknown[] = [];
-    let hasAnyValue = false;
-    for (let colIdx = 1; colIdx <= maxCols; colIdx++) {
-      const val = row.getCell(colIdx).value;
-      rowVals.push(val);
-      if (val !== null && val !== undefined && String(unwrapExcelValue(val) ?? '').trim() !== '') {
-        hasAnyValue = true;
-      }
-    }
-    if (hasAnyValue) {
-      rawRows.push(rowVals);
-    }
-  });
-
-  return buildTabularDataset(rawHeaders, rawRows);
-}
-
-export async function parseUploadedFile(filename: string, content: Buffer): Promise<TabularDataset> {
+export function parseUploadedFile(filename: string, content: Buffer): TabularDataset {
   const lower = filename.toLowerCase();
   if (lower.endsWith('.csv') || lower.endsWith('.txt')) {
     return parseCsvBuffer(content);
   }
-  if (lower.endsWith('.xlsx')) {
-    return parseXlsxBuffer(content);
+  if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
+    if (lower.endsWith('.xlsx')) {
+      assertSafeXlsxZip(content);
+    }
+    let workbook: XLSX.WorkBook;
+    try {
+      workbook = XLSX.read(content, {
+        type: 'buffer',
+        sheetRows: MAX_ROWS + 1,
+        cellFormula: false,
+        cellHTML: false,
+      });
+    } catch {
+      throw new ValidationError('Failed to read Excel workbook. The file may be corrupted or unsupported.');
+    }
+    const firstSheetName = workbook.SheetNames[0];
+    if (!firstSheetName) {
+      return { columns: [], rows: [] };
+    }
+    const sheet = workbook.Sheets[firstSheetName];
+    const records = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
+      defval: null,
+    });
+    return normalizeRecords(records);
   }
-  if (lower.endsWith('.xls')) {
-    throw new Error('Legacy .xls format is not supported. Please upload .xlsx or .csv.');
-  }
-  throw new Error('Unsupported file format. Please upload CSV (.csv/.txt) or Excel (.xlsx).');
+  throw new ValidationError('Unsupported file format. Please upload CSV or Excel (.xlsx/.xls).');
 }
 
 export function loadCsvFromFile(filePath: string): TabularDataset {
@@ -269,6 +235,7 @@ export function loadCsvFromFile(filePath: string): TabularDataset {
 
 function safeFloat(val: number | null | undefined): number | null {
   if (val === null || val === undefined || !Number.isFinite(val)) return null;
+  if (val !== 0 && Math.abs(val) < 1e-5) return Number(val.toPrecision(6));
   return roundTo(val, 6);
 }
 
@@ -283,7 +250,7 @@ export function summarizeTable(table: TabularDataset): ColumnSummary[] {
 
     for (const row of table.rows) {
       const v = row[col];
-      if (isMissingCell(v)) {
+      if (v === null || v === undefined || v === '') {
         missingCount++;
       } else {
         nonNullCount++;
@@ -302,7 +269,7 @@ export function summarizeTable(table: TabularDataset): ColumnSummary[] {
     if (isNumeric && nums.length > 0) {
       const sorted = nums.slice().sort((a, b) => a - b);
       const mean = nums.reduce((acc, v) => acc + v, 0) / nums.length;
-      let std: number | null = null;
+      let std = 0;
       if (nums.length > 1) {
         const sqDiff = nums.reduce((acc, v) => acc + (v - mean) * (v - mean), 0);
         std = Math.sqrt(sqDiff / (nums.length - 1));
@@ -368,22 +335,15 @@ export function cleanTable(
   strategy: 'drop' | 'ffill' | 'mean' | 'median',
   columns?: string[] | null
 ): TabularDataset {
-  if (!VALID_CLEAN_STRATEGIES.has(strategy)) {
-    throw new Error(
-      `Invalid cleaning strategy '${String(strategy)}'. Expected one of: drop, ffill, mean, median.`
-    );
-  }
-
   const targetCols = (columns && columns.length > 0 ? columns : table.columns).filter((c) =>
     table.columns.includes(c)
   );
   const rows = table.rows.map((r) => ({ ...r }));
 
   if (strategy === 'drop') {
-    const filtered = rows.filter((r) => targetCols.every((c) => !isMissingCell(r[c])));
-    if (filtered.length === 0) {
-      throw new Error('Dropping missing values removed all rows from the dataset.');
-    }
+    const filtered = rows.filter((r) =>
+      targetCols.every((c) => r[c] !== null && r[c] !== undefined && r[c] !== '')
+    );
     return { columns: [...table.columns], rows: filtered };
   }
 
@@ -391,25 +351,32 @@ export function cleanTable(
     for (const c of targetCols) {
       let last: CellValue = null;
       for (let i = 0; i < rows.length; i++) {
-        if (!isMissingCell(rows[i][c])) {
+        if (rows[i][c] !== null && rows[i][c] !== undefined) {
           last = rows[i][c];
         } else if (last !== null) {
           rows[i][c] = last;
-        } else if (rows[i][c] === '') {
-          rows[i][c] = null;
+        }
+      }
+      // Backfill leading nulls
+      let nextVal: CellValue = null;
+      for (let i = rows.length - 1; i >= 0; i--) {
+        if (rows[i][c] !== null && rows[i][c] !== undefined) {
+          nextVal = rows[i][c];
+        } else if (nextVal !== null) {
+          rows[i][c] = nextVal;
         }
       }
     }
     return { columns: [...table.columns], rows };
   }
 
-  // mean or median imputation on numeric columns
+  // mean or median imputation on numeric columns (preserve precision for trace scales)
   for (const c of targetCols) {
     const nums: number[] = [];
     let hasNonNumeric = false;
     for (const r of rows) {
       const v = r[c];
-      if (isMissingCell(v)) continue;
+      if (v === null || v === undefined) continue;
       if (typeof v === 'number' && Number.isFinite(v)) {
         nums.push(v);
       } else {
@@ -426,47 +393,15 @@ export function cleanTable(
       fillVal = quantileSorted(sorted, 0.5);
     }
 
+    const formattedFill =
+      fillVal !== 0 && Math.abs(fillVal) < 1e-4 ? Number(fillVal.toPrecision(8)) : roundTo(fillVal, 6);
+
     for (const r of rows) {
-      if (isMissingCell(r[c])) {
-        r[c] = roundTo(fillVal, 6);
+      if (r[c] === null || r[c] === undefined) {
+        r[c] = formattedFill;
       }
     }
   }
 
   return { columns: [...table.columns], rows };
 }
-
-function escapeCsvField(value: CellValue | undefined): string {
-  if (value === null || value === undefined) return '';
-  const str = String(value);
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
-export function serializeTableToCsv(table: TabularDataset): string {
-  if (table.columns.length === 0) return '';
-  const lines: string[] = [];
-  lines.push(table.columns.map((col) => escapeCsvField(col)).join(','));
-  for (const row of table.rows) {
-    lines.push(table.columns.map((col) => escapeCsvField(row[col])).join(','));
-  }
-  return lines.join('\r\n');
-}
-
-export async function serializeTableToXlsxBuffer(table: TabularDataset): Promise<Buffer> {
-  const workbook = new ExcelJS.Workbook();
-  const sheet = workbook.addWorksheet('Dataset');
-
-  if (table.columns.length > 0) {
-    sheet.addRow(table.columns);
-    for (const row of table.rows) {
-      sheet.addRow(table.columns.map((col) => row[col] ?? null));
-    }
-  }
-
-  const raw = await workbook.xlsx.writeBuffer();
-  return Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-}
-

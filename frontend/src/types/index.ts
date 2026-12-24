@@ -82,6 +82,8 @@ export interface PCAResult {
   labels?: string[] | null;
   alarm_rate_normal?: number | null;
   detection_rate_fault?: number | null;
+  baseline_warning?: string | null;
+  constant_columns?: string[];
 }
 
 export interface PCAContribution {
@@ -90,9 +92,11 @@ export interface PCAContribution {
   spe_value: number;
   t2_limit: number;
   spe_limit: number;
+  is_alarmed: boolean;
   t2_contributions: Record<string, number>;
   spe_contributions: Record<string, number>;
   top_sensor: string;
+  root_cause_sensor: string | null;
 }
 
 export interface EpisodeDetectionDelay {
@@ -103,21 +107,26 @@ export interface EpisodeDetectionDelay {
   alarm_detect_idx?: number | null;
   alarm_delay_steps?: number | null;
   lead_time_advantage?: number | null;
+  evaluation_scope?: 'test_only' | 'partial_test' | 'train_only';
 }
 
 export interface SupervisedFDDResult {
   model_id: string;
   model_type: string;
+  model_description?: string;
   split_strategy: string;
+  effective_split_mode?: 'chronological_global' | 'chronological_per_class_fallback' | 'block_stratified';
+  split_warning?: string | null;
   classes: string[];
   accuracy: number;
   macro_f1: number;
-  far: number;
-  mdr: number;
+  far: number | null;
+  mdr: number | null;
   confusion_matrix: number[][];
   feature_importance: Record<string, number>;
   predictions: string[];
   prediction_confidence: number[];
+  is_test?: boolean[];
   detection_delays: EpisodeDetectionDelay[];
   per_class_metrics?: Array<{
     label: string;
@@ -131,8 +140,8 @@ export interface SupervisedFDDResult {
 export interface NoiseMetricBlock {
   accuracy: number;
   macro_f1: number;
-  far: number;
-  mdr: number;
+  far: number | null;
+  mdr: number | null;
   confusion_matrix: number[][];
 }
 
@@ -140,15 +149,17 @@ export interface NoiseStressTestResult {
   classes: string[];
   model_type: string;
   noise_multiplier: number;
+  augmentation_prior_range?: string;
   applied_sigmas: Record<string, number>;
   clean_on_clean: NoiseMetricBlock;
+  augmented_on_clean?: NoiseMetricBlock;
   clean_on_noisy: NoiseMetricBlock;
   augmented_on_noisy: NoiseMetricBlock;
   sweep_multipliers: number[];
-  sweep_clean_far: number[];
-  sweep_clean_mdr: number[];
-  sweep_aug_far: number[];
-  sweep_aug_mdr: number[];
+  sweep_clean_far: (number | null)[];
+  sweep_clean_mdr: (number | null)[];
+  sweep_aug_far: (number | null)[];
+  sweep_aug_mdr: (number | null)[];
 }
 
 export type ActiveModule = 'pid' | 'worksheet' | 'fdd' | 'stats' | 'doe';

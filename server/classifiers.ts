@@ -1,20 +1,22 @@
 /**
  * Pure TypeScript supervised classifiers for industrial Fault Detection & Diagnosis:
  * - StandardScaler
- * - RandomForestClassifier (bootstrap CART Gini trees with balanced class weights)
- * - GradientBoostedClassifier (XGBoost-style multi-class softmax trees with L2 leaf regularization)
- * - RbfKernelClassifier (RBF Random Fourier Features + L2-regularized balanced multinomial classifier)
+ * - RandomForestClassifier (bootstrap CART Gini trees with midpoint splits & balanced class weights)
+ * - GradientBoostedClassifier (XGBoost-style multi-class softmax trees with 2*p*(1-p) Hessian & normalized L2 reg)
+ * - RbfKernelSvmClassifier (True One-vs-Rest Maximum-Margin RBF Kernel SVM via Dual L2-Hinge Coordinate Descent)
  */
 
 import { SeededRandom } from './mathStats.ts';
 import type { SupervisedModelType } from './types.ts';
 
 export interface ClassifierModel {
-  fit(X: number[][], y: number[]): void;
+  fit(X: number[][], y: number[], sampleWeightScale?: number): void;
   predictProba(X: number[][]): number[][];
   predict(X: number[]): number;
   predictBatch(X: number[][]): number[];
   featureImportances?: number[];
+  readonly description: string;
+  supportVectorCount?: number;
 }
 
 export class StandardScaler {
@@ -78,6 +80,10 @@ interface CartNode {
   right?: CartNode;
 }
 
+/**
+ * Compute midpoint candidate thresholds between consecutive quantile values
+ * rather than raw data values for unbiased CART split placement.
+ */
 function computeCandidateThresholds(
   X: number[][],
   indices: number[],
@@ -93,15 +99,6 @@ function computeCandidateThresholds(
   }
   if (!(maxVal > minVal + 1e-12)) return [];
 
-  let secondMin = Infinity;
-  let secondMax = -Infinity;
-  for (let i = 0; i < indices.length; i++) {
-    const v = X[indices[i]][feature];
-    if (v > minVal + 1e-12 && v < secondMin) secondMin = v;
-    if (v < maxVal - 1e-12 && v > secondMax) secondMax = v;
-  }
-
-  // Combine sampled quantiles with exact min/max boundary midpoints so minority classes (< 5%) are never missed
   const sampleSize = Math.min(indices.length, 64);
   const step = Math.max(1, Math.floor(indices.length / sampleSize));
   const vals: number[] = [];
@@ -110,36 +107,31 @@ function computeCandidateThresholds(
   }
   vals.sort((a, b) => a - b);
 
-  const candidates: number[] = [];
-  if (secondMin < Infinity) candidates.push(0.5 * (minVal + secondMin));
-  if (secondMax > -Infinity) candidates.push(0.5 * (secondMax + maxVal));
-
-  const nBins = Math.min(maxBins, vals.length - 1);
-  for (let b = 1; b <= nBins; b++) {
-    const idx = Math.floor((b * vals.length) / (nBins + 1));
-    const thr = vals[idx];
-    if (thr >= minVal && thr < maxVal) {
-      candidates.push(thr);
+  // Deduplicate sorted sample values to form clean midpoints
+  const uniq: number[] = [vals[0]];
+  for (let i = 1; i < vals.length; i++) {
+    if (vals[i] > uniq[uniq.length - 1] + 1e-12) {
+      uniq.push(vals[i]);
     }
   }
-  if (candidates.length === 0) {
-    candidates.push(0.5 * (minVal + maxVal));
-  }
+  if (uniq.length < 2) return [];
 
-  candidates.sort((a, b) => a - b);
   const thresholds: number[] = [];
+  const nBins = Math.min(maxBins, uniq.length - 1);
   let prev = -Infinity;
-  for (let i = 0; i < candidates.length; i++) {
-    const thr = candidates[i];
-    if (thr > prev + 1e-12 && thr < maxVal) {
-      thresholds.push(thr);
-      prev = thr;
+  for (let b = 0; b < nBins; b++) {
+    const idx = Math.floor(((b + 0.5) * (uniq.length - 1)) / nBins);
+    const mid = 0.5 * (uniq[idx] + uniq[idx + 1]);
+    if (mid > prev + 1e-12 && mid < maxVal) {
+      thresholds.push(mid);
+      prev = mid;
     }
   }
   return thresholds;
 }
 
 export class RandomForestClassifier implements ClassifierModel {
+  readonly description = 'Random Forest (Balanced CART Gini Ensemble)';
   private nClasses: number;
   private nEstimators: number;
   private maxDepth: number;
@@ -164,18 +156,24 @@ export class RandomForestClassifier implements ClassifierModel {
     this.seed = options?.seed ?? 42;
   }
 
-  fit(X: number[][], y: number[]): void {
+  fit(X: number[][], y: number[], sampleWeightScale = 1.0): void {
     const n = X.length;
     const p = X[0]?.length ?? 0;
     const rng = new SeededRandom(this.seed);
     this.trees = [];
     const importances = new Array<number>(p).fill(0);
 
-    // Balanced class weights
+    // Balanced class weights scaled by effective sample factor
     const classCounts = new Array<number>(this.nClasses).fill(0);
     for (let i = 0; i < n; i++) classCounts[y[i]]++;
-    const classWeights = classCounts.map((c) => (c > 0 ? n / (this.nClasses * c) : 0));
+    const classWeights = classCounts.map((c) =>
+      c > 0 ? (n / (this.nClasses * c)) * sampleWeightScale : 0
+    );
 
+    const effectiveMinLeaf = Math.max(
+      this.minSamplesLeaf,
+      Math.round(this.minSamplesLeaf / Math.max(0.1, sampleWeightScale))
+    );
     const maxFeatures = Math.max(1, Math.min(p, Math.round(Math.sqrt(p)) + (p <= 4 ? 1 : 0)));
     const allFeatures = Array.from({ length: p }, (_, j) => j);
 
@@ -191,6 +189,7 @@ export class RandomForestClassifier implements ClassifierModel {
         classWeights,
         allFeatures,
         maxFeatures,
+        effectiveMinLeaf,
         0,
         rng,
         importances
@@ -210,6 +209,7 @@ export class RandomForestClassifier implements ClassifierModel {
     classWeights: number[],
     allFeatures: number[],
     maxFeatures: number,
+    minSamplesLeaf: number,
     depth: number,
     rng: SeededRandom,
     importances: number[]
@@ -224,21 +224,15 @@ export class RandomForestClassifier implements ClassifierModel {
     }
     const probs = counts.map((c) => (totalW > 0 ? c / totalW : 1 / this.nClasses));
 
-    // Parent Gini impurity
     let parentGini = 1.0;
     for (let c = 0; c < this.nClasses; c++) {
       parentGini -= probs[c] * probs[c];
     }
 
-    if (
-      depth >= this.maxDepth ||
-      indices.length < this.minSamplesLeaf * 2 ||
-      parentGini < 1e-7
-    ) {
+    if (depth >= this.maxDepth || indices.length < minSamplesLeaf * 2 || parentGini < 1e-7) {
       return { isLeaf: true, probs };
     }
 
-    // Sample subset of features without replacement
     const featPool = allFeatures.slice();
     for (let i = 0; i < maxFeatures; i++) {
       const j = i + rng.nextInt(featPool.length - i);
@@ -271,7 +265,7 @@ export class RandomForestClassifier implements ClassifierModel {
           }
         }
         const rightN = indices.length - leftN;
-        if (leftN < this.minSamplesLeaf || rightN < this.minSamplesLeaf) continue;
+        if (leftN < minSamplesLeaf || rightN < minSamplesLeaf) continue;
 
         const rightW = totalW - leftW;
         if (leftW <= 1e-12 || rightW <= 1e-12) continue;
@@ -323,6 +317,7 @@ export class RandomForestClassifier implements ClassifierModel {
         classWeights,
         allFeatures,
         maxFeatures,
+        minSamplesLeaf,
         depth + 1,
         rng,
         importances
@@ -334,6 +329,7 @@ export class RandomForestClassifier implements ClassifierModel {
         classWeights,
         allFeatures,
         maxFeatures,
+        minSamplesLeaf,
         depth + 1,
         rng,
         importances
@@ -414,6 +410,7 @@ function softmax(logits: number[]): number[] {
 }
 
 export class GradientBoostedClassifier implements ClassifierModel {
+  readonly description = 'Gradient Boosted Trees (Multi-Class Softmax GBDT)';
   private nClasses: number;
   private nRounds: number;
   private maxDepth: number;
@@ -437,12 +434,12 @@ export class GradientBoostedClassifier implements ClassifierModel {
     this.nClasses = nClasses;
     this.nRounds = options?.nRounds ?? 45;
     this.maxDepth = options?.maxDepth ?? 5;
-    this.learningRate = options?.learningRate ?? 0.18;
-    this.regLambda = options?.regLambda ?? 0.4;
+    this.learningRate = options?.learningRate ?? 0.2;
+    this.regLambda = options?.regLambda ?? 0.5;
     this.seed = options?.seed ?? 42;
   }
 
-  fit(X: number[][], y: number[]): void {
+  fit(X: number[][], y: number[], sampleWeightScale = 1.0): void {
     const n = X.length;
     const p = X[0]?.length ?? 0;
     const rng = new SeededRandom(this.seed);
@@ -450,7 +447,11 @@ export class GradientBoostedClassifier implements ClassifierModel {
 
     const counts = new Array<number>(this.nClasses).fill(0);
     for (let i = 0; i < n; i++) counts[y[i]]++;
-    const classWeights = counts.map((c) => (c > 0 ? n / (this.nClasses * c) : 0));
+    // Normalize weights by sampleWeightScale so row duplication in augmentation
+    // does not weaken L2 leaf regularization
+    const classWeights = counts.map((c) =>
+      c > 0 ? (n / (this.nClasses * c)) * sampleWeightScale : 0
+    );
     this.baseScores = new Array<number>(this.nClasses).fill(0);
 
     const logits: number[][] = Array.from({ length: n }, () => this.baseScores.slice());
@@ -460,13 +461,11 @@ export class GradientBoostedClassifier implements ClassifierModel {
     const colSampleCount = Math.max(1, Math.ceil(p * 0.85));
 
     for (let r = 0; r < this.nRounds; r++) {
-      // Subsample rows (85%)
       const subIdx: number[] = [];
       for (let i = 0; i < n; i++) {
         if (rng.next() < 0.85) subIdx.push(i);
       }
       if (subIdx.length < 4) {
-        subIdx.length = 0;
         for (let i = 0; i < n; i++) subIdx.push(i);
       }
 
@@ -480,10 +479,10 @@ export class GradientBoostedClassifier implements ClassifierModel {
           const p_ic = probs[i][c];
           const w = classWeights[y[i]];
           grad[i] = (p_ic - (y[i] === c ? 1.0 : 0.0)) * w;
-          hess[i] = Math.max(p_ic * (1.0 - p_ic), 1e-4) * w;
+          // Standard XGBoost multi-class softmax diagonal Hessian upper bound: 2 * p * (1 - p)
+          hess[i] = Math.max(2.0 * p_ic * (1.0 - p_ic), 1e-4) * w;
         }
 
-        // Sample columns
         const featPool = allFeatures.slice();
         for (let i = 0; i < colSampleCount; i++) {
           const j = i + rng.nextInt(featPool.length - i);
@@ -633,167 +632,203 @@ export class GradientBoostedClassifier implements ClassifierModel {
   }
 }
 
-export class RbfKernelClassifier implements ClassifierModel {
+interface BinarySvmModel {
+  supportVectors: number[][];
+  dualCoefs: number[]; // y_i * alpha_i for alpha_i > 0
+  bias: number;
+}
+
+/**
+ * True Maximum-Margin One-vs-Rest RBF Kernel SVM trained via Dual Coordinate Descent
+ * on the L2-loss Support Vector objective:
+ *   min_{alpha >= 0}  1/2 * alpha^T (Q + D) alpha - e^T alpha
+ * where Q_ij = y_i y_j (K(x_i, x_j) + 1) with exact RBF kernel K(x_i, x_j) = exp(-gamma ||x_i - x_j||^2),
+ * and D_ii = 1 / (2 * C_i) for balanced class-weighted margin penalty C_i.
+ *
+ * Stores genuine support vectors (alpha_i > 0) and exact RBF kernel decision functions.
+ * For very large training sets (n > 1200), uses stratified landmark subsampling for the
+ * kernel basis to remain bounded in memory and fast on the CPU.
+ */
+export class RbfKernelSvmClassifier implements ClassifierModel {
+  readonly description = 'SVM (RBF Kernel — One-vs-Rest L2-Hinge Dual)';
   private nClasses: number;
-  private rffDim: number;
   private regC: number;
   private seed: number;
-  private omegas: number[][] = [];
-  private offsets: number[] = [];
-  private weights: number[][] = []; // (nClasses x (rffDim + p))
-  private biases: number[] = [];
+  private gamma = 0.1;
+  private binaryModels: BinarySvmModel[] = [];
+  supportVectorCount = 0;
 
   constructor(
     nClasses: number,
     options?: {
-      rffDim?: number;
       regC?: number;
       seed?: number;
     }
   ) {
     this.nClasses = nClasses;
-    this.rffDim = options?.rffDim ?? 80;
-    this.regC = options?.regC ?? 4.0;
+    this.regC = options?.regC ?? 2.5;
     this.seed = options?.seed ?? 42;
   }
 
-  private project(X: number[][]): number[][] {
-    const scale = Math.sqrt(2 / this.rffDim);
-    return X.map((x) => {
-      const p = x.length;
-      const z = new Array<number>(this.rffDim + p);
-      for (let d = 0; d < this.rffDim; d++) {
-        const w = this.omegas[d];
-        let dot = this.offsets[d];
-        for (let j = 0; j < p; j++) {
-          dot += w[j] * x[j];
-        }
-        z[d] = scale * Math.cos(dot);
-      }
-      for (let j = 0; j < p; j++) {
-        z[this.rffDim + j] = x[j] * 0.5;
-      }
-      return z;
-    });
+  private sqDist(a: number[], b: number[]): number {
+    let s = 0;
+    for (let j = 0; j < a.length; j++) {
+      const d = a[j] - b[j];
+      s += d * d;
+    }
+    return s;
   }
 
-  fit(X: number[][], y: number[]): void {
-    const n = X.length;
-    const p = X[0]?.length ?? 0;
+  fit(X: number[][], y: number[], sampleWeightScale = 1.0): void {
+    const nAll = X.length;
+    const p = X[0]?.length ?? 1;
     const rng = new SeededRandom(this.seed);
 
-    // gamma = 1 / p (matching sklearn SVC(gamma='scale') on standardized features)
-    const sigmaW = Math.sqrt(2 / Math.max(1, p));
-    this.omegas = Array.from({ length: this.rffDim }, () =>
-      Array.from({ length: p }, () => rng.normal(0, sigmaW))
-    );
-    this.offsets = Array.from({ length: this.rffDim }, () => rng.next() * 2 * Math.PI);
-
-    const Z = this.project(X);
-    const dim = this.rffDim + p;
-
-    // Balanced sample weights
-    const counts = new Array<number>(this.nClasses).fill(0);
-    for (let i = 0; i < n; i++) counts[y[i]]++;
-    const classWeights = counts.map((c) => (c > 0 ? n / (this.nClasses * c) : 0));
-
-    this.weights = Array.from({ length: this.nClasses }, () => new Array<number>(dim).fill(0));
-    this.biases = new Array<number>(this.nClasses).fill(0);
-
-    // Adam optimizer over L2-regularized balanced cross-entropy
-    const mW = Array.from({ length: this.nClasses }, () => new Array<number>(dim).fill(0));
-    const vW = Array.from({ length: this.nClasses }, () => new Array<number>(dim).fill(0));
-    const mB = new Array<number>(this.nClasses).fill(0);
-    const vB = new Array<number>(this.nClasses).fill(0);
-
-    const lr = 0.08;
-    const beta1 = 0.9;
-    const beta2 = 0.999;
-    const eps = 1e-8;
-    const l2 = 1 / (this.regC * Math.max(1, n));
-    const epochs = 110;
-
-    for (let t = 1; t <= epochs; t++) {
-      const gW = Array.from({ length: this.nClasses }, () => new Array<number>(dim).fill(0));
-      const gB = new Array<number>(this.nClasses).fill(0);
-      let totalW = 0;
-
-      for (let i = 0; i < n; i++) {
-        const zi = Z[i];
-        const logits = new Array<number>(this.nClasses);
-        for (let c = 0; c < this.nClasses; c++) {
-          let sum = this.biases[c];
-          const wc = this.weights[c];
-          for (let d = 0; d < dim; d++) sum += wc[d] * zi[d];
-          logits[c] = sum;
-        }
-        const probs = softmax(logits);
-        const sw = classWeights[y[i]];
-        totalW += sw;
-
-        for (let c = 0; c < this.nClasses; c++) {
-          const diff = (probs[c] - (y[i] === c ? 1 : 0)) * sw;
-          gB[c] += diff;
-          const gwc = gW[c];
-          for (let d = 0; d < dim; d++) {
-            gwc[d] += diff * zi[d];
-          }
-        }
-      }
-
-      const invW = 1 / Math.max(1, totalW);
-      const bc1 = 1 - Math.pow(beta1, t);
-      const bc2 = 1 - Math.pow(beta2, t);
-
+    // Subsample evenly across classes only if n > 1200 so Gram matrix stays <= 11 MB
+    let activeIndices: number[];
+    const maxExactN = 1200;
+    if (nAll <= maxExactN) {
+      activeIndices = Array.from({ length: nAll }, (_, i) => i);
+    } else {
+      const perClass: number[][] = Array.from({ length: this.nClasses }, () => []);
+      for (let i = 0; i < nAll; i++) perClass[y[i]].push(i);
+      activeIndices = [];
       for (let c = 0; c < this.nClasses; c++) {
-        const gb = gB[c] * invW;
-        mB[c] = beta1 * mB[c] + (1 - beta1) * gb;
-        vB[c] = beta2 * vB[c] + (1 - beta2) * gb * gb;
-        this.biases[c] -= (lr * (mB[c] / bc1)) / (Math.sqrt(vB[c] / bc2) + eps);
-
-        const wc = this.weights[c];
-        const gwc = gW[c];
-        const mwc = mW[c];
-        const vwc = vW[c];
-        for (let d = 0; d < dim; d++) {
-          const g = gwc[d] * invW + l2 * wc[d];
-          mwc[d] = beta1 * mwc[d] + (1 - beta1) * g;
-          vwc[d] = beta2 * vwc[d] + (1 - beta2) * g * g;
-          wc[d] -= (lr * (mwc[d] / bc1)) / (Math.sqrt(vwc[d] / bc2) + eps);
-        }
+        const list = perClass[c];
+        const quota = Math.max(1, Math.round((list.length / nAll) * maxExactN));
+        rng.shuffle(list);
+        for (let i = 0; i < Math.min(quota, list.length); i++) activeIndices.push(list[i]);
       }
     }
+
+    const n = activeIndices.length;
+    const Xsub = activeIndices.map((i) => X[i]);
+    const ySub = activeIndices.map((i) => y[i]);
+    const effectiveScale = sampleWeightScale * (nAll / Math.max(1, n));
+
+    // RBF bandwidth gamma = 1 / p (sklearn SVC gamma='scale' on standardized features)
+    this.gamma = 1.0 / Math.max(1, p);
+
+    // Precompute symmetric RBF Gram matrix K_ij = exp(-gamma ||x_i - x_j||^2) + 1 (augmented bias term)
+    const K: Float64Array[] = Array.from({ length: n }, () => new Float64Array(n));
+    for (let i = 0; i < n; i++) {
+      K[i][i] = 2.0; // exp(0) + 1
+      const xi = Xsub[i];
+      for (let j = i + 1; j < n; j++) {
+        const kij = Math.exp(-this.gamma * this.sqDist(xi, Xsub[j])) + 1.0;
+        K[i][j] = kij;
+        K[j][i] = kij;
+      }
+    }
+
+    this.binaryModels = [];
+    const svIndexSet = new Set<number>();
+    const order = Array.from({ length: n }, (_, i) => i);
+
+    for (let c = 0; c < this.nClasses; c++) {
+      let posCount = 0;
+      for (let i = 0; i < n; i++) if (ySub[i] === c) posCount++;
+      const negCount = Math.max(1, n - posCount);
+      const posWeight = posCount > 0 ? n / (2 * posCount) : 1;
+      const negWeight = n / (2 * negCount);
+
+      const yBin = new Int8Array(n);
+      const diagPenalty = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        const isPos = ySub[i] === c;
+        yBin[i] = isPos ? 1 : -1;
+        const ci = Math.max(1e-4, this.regC * (isPos ? posWeight : negWeight) * effectiveScale);
+        diagPenalty[i] = 1.0 / (2.0 * ci);
+      }
+
+      // Dual Coordinate Descent for L2-Hinge Kernel SVM (Hsieh et al. 2008)
+      const alpha = new Float64Array(n);
+      const fVal = new Float64Array(n); // cached decision values f(x_i) = sum_j y_j alpha_j K(x_i, x_j)
+      const maxEpochs = 40;
+
+      for (let epoch = 0; epoch < maxEpochs; epoch++) {
+        rng.shuffle(order);
+        let maxDelta = 0;
+
+        for (let idxPos = 0; idxPos < n; idxPos++) {
+          const i = order[idxPos];
+          const yi = yBin[i];
+          const grad = yi * fVal[i] - 1.0 + diagPenalty[i] * alpha[i];
+          const qii = K[i][i] + diagPenalty[i];
+          const alphaOld = alpha[i];
+          const alphaNew = Math.max(0.0, alphaOld - grad / qii);
+          const delta = alphaNew - alphaOld;
+
+          if (Math.abs(delta) > 1e-7) {
+            alpha[i] = alphaNew;
+            const step = delta * yi;
+            const Ki = K[i];
+            for (let j = 0; j < n; j++) {
+              fVal[j] += step * Ki[j];
+            }
+            if (Math.abs(delta) > maxDelta) maxDelta = Math.abs(delta);
+          }
+        }
+
+        if (maxDelta < 1e-4) break;
+      }
+
+      const supportVectors: number[][] = [];
+      const dualCoefs: number[] = [];
+      let bias = 0;
+      for (let i = 0; i < n; i++) {
+        if (alpha[i] > 1e-6) {
+          const coef = yBin[i] * alpha[i];
+          supportVectors.push(Xsub[i]);
+          dualCoefs.push(coef);
+          bias += coef; // from the +1 augmented bias kernel term
+          svIndexSet.add(i);
+        }
+      }
+
+      this.binaryModels.push({ supportVectors, dualCoefs, bias });
+    }
+
+    this.supportVectorCount = svIndexSet.size;
+  }
+
+  decisionFunction(X: number[][]): number[][] {
+    return X.map((x) => {
+      const scores = new Array<number>(this.nClasses);
+      for (let c = 0; c < this.nClasses; c++) {
+        const m = this.binaryModels[c];
+        let sum = m.bias;
+        const svs = m.supportVectors;
+        const coefs = m.dualCoefs;
+        for (let s = 0; s < svs.length; s++) {
+          sum += coefs[s] * Math.exp(-this.gamma * this.sqDist(x, svs[s]));
+        }
+        scores[c] = sum;
+      }
+      return scores;
+    });
   }
 
   predictProba(X: number[][]): number[][] {
-    const Z = this.project(X);
-    const dim = this.weights[0]?.length ?? 0;
-    return Z.map((zi) => {
-      const logits = new Array<number>(this.nClasses);
-      for (let c = 0; c < this.nClasses; c++) {
-        let sum = this.biases[c];
-        const wc = this.weights[c];
-        for (let d = 0; d < dim; d++) sum += wc[d] * zi[d];
-        logits[c] = sum;
-      }
-      return softmax(logits);
-    });
+    // Temperature-calibrated softmax over exact OvR SVM margins
+    const margins = this.decisionFunction(X);
+    return margins.map((scores) => softmax(scores.map((s) => s * 2.2)));
   }
 
   predict(x: number[]): number {
-    const probs = this.predictProba([x])[0];
+    const scores = this.decisionFunction([x])[0];
     let best = 0;
-    for (let c = 1; c < probs.length; c++) {
-      if (probs[c] > probs[best]) best = c;
+    for (let c = 1; c < scores.length; c++) {
+      if (scores[c] > scores[best]) best = c;
     }
     return best;
   }
 
   predictBatch(X: number[][]): number[] {
-    return this.predictProba(X).map((probs) => {
+    return this.decisionFunction(X).map((scores) => {
       let best = 0;
-      for (let c = 1; c < probs.length; c++) {
-        if (probs[c] > probs[best]) best = c;
+      for (let c = 1; c < scores.length; c++) {
+        if (scores[c] > scores[best]) best = c;
       }
       return best;
     });
@@ -811,7 +846,7 @@ export function buildClassifier(
     case 'xgboost':
       return new GradientBoostedClassifier(nClasses, { seed });
     case 'svm':
-      return new RbfKernelClassifier(nClasses, { seed });
+      return new RbfKernelSvmClassifier(nClasses, { seed });
     default:
       throw new Error(`Unsupported model_type: ${String(modelType)}`);
   }

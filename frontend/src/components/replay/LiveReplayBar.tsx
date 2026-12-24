@@ -8,10 +8,9 @@ import {
   SkipForward,
 } from 'lucide-react';
 import { api } from '../../api/client';
-import { computeLiveOverlays, useWorkbenchStore } from '../../store/useWorkbenchStore';
+import { selectLiveOverlays, useWorkbenchStore } from '../../store/useWorkbenchStore';
 
 export const LiveReplayBar: React.FC = () => {
-  const dataset = useWorkbenchStore((s) => s.dataset);
   const replayRows = useWorkbenchStore((s) => s.replayRows);
   const replayIndex = useWorkbenchStore((s) => s.replayIndex);
   const setReplayIndex = useWorkbenchStore((s) => s.setReplayIndex);
@@ -24,10 +23,7 @@ export const LiveReplayBar: React.FC = () => {
   const supervisedResult = useWorkbenchStore((s) => s.supervisedResult);
   const pcaResult = useWorkbenchStore((s) => s.pcaResult);
   const setPcaContribution = useWorkbenchStore((s) => s.setPcaContribution);
-  const tagRegistry = useWorkbenchStore((s) => s.tagRegistry);
-  const edges = useWorkbenchStore((s) => s.edges);
-  const faultNodeMap = useWorkbenchStore((s) => s.faultNodeMap);
-  const pcaContribution = useWorkbenchStore((s) => s.pcaContribution);
+  const overlays = useWorkbenchStore(selectLiveOverlays);
 
   useEffect(() => {
     if (!isPlaying || replayRows.length === 0) return;
@@ -45,71 +41,23 @@ export const LiveReplayBar: React.FC = () => {
   }, [isPlaying, playbackSpeed, replayRows.length, setIsPlaying, setReplayIndex]);
 
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-
-      const state = useWorkbenchStore.getState();
-      if (state.replayRows.length === 0) return;
-
-      if (e.code === 'Space' || e.key === ' ') {
-        e.preventDefault();
-        if (!state.isPlaying && state.replayIndex >= state.replayRows.length - 1) {
-          state.setReplayIndex(0);
-        }
-        state.setIsPlaying(!state.isPlaying);
-      } else if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        state.setReplayIndex(Math.max(0, state.replayIndex - 1));
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        state.setReplayIndex(Math.min(state.replayRows.length - 1, state.replayIndex + 1));
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
-
-  useEffect(() => {
     if (!pcaResult || isPlaying) return;
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      api
-        .getPCAContributions(pcaResult.model_id, replayIndex)
-        .then((c) => {
-          if (!cancelled) setPcaContribution(c);
-        })
-        .catch(() => {});
-    }, 150);
+    const controller = new AbortController();
+    api
+      .getPCAContributions(pcaResult.model_id, replayIndex, controller.signal)
+      .then((c) => {
+        if (!controller.signal.aborted) setPcaContribution(c);
+      })
+      .catch(() => {});
     return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
+      controller.abort();
     };
   }, [pcaResult, replayIndex, isPlaying, setPcaContribution]);
 
   const activeAlarmCount = useMemo(() => {
     if (replayRows.length === 0) return 0;
-    const overlays = computeLiveOverlays({
-      replayRows,
-      replayIndex,
-      tagRegistry,
-      edges,
-      faultNodeMap,
-      pcaContribution,
-      supervisedResult,
-    } as Parameters<typeof computeLiveOverlays>[0]);
     return Object.values(overlays).filter((o) => o.alarm !== 'normal' || o.isRootCause).length;
-  }, [replayRows, replayIndex, tagRegistry, edges, faultNodeMap, pcaContribution, supervisedResult]);
+  }, [replayRows.length, overlays]);
 
   if (replayRows.length === 0) {
     return (
@@ -124,16 +72,9 @@ export const LiveReplayBar: React.FC = () => {
   const actualFault = typeof row.fault_label === 'string' ? row.fault_label : '—';
   const mlFault = supervisedResult?.predictions[replayIndex];
   const mlConf = supervisedResult?.prediction_confidence[replayIndex];
-  const isNormalLabel = (lbl: string | undefined) => !lbl || lbl === 'Normal' || lbl === '0' || lbl === '—';
-  const isFaulted = mlFault ? !isNormalLabel(mlFault) : !isNormalLabel(actualFault);
-  const isTruncated = Boolean(dataset && dataset.rows > replayRows.length);
-
-  const handleTogglePlay = () => {
-    if (!isPlaying && replayIndex >= replayRows.length - 1) {
-      setReplayIndex(0);
-    }
-    setIsPlaying(!isPlaying);
-  };
+  const isTestSample = supervisedResult?.is_test?.[replayIndex];
+  const isFaulted =
+    (mlFault && mlFault !== 'Normal') || (!mlFault && actualFault !== 'Normal' && actualFault !== '—');
 
   return (
     <div className="border-t border-piw-border bg-piw-surface text-xs">
@@ -152,14 +93,6 @@ export const LiveReplayBar: React.FC = () => {
           <span className="font-mono tabular-nums text-[11px] text-piw-inkSecondary whitespace-nowrap">
             t = {String(timestampVal)} min · Row {replayIndex.toLocaleString()} / {(replayRows.length - 1).toLocaleString()}
           </span>
-          {isTruncated && dataset && (
-            <span
-              className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-medium text-amber-900 whitespace-nowrap"
-              title="Live replay buffers up to the first 5,000 rows; backend models still run on the full dataset"
-            >
-              First {replayRows.length.toLocaleString()} of {dataset.rows.toLocaleString()} rows
-            </span>
-          )}
         </div>
 
         <div className="flex items-center gap-3 font-mono tabular-nums text-[11px] whitespace-nowrap shrink-0">
@@ -173,6 +106,22 @@ export const LiveReplayBar: React.FC = () => {
               ? `ML: ${mlFault.replace(/_/g, ' ')} (${((mlConf ?? 0) * 100).toFixed(0)}%)`
               : actualFault.replace(/_/g, ' ')}
           </span>
+          {mlFault && isTestSample !== undefined && (
+            <span
+              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                isTestSample
+                  ? 'bg-piw-accentSoft text-piw-accent'
+                  : 'bg-piw-subtle text-piw-inkMuted'
+              }`}
+              title={
+                isTestSample
+                  ? 'Out-of-sample held-out test prediction'
+                  : 'In-sample training row (model saw this timestamp during fitting)'
+              }
+            >
+              {isTestSample ? 'TEST' : 'TRAIN (in-sample)'}
+            </span>
+          )}
           {activeAlarmCount > 0 && (
             <>
               <span className="text-piw-borderStrong" aria-hidden="true">·</span>
@@ -196,7 +145,7 @@ export const LiveReplayBar: React.FC = () => {
               <SkipBack className="h-3.5 w-3.5" />
             </button>
             <button
-              onClick={handleTogglePlay}
+              onClick={() => setIsPlaying(!isPlaying)}
               className="inline-flex items-center gap-1.5 rounded-md bg-piw-accent px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-piw-accentHover whitespace-nowrap shrink-0"
             >
               {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}

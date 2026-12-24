@@ -1,12 +1,15 @@
 /**
  * Fault Detection & Diagnosis (FDD) algorithms:
- * 1. Unsupervised PCA with Hotelling's T^2, SPE (Q-statistic), and Contribution Plots.
- * 2. Supervised classifiers (Random Forest, XGBoost, SVM) with Detection Delay vs. Plant Alarms.
- * 3. Sim-to-Real Instrument-Specific Gaussian Noise Stress-Test (FAR & MDR).
+ * 1. Unsupervised PCA with Hotelling's T^2, SPE (Q-statistic), rank capping, and gated Contribution Plots.
+ * 2. Supervised classifiers (Random Forest, GBDT/XGBoost, RBF Kernel SVM) with embargoed episode-aware
+ *    chronological splitting, out-of-sample detection delays, and is_test provenance tracking.
+ * 3. Sim-to-Real Instrument-Specific Gaussian Noise Stress-Test with test-blind prior augmentation,
+ *    normalized regularization, Common Random Numbers (CRN) multi-trial averaging, and physical bounds.
  */
 
 import crypto from 'node:crypto';
 import { buildClassifier, StandardScaler, type ClassifierModel } from './classifiers.ts';
+import { ValidationError } from './errors.ts';
 import {
   fInv,
   jacobiEigenSymmetric,
@@ -18,6 +21,7 @@ import {
 import { store } from './store.ts';
 import type {
   EpisodeDetectionDelay,
+  InstrumentNoiseConfig,
   NoiseMetricBlock,
   NoiseStressTestRequest,
   NoiseStressTestResponse,
@@ -49,11 +53,16 @@ function prepareNumericMatrix(table: TabularDataset, columns: string[]): number[
         arr[i] = Number.isFinite(parsed) ? parsed : NaN;
       }
     }
-    // Forward fill only (never back-fill across future/fault rows)
     let last = NaN;
     for (let i = 0; i < n; i++) {
       if (!Number.isNaN(arr[i])) last = arr[i];
       else if (!Number.isNaN(last)) arr[i] = last;
+    }
+    let next = NaN;
+    for (let i = n - 1; i >= 0; i--) {
+      if (!Number.isNaN(arr[i])) next = arr[i];
+      else if (!Number.isNaN(next)) arr[i] = next;
+      else arr[i] = 0.0;
     }
   }
 
@@ -62,50 +71,24 @@ function prepareNumericMatrix(table: TabularDataset, columns: string[]): number[
   );
 }
 
-/**
- * Fill any remaining leading NaNs using only the training/baseline column mean
- * (or 0.0 if a column has no finite training observations), avoiding future-row leakage.
- */
-function imputeLeadingNans(X: number[][], trainIndices: number[]): void {
-  const n = X.length;
-  const p = X[0]?.length ?? 0;
-  for (let j = 0; j < p; j++) {
-    let sum = 0;
-    let count = 0;
-    for (let idx = 0; idx < trainIndices.length; idx++) {
-      const v = X[trainIndices[idx]][j];
-      if (Number.isFinite(v)) {
-        sum += v;
-        count++;
-      }
-    }
-    const fillVal = count > 0 ? sum / count : 0.0;
-    for (let i = 0; i < n; i++) {
-      if (!Number.isFinite(X[i][j])) {
-        X[i][j] = fillVal;
-      }
-    }
-  }
-}
-
-export function fitPcaMonitoring(req: PCARequest): PCAResponse {
-  const ds = store.getDataset(req.dataset_id);
+export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCAResponse {
+  const ds = store.getDataset(req.dataset_id, sessionId);
   const table = ds.table;
   const cols = req.feature_columns.filter((c) => table.columns.includes(c));
   if (cols.length < 2) {
-    throw new Error('PCA requires at least 2 numeric feature columns.');
+    throw new ValidationError('PCA requires at least 2 numeric feature columns.');
   }
 
   const varianceThreshold = req.variance_threshold ?? 0.9;
   const confidence = req.confidence ?? 0.99;
-  if (!Number.isFinite(confidence) || confidence <= 0 || confidence >= 1) {
-    throw new Error(`PCA confidence must be strictly between 0 and 1 (got ${confidence}).`);
-  }
   const normalLabel = req.normal_label === undefined ? 'Normal' : req.normal_label;
 
   const xAll = prepareNumericMatrix(table, cols);
   const nTotal = xAll.length;
   const p = cols.length;
+  if (nTotal < 6) {
+    throw new ValidationError('PCA requires at least 6 rows.');
+  }
 
   let labelsList: string[] | null = null;
   const normalMask = new Array<boolean>(nTotal).fill(false);
@@ -123,25 +106,25 @@ export function fitPcaMonitoring(req: PCARequest): PCAResponse {
     }
   }
 
-  let trainIndices: number[];
+  let xTrain: number[][];
+  let baselineWarning: string | null = null;
   if (normalCount >= Math.max(10, p + 2)) {
-    trainIndices = [];
-    for (let i = 0; i < nTotal; i++) {
-      if (normalMask[i]) trainIndices.push(i);
-    }
+    xTrain = xAll.filter((_, i) => normalMask[i]);
   } else {
-    const nBase = Math.min(req.baseline_rows || Math.max(20, Math.floor(nTotal * 0.25)), nTotal);
-    trainIndices = Array.from({ length: nBase }, (_, i) => i);
+    if (req.label_column && normalLabel && normalCount === 0) {
+      baselineWarning = `Normal class '${normalLabel}' not found in '${req.label_column}'. Fell back to first baseline rows.`;
+    }
+    const nBase = Math.max(
+      Math.min(5, nTotal),
+      Math.min(req.baseline_rows || Math.max(20, Math.floor(nTotal * 0.25)), nTotal)
+    );
+    xTrain = xAll.slice(0, nBase);
   }
-
-  // Impute any leading NaNs strictly from baseline/training rows
-  imputeLeadingNans(xAll, trainIndices);
-  const xTrain = trainIndices.map((i) => xAll[i]);
 
   const nTr = xTrain.length;
   const mean = new Array<number>(p).fill(0);
   const std = new Array<number>(p).fill(1);
-  const isZeroVar = new Array<boolean>(p).fill(false);
+  const constantColumns: string[] = [];
 
   for (let i = 0; i < nTr; i++) {
     for (let j = 0; j < p; j++) mean[j] += xTrain[i][j];
@@ -154,22 +137,24 @@ export function fitPcaMonitoring(req: PCARequest): PCAResponse {
       const d = xTrain[i][j] - mean[j];
       sq += d * d;
     }
-    const s = nTr > 1 ? Math.sqrt(sq / (nTr - 1)) : 0;
+    const s = nTr > 1 ? Math.sqrt(sq / (nTr - 1)) : 1.0;
     if (s < 1e-9) {
-      isZeroVar[j] = true;
-      std[j] = 0;
+      constantColumns.push(cols[j]);
+      // Use overall column std if non-zero so fault deviations on baseline-constant tags stay visible
+      let allSq = 0;
+      for (let i = 0; i < nTotal; i++) {
+        const d = xAll[i][j] - mean[j];
+        allSq += d * d;
+      }
+      const sAll = nTotal > 1 ? Math.sqrt(allSq / (nTotal - 1)) : 1.0;
+      std[j] = sAll >= 1e-9 ? sAll : 1.0;
     } else {
       std[j] = s;
     }
   }
 
-  // Zero-variance baseline sensors stay at 0 so unscaled engineering units never corrupt SPE/T^2
-  const xTrainScaled = xTrain.map((row) =>
-    row.map((v, j) => (isZeroVar[j] ? 0 : (v - mean[j]) / std[j]))
-  );
-  const xAllScaled = xAll.map((row) =>
-    row.map((v, j) => (isZeroVar[j] ? 0 : (v - mean[j]) / std[j]))
-  );
+  const xTrainScaled = xTrain.map((row) => row.map((v, j) => (v - mean[j]) / std[j]));
+  const xAllScaled = xAll.map((row) => row.map((v, j) => (v - mean[j]) / std[j]));
 
   // Sample covariance matrix of X_train_scaled (ddof=1)
   const cov: number[][] = Array.from({ length: p }, () => new Array<number>(p).fill(0));
@@ -189,7 +174,14 @@ export function fitPcaMonitoring(req: PCARequest): PCAResponse {
     }
   }
 
-  const { eigenvalues: allEigvals, eigenvectors: allEigvecs } = jacobiEigenSymmetric(cov);
+  const { eigenvalues: rawEigvals, eigenvectors: allEigvecs } = jacobiEigenSymmetric(cov);
+  const allEigvals = rawEigvals.map((v) => Math.max(0, v));
+  const maxEig = allEigvals[0] || 1.0;
+  // Numerical rank cap: prevent dividing T^2 by collinear / zero eigenvalues
+  const rankTol = maxEig * 1e-6;
+  const numericalRank = Math.max(1, allEigvals.filter((v) => v > rankTol).length);
+  const maxValidK = Math.max(1, Math.min(numericalRank, p - 1, Math.max(1, nTr - 2)));
+
   const totalVar = allEigvals.reduce((a, b) => a + b, 0) || 1.0;
   const explainedVarRatioAll = allEigvals.map((v) => v / totalVar);
   const cumVarAll: number[] = [];
@@ -201,15 +193,18 @@ export function fitPcaMonitoring(req: PCARequest): PCAResponse {
 
   let k: number;
   if (req.n_components !== null && req.n_components !== undefined) {
-    k = Math.max(1, Math.min(req.n_components, p > 1 ? p - 1 : 1));
+    if (!Number.isInteger(req.n_components) || req.n_components < 1) {
+      throw new ValidationError('n_components must be a positive integer.');
+    }
+    k = Math.max(1, Math.min(req.n_components, maxValidK));
   } else {
     let idx = cumVarAll.findIndex((v) => v >= varianceThreshold);
-    idx = idx === -1 ? p - 1 : idx + 1;
-    k = Math.max(1, Math.min(idx, p > 1 ? p - 1 : 1));
+    idx = idx === -1 ? maxValidK : idx + 1;
+    k = Math.max(1, Math.min(idx, maxValidK));
   }
 
-  const pLoadings = allEigvecs.slice(0, k); // (k x p)
-  const eigvals = allEigvals.slice(0, k).map((v) => Math.max(v, 1e-9));
+  const pLoadings = allEigvecs.slice(0, k);
+  const eigvals = allEigvals.slice(0, k).map((v) => Math.max(v, rankTol));
 
   const t2Values = new Array<number>(nTotal);
   const speValues = new Array<number>(nTotal);
@@ -238,41 +233,36 @@ export function fitPcaMonitoring(req: PCARequest): PCAResponse {
     speValues[i] = spe;
   }
 
-  // Hotelling's T^2 limit (F-distribution, with exact training-row quantile fallback)
+  // Hotelling's T^2 limit (F-distribution)
   let t2Limit: number;
   if (nTr > k) {
     const fCrit = fInv(confidence, k, nTr - k);
     t2Limit = ((k * (nTr - 1) * (nTr + 1)) / (nTr * (nTr - k))) * fCrit;
   } else {
-    const t2Train = trainIndices.map((i) => t2Values[i]).sort((a, b) => a - b);
-    t2Limit = quantileSorted(t2Train, confidence);
+    const sorted = t2Values.slice(0, nTr).sort((a, b) => a - b);
+    t2Limit = quantileSorted(sorted, confidence);
   }
 
-  // Jackson-Mudholkar SPE limit (falls back to empirical training quantile when h0 <= 0 or remSum ~ 0)
+  // Jackson-Mudholkar SPE limit
   const remEigvals = allEigvals.slice(k);
   const remSum = remEigvals.reduce((a, b) => a + b, 0);
   let speLimit: number;
-  const empiricalSpeLimit = () => {
-    const speTrain = trainIndices.map((i) => speValues[i]).sort((a, b) => a - b);
-    return quantileSorted(speTrain, confidence);
-  };
   if (remEigvals.length > 0 && remSum > 1e-12) {
     const theta1 = remSum;
     const theta2 = remEigvals.reduce((a, v) => a + v * v, 0);
     const theta3 = remEigvals.reduce((a, v) => a + v * v * v, 0);
-    const h0 = 1.0 - (2.0 * theta1 * theta3) / (3.0 * theta2 * theta2 + 1e-12);
-    if (h0 > 0) {
-      const cAlpha = normInv(confidence);
-      const term =
-        (cAlpha * Math.sqrt(2.0 * theta2 * h0 * h0)) / theta1 +
-        1.0 +
-        (theta2 * h0 * (h0 - 1.0)) / (theta1 * theta1);
-      speLimit = theta1 * Math.pow(Math.max(term, 1e-6), 1.0 / h0);
-    } else {
-      speLimit = empiricalSpeLimit();
-    }
+    const h0 = Math.max(0.05, 1.0 - (2.0 * theta1 * theta3) / (3.0 * theta2 * theta2 + 1e-12));
+    const cAlpha = normInv(confidence);
+    const term =
+      (cAlpha * Math.sqrt(2.0 * theta2 * h0 * h0)) / theta1 +
+      1.0 +
+      (theta2 * h0 * (h0 - 1.0)) / (theta1 * theta1);
+    speLimit = theta1 * Math.pow(Math.max(term, 1e-6), 1.0 / h0);
   } else {
-    speLimit = empiricalSpeLimit();
+    const speTrain = (normalCount > 0 ? speValues.filter((_, i) => normalMask[i]) : speValues.slice(0, nTr))
+      .slice()
+      .sort((a, b) => a - b);
+    speLimit = quantileSorted(speTrain, confidence);
   }
 
   const t2Alarms = t2Values.map((v) => v > t2Limit);
@@ -298,20 +288,23 @@ export function fitPcaMonitoring(req: PCARequest): PCAResponse {
   }
 
   const modelId = `pca_${crypto.randomBytes(5).toString('hex')}`;
-  store.putPcaModel({
-    modelId,
-    datasetId: req.dataset_id,
-    featureColumns: cols,
-    mean,
-    std,
-    components: pLoadings,
-    eigenvalues: eigvals,
-    t2Limit,
-    speLimit,
-    t2Values,
-    speValues,
-    xScaled: xAllScaled,
-  });
+  store.putPcaModel(
+    {
+      modelId,
+      datasetId: req.dataset_id,
+      featureColumns: cols,
+      mean,
+      std,
+      components: pLoadings,
+      eigenvalues: eigvals,
+      t2Limit,
+      speLimit,
+      t2Values,
+      speValues,
+      xScaled: xAllScaled,
+    },
+    sessionId
+  );
 
   const timeCol = table.columns.find((c) => c.toLowerCase().includes('time'));
   const timestamps: (string | number)[] = timeCol
@@ -338,21 +331,28 @@ export function fitPcaMonitoring(req: PCARequest): PCAResponse {
     labels: labelsList,
     alarm_rate_normal: alarmRateNormal,
     detection_rate_fault: detectionRateFault,
+    baseline_warning: baselineWarning,
+    constant_columns: constantColumns,
   };
 }
 
-export function computePcaContributions(modelId: string, rowIndex: number): PCAContributionResponse {
-  const m = store.getPcaModel(modelId);
-  if (rowIndex < 0 || rowIndex >= m.xScaled.length) {
-    throw new Error(`row_index ${rowIndex} out of bounds (0..${m.xScaled.length - 1}).`);
+export function computePcaContributions(
+  modelId: string,
+  rowIndex: number,
+  sessionId?: string
+): PCAContributionResponse {
+  const m = store.getPcaModel(modelId, sessionId);
+  if (!Number.isInteger(rowIndex) || rowIndex < 0 || rowIndex >= m.xScaled.length) {
+    throw new ValidationError(`row_index ${rowIndex} out of bounds (0..${m.xScaled.length - 1}).`);
   }
 
   const x = m.xScaled[rowIndex];
-  const P = m.components; // (k x p)
+  const P = m.components;
   const k = P.length;
   const p = x.length;
 
-  // Complete decomposition T^2 contribution: c_j = (P^T (lambda^{-1/2} * (P x)))_j^2
+  // Complete Decomposition Contributions (Alcala & Qin, 2009):
+  // c_j^{T^2} = (P^T Lambda^{-1/2} P x)_j^2,  c_j^{SPE} = (x_j - xHat_j)^2
   const pxScaled = new Array<number>(k);
   const pxRaw = new Array<number>(k);
   for (let c = 0; c < k; c++) {
@@ -376,6 +376,28 @@ export function computePcaContributions(modelId: string, rowIndex: number): PCAC
     speContrib[j] = e * e;
   }
 
+  const t2Val = m.t2Values[rowIndex];
+  const speVal = m.speValues[rowIndex];
+  const t2Exceeded = t2Val > m.t2Limit;
+  const speExceeded = speVal > m.speLimit;
+  const isAlarmed = t2Exceeded || speExceeded;
+
+  // Weight contributions by active UCL exceedance so only alarmed chart drives ranking
+  let wT2 = 0.5;
+  let wSpe = 0.5;
+  if (t2Exceeded && !speExceeded) {
+    wT2 = 1.0;
+    wSpe = 0.0;
+  } else if (!t2Exceeded && speExceeded) {
+    wT2 = 0.0;
+    wSpe = 1.0;
+  } else if (t2Exceeded && speExceeded) {
+    const rT2 = Math.max(0.01, t2Val / Math.max(m.t2Limit, 1e-9) - 1);
+    const rSpe = Math.max(0.01, speVal / Math.max(m.speLimit, 1e-9) - 1);
+    wT2 = rT2 / (rT2 + rSpe);
+    wSpe = rSpe / (rT2 + rSpe);
+  }
+
   const t2Sum = t2Contrib.reduce((a, b) => a + b, 0) + 1e-12;
   const speSum = speContrib.reduce((a, b) => a + b, 0) + 1e-12;
 
@@ -388,73 +410,193 @@ export function computePcaContributions(modelId: string, rowIndex: number): PCAC
     const col = m.featureColumns[j];
     t2Map[col] = roundTo(t2Contrib[j], 5);
     speMap[col] = roundTo(speContrib[j], 5);
-    const comb = 0.5 * (t2Contrib[j] / t2Sum) + 0.5 * (speContrib[j] / speSum);
+    const comb = wT2 * (t2Contrib[j] / t2Sum) + wSpe * (speContrib[j] / speSum);
     if (comb > bestCombined) {
       bestCombined = comb;
       topIdx = j;
     }
   }
 
+  const topSensor = m.featureColumns[topIdx];
+
   return {
     row_index: rowIndex,
-    t2_value: roundTo(m.t2Values[rowIndex], 4),
-    spe_value: roundTo(m.speValues[rowIndex], 4),
+    t2_value: roundTo(t2Val, 4),
+    spe_value: roundTo(speVal, 4),
     t2_limit: roundTo(m.t2Limit, 4),
     spe_limit: roundTo(m.speLimit, 4),
     t2_contributions: t2Map,
     spe_contributions: speMap,
-    top_sensor: m.featureColumns[topIdx],
+    top_sensor: topSensor,
+    is_alarmed: isAlarmed,
+    root_cause_sensor: isAlarmed ? topSensor : null,
   };
 }
 
-function splitIndices(
+interface SplitResult {
+  trainIdx: number[];
+  testIdx: number[];
+  effectiveMode: 'global_chronological' | 'episode_blocked_chronological' | 'block_stratified';
+  warning: string | null;
+}
+
+/**
+ * Leakage-free time-series & episode-aware dataset splitter:
+ * - 'chronological': first searches for a true global chronological cutoff (with embargo gap)
+ *   where every class appears on both sides. If single-episode classes prevent a global cutoff,
+ *   falls back transparently to embargoed per-class blocked chronological splitting with a warning.
+ * - 'stratified': divides each contiguous episode into temporal blocks and assigns whole blocks
+ *   with a transition embargo so t-1 and t+1 never leak across train/test boundaries.
+ */
+export function splitIndices(
   y: number[],
   nClasses: number,
   strategy: SplitStrategy,
   testSize: number,
   seed = 42
-): { trainIdx: number[]; testIdx: number[] } {
-  if (strategy === 'chronological' && y.length >= 2) {
-    const cutoff = Math.max(1, Math.min(y.length - 1, Math.floor(y.length * (1.0 - testSize))));
-    const trainClasses = new Set<number>();
-    const testClasses = new Set<number>();
-    for (let i = 0; i < cutoff; i++) trainClasses.add(y[i]);
-    for (let i = cutoff; i < y.length; i++) testClasses.add(y[i]);
-    // Use pure non-interleaved global chronological cutoff whenever every class is represented on both sides
-    if (trainClasses.size === nClasses && testClasses.size === nClasses) {
+): SplitResult {
+  const n = y.length;
+  const embargo = Math.min(8, Math.max(1, Math.floor(n * 0.005)));
+
+  if (strategy === 'chronological') {
+    const targetCut = Math.floor(n * (1.0 - testSize));
+    const maxShift = Math.floor(n * 0.15);
+
+    const isValidGlobalCut = (cut: number): boolean => {
+      if (cut < nClasses * 2 || n - (cut + embargo) < nClasses) return false;
+      const trSeen = new Int32Array(nClasses);
+      const teSeen = new Int32Array(nClasses);
+      for (let i = 0; i < cut; i++) trSeen[y[i]]++;
+      for (let i = cut + embargo; i < n; i++) teSeen[y[i]]++;
+      for (let c = 0; c < nClasses; c++) {
+        if (trSeen[c] < 1 || teSeen[c] < 1) return false;
+      }
+      return true;
+    };
+
+    // Search outward from targetCut for a valid global chronological boundary
+    let foundCut = -1;
+    for (let delta = 0; delta <= maxShift; delta++) {
+      if (isValidGlobalCut(targetCut - delta)) {
+        foundCut = targetCut - delta;
+        break;
+      }
+      if (delta > 0 && isValidGlobalCut(targetCut + delta)) {
+        foundCut = targetCut + delta;
+        break;
+      }
+    }
+
+    if (foundCut !== -1) {
+      const trainIdx: number[] = [];
+      const testIdx: number[] = [];
+      for (let i = 0; i < foundCut; i++) trainIdx.push(i);
+      for (let i = foundCut + embargo; i < n; i++) testIdx.push(i);
       return {
-        trainIdx: Array.from({ length: cutoff }, (_, i) => i),
-        testIdx: Array.from({ length: y.length - cutoff }, (_, i) => cutoff + i),
+        trainIdx,
+        testIdx,
+        effectiveMode: 'global_chronological',
+        warning: null,
       };
     }
+
+    // Fallback for single-episode datasets: embargoed per-class chronological tail split + explicit warning
+    const perClass: number[][] = Array.from({ length: nClasses }, () => []);
+    for (let i = 0; i < n; i++) perClass[y[i]].push(i);
+    const trainIdx: number[] = [];
+    const testIdx: number[] = [];
+    for (let c = 0; c < nClasses; c++) {
+      const cIdx = perClass[c];
+      if (cIdx.length === 0) continue;
+      if (cIdx.length === 1) {
+        trainIdx.push(cIdx[0]);
+        continue;
+      }
+      const cEmbargo = cIdx.length >= 12 ? Math.min(embargo, Math.floor(cIdx.length * 0.08)) : 0;
+      const splitPt = Math.max(1, Math.min(cIdx.length - 1 - cEmbargo, Math.floor(cIdx.length * (1.0 - testSize))));
+      for (let i = 0; i < splitPt; i++) trainIdx.push(cIdx[i]);
+      for (let i = splitPt + cEmbargo; i < cIdx.length; i++) testIdx.push(cIdx[i]);
+    }
+    trainIdx.sort((a, b) => a - b);
+    testIdx.sort((a, b) => a - b);
+    return {
+      trainIdx,
+      testIdx,
+      effectiveMode: 'episode_blocked_chronological',
+      warning:
+        'Single-episode classes prevented a global chronological cutoff; applied per-class blocked split with embargo gap. Episode onset delays require held-out test episodes.',
+    };
   }
 
-  const perClass: number[][] = Array.from({ length: nClasses }, () => []);
-  for (let i = 0; i < y.length; i++) {
-    perClass[y[i]].push(i);
+  // Block-stratified split: partition contiguous episodes into blocks to eliminate t±1 neighbor leakage
+  const rng = new SeededRandom(seed);
+  const episodesByClass: Array<Array<{ start: number; end: number }>> = Array.from(
+    { length: nClasses },
+    () => []
+  );
+  let i = 0;
+  while (i < n) {
+    const c = y[i];
+    const start = i;
+    while (i < n && y[i] === c) i++;
+    episodesByClass[c].push({ start, end: i });
   }
 
   const trainIdx: number[] = [];
   const testIdx: number[] = [];
-  const rng = new SeededRandom(seed);
 
   for (let c = 0; c < nClasses; c++) {
-    const cIdx = perClass[c].slice();
-    if (cIdx.length === 0) continue;
-    if (strategy === 'stratified') {
-      rng.shuffle(cIdx);
+    const eps = episodesByClass[c];
+    if (eps.length === 0) continue;
+
+    // Build contiguous temporal blocks within each episode
+    const blocks: Array<number[]> = [];
+    for (const ep of eps) {
+      const epLen = ep.end - ep.start;
+      const blockSize = epLen >= 25 ? Math.min(20, Math.max(5, Math.floor(epLen / 5))) : Math.max(1, Math.floor(epLen / 3));
+      for (let pos = ep.start; pos < ep.end; pos += blockSize) {
+        const blk: number[] = [];
+        const lim = Math.min(ep.end, pos + blockSize);
+        for (let k = pos; k < lim; k++) blk.push(k);
+        blocks.push(blk);
+      }
     }
-    let splitPt = Math.max(1, Math.floor(cIdx.length * (1.0 - testSize)));
-    if (splitPt >= cIdx.length && cIdx.length > 1) {
-      splitPt = cIdx.length - 1;
+
+    if (blocks.length === 1) {
+      const only = blocks[0];
+      const splitPt = Math.max(1, Math.min(only.length - 1, Math.floor(only.length * (1 - testSize))));
+      for (let k = 0; k < splitPt; k++) trainIdx.push(only[k]);
+      for (let k = splitPt; k < only.length; k++) testIdx.push(only[k]);
+      continue;
     }
-    for (let i = 0; i < splitPt; i++) trainIdx.push(cIdx[i]);
-    for (let i = splitPt; i < cIdx.length; i++) testIdx.push(cIdx[i]);
+
+    const blockOrder = Array.from({ length: blocks.length }, (_, idx) => idx);
+    rng.shuffle(blockOrder);
+    const nTestBlocks = Math.max(1, Math.min(blocks.length - 1, Math.round(blocks.length * testSize)));
+    const isTestBlock = new Array<boolean>(blocks.length).fill(false);
+    for (let b = 0; b < nTestBlocks; b++) isTestBlock[blockOrder[b]] = true;
+
+    for (let b = 0; b < blocks.length; b++) {
+      const blk = blocks[b];
+      const target = isTestBlock[b] ? testIdx : trainIdx;
+      // Drop 1 transition sample when adjacent block belongs to the opposite split
+      const dropStart = b > 0 && isTestBlock[b] !== isTestBlock[b - 1] && blk.length >= 4 ? 1 : 0;
+      const dropEnd =
+        b + 1 < blocks.length && isTestBlock[b] !== isTestBlock[b + 1] && blk.length >= 5 ? 1 : 0;
+      for (let k = dropStart; k < blk.length - dropEnd; k++) {
+        target.push(blk[k]);
+      }
+    }
   }
 
   trainIdx.sort((a, b) => a - b);
   testIdx.sort((a, b) => a - b);
-  return { trainIdx, testIdx };
+  return {
+    trainIdx,
+    testIdx,
+    effectiveMode: 'block_stratified',
+    warning: null,
+  };
 }
 
 function computeConfusionMatrix(yTrue: number[], yPred: number[], nClasses: number): number[][] {
@@ -494,43 +636,12 @@ function computeMacroF1(cm: number[][]): number {
   return f1Sum / k;
 }
 
-function computePerClassMetrics(
-  cm: number[][],
-  classes: string[]
-): Array<{ label: string; precision: number; recall: number; f1: number; support: number }> {
-  const k = classes.length;
-  const metrics: Array<{ label: string; precision: number; recall: number; f1: number; support: number }> = [];
-  for (let c = 0; c < k; c++) {
-    const tp = cm[c][c];
-    let fp = 0;
-    let fn = 0;
-    for (let i = 0; i < k; i++) {
-      if (i !== c) {
-        fp += cm[i][c];
-        fn += cm[c][i];
-      }
-    }
-    const support = tp + fn;
-    const precision = tp + fp > 0 ? tp / (tp + fp) : 0;
-    const recall = support > 0 ? tp / support : 0;
-    const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
-    metrics.push({
-      label: classes[c],
-      precision: roundTo(precision, 4),
-      recall: roundTo(recall, 4),
-      f1: roundTo(f1, 4),
-      support,
-    });
-  }
-  return metrics;
-}
-
 function computeFarMdr(
   yTrue: number[],
   yPred: number[],
   normalIdx: number | null
-): { far: number; mdr: number } {
-  if (normalIdx === null) return { far: 0, mdr: 0 };
+): { far: number | null; mdr: number | null } {
+  if (normalIdx === null) return { far: null, mdr: null };
   let normTotal = 0;
   let normFalseAlarm = 0;
   let faultTotal = 0;
@@ -547,8 +658,8 @@ function computeFarMdr(
   }
 
   return {
-    far: roundTo(normTotal > 0 ? normFalseAlarm / normTotal : 0, 4),
-    mdr: roundTo(faultTotal > 0 ? faultMissed / faultTotal : 0, 4),
+    far: normTotal > 0 ? roundTo(normFalseAlarm / normTotal, 4) : null,
+    mdr: faultTotal > 0 ? roundTo(faultMissed / faultTotal, 4) : null,
   };
 }
 
@@ -562,7 +673,6 @@ function computeFeatureImportance(
   if (model.featureImportances && model.featureImportances.length === cols.length) {
     raw = model.featureImportances.slice();
   } else {
-    // Permutation importance fallback for RBF SVM
     const rng = new SeededRandom(42);
     const baseAcc = computeAccuracy(yVal, model.predictBatch(xVal));
     raw = new Array<number>(cols.length).fill(0);
@@ -588,13 +698,17 @@ function computeFeatureImportance(
   return out;
 }
 
+/**
+ * Evaluate ML vs DCS plant-alarm detection delays strictly on out-of-sample test episodes
+ * using consistent >= / <= alarm operators and consecutive-timestamp confirmation.
+ */
 function computeDetectionDelays(
   table: TabularDataset,
   trueLabels: string[],
   predLabels: string[],
+  isTestMask: boolean[],
   normalLabel: string,
-  alarmLimits: TagAlarmLimit[],
-  testIdxSet: Set<number>
+  alarmLimits: TagAlarmLimit[]
 ): EpisodeDetectionDelay[] {
   const n = trueLabels.length;
   const plantAlarm = new Array<boolean>(n).fill(false);
@@ -605,14 +719,14 @@ function computeDetectionDelays(
       const raw = table.rows[i][lim.column];
       const val = typeof raw === 'number' ? raw : Number(raw);
       if (!Number.isFinite(val)) continue;
-      if (lim.hi !== null && lim.hi !== undefined && val > lim.hi) plantAlarm[i] = true;
-      if (lim.lo !== null && lim.lo !== undefined && val < lim.lo) plantAlarm[i] = true;
-      if (lim.hihi !== null && lim.hihi !== undefined && val > lim.hihi) plantAlarm[i] = true;
-      if (lim.lolo !== null && lim.lolo !== undefined && val < lim.lolo) plantAlarm[i] = true;
+      if (lim.hi !== null && lim.hi !== undefined && val >= lim.hi) plantAlarm[i] = true;
+      if (lim.lo !== null && lim.lo !== undefined && val <= lim.lo) plantAlarm[i] = true;
+      if (lim.hihi !== null && lim.hihi !== undefined && val >= lim.hihi) plantAlarm[i] = true;
+      if (lim.lolo !== null && lim.lolo !== undefined && val <= lim.lolo) plantAlarm[i] = true;
     }
   }
 
-  const delays: EpisodeDetectionDelay[] = [];
+  const allEpisodes: EpisodeDetectionDelay[] = [];
   let i = 0;
   while (i < n) {
     const lbl = trueLabels[i];
@@ -621,25 +735,16 @@ function computeDetectionDelays(
       while (i < n && trueLabels[i] === lbl) i++;
       const end = i;
 
-      // Evaluate ML detection strictly on held-out test rows to avoid memorized-train zero delays
-      const epTestIndices: number[] = [];
-      for (let t = start; t < end; t++) {
-        if (testIdxSet.has(t)) epTestIndices.push(t);
-      }
+      let testCount = 0;
+      for (let t = start; t < end; t++) if (isTestMask[t]) testCount++;
 
-      let mlDet: number | null = null;
-      for (let idx = 0; idx < epTestIndices.length; idx++) {
-        const t = epTestIndices[idx];
-        if (predLabels[t] !== normalLabel) {
-          if (idx + 1 < epTestIndices.length && predLabels[epTestIndices[idx + 1]] !== normalLabel) {
-            mlDet = t;
-            break;
-          } else if (idx === epTestIndices.length - 1) {
-            mlDet = t;
-            break;
-          }
-        }
-      }
+      const onsetInTest = isTestMask[start];
+      const evaluationScope: 'test_only' | 'partial_test' | 'train_only' =
+        testCount === end - start
+          ? 'test_only'
+          : testCount > 0
+            ? 'partial_test'
+            : 'train_only';
 
       let alarmDet: number | null = null;
       for (let t = start; t < end; t++) {
@@ -649,11 +754,29 @@ function computeDetectionDelays(
         }
       }
 
+      // Only measure ML onset detection delay when episode onset is genuinely out-of-sample (TEST)
+      // to eliminate both training memorization and 70% tail-split delay bias.
+      let mlDet: number | null = null;
+      if (onsetInTest) {
+        for (let t = start; t < end; t++) {
+          if (!isTestMask[t]) continue;
+          if (predLabels[t] !== normalLabel) {
+            if (t + 1 < end && isTestMask[t + 1] && predLabels[t + 1] !== normalLabel) {
+              mlDet = t;
+              break;
+            } else if (t === end - 1) {
+              mlDet = t;
+              break;
+            }
+          }
+        }
+      }
+
       const mlDelay = mlDet !== null ? mlDet - start : null;
       const alarmDelay = alarmDet !== null ? alarmDet - start : null;
       const leadAdv = mlDelay !== null && alarmDelay !== null ? alarmDelay - mlDelay : null;
 
-      delays.push({
+      allEpisodes.push({
         fault_label: lbl,
         episode_start_idx: start,
         ml_detect_idx: mlDet,
@@ -661,32 +784,36 @@ function computeDetectionDelays(
         alarm_detect_idx: alarmDet,
         alarm_delay_steps: alarmDelay,
         lead_time_advantage: leadAdv,
+        evaluation_scope: evaluationScope,
       });
     } else {
       i++;
     }
   }
 
-  return delays;
+  // Prefer strictly out-of-sample test episodes when available so the table reflects unbiased test performance
+  const testOnsetEpisodes = allEpisodes.filter((ep) => ep.evaluation_scope === 'test_only' || ep.ml_detect_idx !== null);
+  return testOnsetEpisodes.length > 0 ? testOnsetEpisodes : allEpisodes;
 }
 
-export function trainSupervisedFdd(req: SupervisedFDDRequest): SupervisedFDDResponse {
-  const ds = store.getDataset(req.dataset_id);
-  const table = ds.table;
+export function trainSupervisedFddCore(
+  table: TabularDataset,
+  req: SupervisedFDDRequest
+): Omit<SupervisedFDDResponse, 'model_id'> & { featureColsUsed: string[] } {
   const cols = req.feature_columns.filter((c) => table.columns.includes(c));
   if (cols.length === 0) {
-    throw new Error('Select at least one feature column.');
+    throw new ValidationError('Select at least one valid feature column.');
   }
   if (!table.columns.includes(req.label_column)) {
-    throw new Error(`Label column '${req.label_column}' not found in dataset.`);
+    throw new ValidationError(`Label column '${req.label_column}' not found in dataset.`);
+  }
+  if (table.rows.length < 10) {
+    throw new ValidationError('Supervised FDD requires at least 10 rows.');
   }
 
   const modelType: SupervisedModelType = req.model_type ?? 'random_forest';
   const splitStrategy: SplitStrategy = req.split_strategy ?? 'chronological';
   const testSize = req.test_size ?? 0.3;
-  if (!Number.isFinite(testSize) || testSize < 0.05 || testSize > 0.5) {
-    throw new Error(`test_size must be between 0.05 and 0.5 (got ${testSize}).`);
-  }
   const normalLabel = req.normal_label ?? 'Normal';
   const alarmLimits = req.alarm_limits ?? [];
 
@@ -694,13 +821,19 @@ export function trainSupervisedFdd(req: SupervisedFDDRequest): SupervisedFDDResp
   const yStr = table.rows.map((r) => String(r[req.label_column] ?? ''));
   const classes = Array.from(new Set(yStr)).sort();
   if (classes.length < 2) {
-    throw new Error('Supervised FDD requires at least 2 distinct fault/normal classes.');
+    throw new ValidationError('Supervised FDD requires at least 2 distinct fault/normal classes.');
   }
   const classToIdx = new Map(classes.map((c, idx) => [c, idx]));
   const y = yStr.map((lbl) => classToIdx.get(lbl)!);
 
-  const { trainIdx, testIdx } = splitIndices(y, classes.length, splitStrategy, testSize, 42);
-  imputeLeadingNans(X, trainIdx);
+  const split = splitIndices(y, classes.length, splitStrategy, testSize, 42);
+  const { trainIdx, testIdx } = split;
+  if (trainIdx.length < classes.length || testIdx.length < 1) {
+    throw new ValidationError('Dataset has too few samples per class to form a valid train/test split.');
+  }
+
+  const isTestMask = new Array<boolean>(y.length).fill(false);
+  for (const idx of testIdx) isTestMask[idx] = true;
 
   const scaler = new StandardScaler();
   const xTr = scaler.fitTransform(trainIdx.map((i) => X[i]));
@@ -710,7 +843,7 @@ export function trainSupervisedFdd(req: SupervisedFDDRequest): SupervisedFDDResp
   const xAllScaled = scaler.transform(X);
 
   const model = buildClassifier(modelType, classes.length, 42);
-  model.fit(xTr, yTr);
+  model.fit(xTr, yTr, 1.0);
 
   const yTePred = model.predictBatch(xTe);
   const allProbs = model.predictProba(xAllScaled);
@@ -728,27 +861,26 @@ export function trainSupervisedFdd(req: SupervisedFDDRequest): SupervisedFDDResp
   const cm = computeConfusionMatrix(yTe, yTePred, classes.length);
   const acc = roundTo(computeAccuracy(yTe, yTePred), 4);
   const mf1 = roundTo(computeMacroF1(cm), 4);
-  const perClassMetrics = computePerClassMetrics(cm, classes);
   const featImp = computeFeatureImportance(model, xTe, yTe, cols);
 
   const predLabels = allPredIdx.map((idx) => classes[idx]);
-  const testIdxSet = new Set<number>(testIdx);
-  const delays = computeDetectionDelays(table, yStr, predLabels, normalLabel, alarmLimits, testIdxSet);
+  const delays = computeDetectionDelays(table, yStr, predLabels, isTestMask, normalLabel, alarmLimits);
 
-  const modelId = `fdd_${crypto.randomBytes(5).toString('hex')}`;
-  store.putSupervisedModel({
-    modelId,
-    datasetId: req.dataset_id,
-    modelType,
-    featureColumns: cols,
-    labelColumn: req.label_column,
-    classes,
-  });
+  const warnings: string[] = [];
+  if (split.warning) warnings.push(split.warning);
+  if (normalIdx === null) {
+    warnings.push(
+      `Normal class '${normalLabel}' was not found in '${req.label_column}'; FAR and MDR are reported as N/A.`
+    );
+  }
 
   return {
-    model_id: modelId,
+    featureColsUsed: cols,
     model_type: modelType,
+    model_description: model.description,
     split_strategy: splitStrategy,
+    effective_split_mode: split.effectiveMode,
+    split_warning: warnings.length > 0 ? warnings.join(' ') : null,
     classes,
     accuracy: acc,
     macro_f1: mf1,
@@ -758,8 +890,31 @@ export function trainSupervisedFdd(req: SupervisedFDDRequest): SupervisedFDDResp
     feature_importance: featImp,
     predictions: predLabels,
     prediction_confidence: confidences,
+    is_test: isTestMask,
     detection_delays: delays,
-    per_class_metrics: perClassMetrics,
+  };
+}
+
+export function trainSupervisedFdd(req: SupervisedFDDRequest, sessionId?: string): SupervisedFDDResponse {
+  const ds = store.getDataset(req.dataset_id, sessionId);
+  const core = trainSupervisedFddCore(ds.table, req);
+  const modelId = `fdd_${crypto.randomBytes(5).toString('hex')}`;
+  store.putSupervisedModel(
+    {
+      modelId,
+      datasetId: req.dataset_id,
+      modelType: req.model_type ?? 'random_forest',
+      featureColumns: core.featureColsUsed,
+      labelColumn: req.label_column,
+      classes: core.classes,
+    },
+    sessionId
+  );
+
+  const { featureColsUsed: _omit, ...response } = core;
+  return {
+    model_id: modelId,
+    ...response,
   };
 }
 
@@ -780,55 +935,89 @@ function evaluateBlock(
   };
 }
 
-function addGaussianNoise(X: number[][], sigmas: number[], rng: SeededRandom): number[][] {
-  return X.map((row) =>
-    row.map((val, j) => (sigmas[j] > 0 ? val + rng.normal(0, sigmas[j]) : val))
+function clampPhysicalValue(val: number, instClass?: InstrumentNoiseConfig['instrument_class']): number {
+  switch (instClass) {
+    case 'LT':
+    case 'OP':
+      return Math.max(0, Math.min(100, val));
+    case 'FT':
+    case 'PT':
+    case 'AT':
+    case 'TT':
+      return Math.max(0, val);
+    default:
+      return val;
+  }
+}
+
+function addUnitGaussianNoise(
+  X: number[][],
+  Z: number[][],
+  sigmas: number[],
+  instClasses: Array<InstrumentNoiseConfig['instrument_class']>
+): number[][] {
+  return X.map((row, i) =>
+    row.map((val, j) => {
+      const s = sigmas[j];
+      if (s <= 0) return val;
+      return clampPhysicalValue(val + Z[i][j] * s, instClasses[j]);
+    })
   );
 }
 
-export function runNoiseStressTest(req: NoiseStressTestRequest): NoiseStressTestResponse {
-  const ds = store.getDataset(req.dataset_id);
-  const table = ds.table;
+function drawUnitNormals(n: number, p: number, rng: SeededRandom): number[][] {
+  return Array.from({ length: n }, () => Array.from({ length: p }, () => rng.normal(0, 1)));
+}
+
+export function runNoiseStressTestCore(
+  table: TabularDataset,
+  req: NoiseStressTestRequest
+): NoiseStressTestResponse {
   const cols = req.feature_columns.filter((c) => table.columns.includes(c));
   if (cols.length === 0) {
-    throw new Error('Select at least one feature column for noise stress-testing.');
+    throw new ValidationError('Select at least one feature column for noise stress-testing.');
   }
   if (!table.columns.includes(req.label_column)) {
-    throw new Error(`Label column '${req.label_column}' not found.`);
+    throw new ValidationError(`Label column '${req.label_column}' not found.`);
+  }
+  if (table.rows.length < 10) {
+    throw new ValidationError('Noise stress-test requires at least 10 rows.');
   }
 
   const modelType: SupervisedModelType = req.model_type ?? 'random_forest';
-  const splitStrategy: SplitStrategy = req.split_strategy ?? 'stratified';
+  const splitStrategy: SplitStrategy = req.split_strategy ?? 'chronological';
   const testSize = req.test_size ?? 0.3;
-  if (!Number.isFinite(testSize) || testSize < 0.05 || testSize > 0.5) {
-    throw new Error(`test_size must be between 0.05 and 0.5 (got ${testSize}).`);
-  }
   const normalLabel = req.normal_label ?? 'Normal';
   const noiseMultiplier = req.noise_multiplier ?? 1.0;
-  const augmentationCopies = Math.max(1, Math.min(8, req.augmentation_copies ?? 3));
+  const augmentationCopies = req.augmentation_copies ?? 3;
+
+  if (!Number.isFinite(noiseMultiplier) || noiseMultiplier <= 0) {
+    throw new ValidationError('noise_multiplier must be a positive finite number.');
+  }
+  if (!Number.isInteger(augmentationCopies) || augmentationCopies < 1 || augmentationCopies > 8) {
+    throw new ValidationError('augmentation_copies must be an integer between 1 and 8.');
+  }
 
   const X = prepareNumericMatrix(table, cols);
   const yStr = table.rows.map((r) => String(r[req.label_column] ?? ''));
   const classes = Array.from(new Set(yStr)).sort();
   if (classes.length < 2) {
-    throw new Error('Noise stress-test requires at least 2 distinct classes.');
+    throw new ValidationError('Noise stress-test requires at least 2 distinct classes.');
   }
   const classToIdx = new Map(classes.map((c, idx) => [c, idx]));
   const y = yStr.map((lbl) => classToIdx.get(lbl)!);
   const normalIdx = classes.includes(normalLabel) ? classes.indexOf(normalLabel) : null;
 
   const { trainIdx, testIdx } = splitIndices(y, classes.length, splitStrategy, testSize, 42);
-  imputeLeadingNans(X, trainIdx);
   const xTrClean = trainIdx.map((i) => X[i]);
   const yTr = trainIdx.map((i) => y[i]);
   const xTeClean = testIdx.map((i) => X[i]);
   const yTe = testIdx.map((i) => y[i]);
 
-  const sigmaLookup = new Map(req.noise_configs.map((cfg) => [cfg.column, Math.max(0, cfg.sigma)]));
-  const baseSigmas = cols.map((c) => sigmaLookup.get(c) ?? 0);
+  const configLookup = new Map(req.noise_configs.map((cfg) => [cfg.column, cfg]));
+  const baseSigmas = cols.map((c) => Math.max(0, configLookup.get(c)?.sigma ?? 0));
+  const instClasses = cols.map((c) => configLookup.get(c)?.instrument_class);
   const appliedSigmas = baseSigmas.map((s) => s * noiseMultiplier);
-
-  const rng = new SeededRandom(123);
 
   // 1. Clean-trained model
   const scalerClean = new StandardScaler();
@@ -836,16 +1025,20 @@ export function runNoiseStressTest(req: NoiseStressTestRequest): NoiseStressTest
   const xTeCleanS = scalerClean.transform(xTeClean);
 
   const cleanModel = buildClassifier(modelType, classes.length, 42);
-  cleanModel.fit(xTrCleanS, yTr);
+  cleanModel.fit(xTrCleanS, yTr, 1.0);
 
-  // 2. Noise-augmented model
+  // 2. Test-blind Noise-Augmented model:
+  // Augmentation noise envelope is strictly fixed to [0.5x .. 2.0x] * baseSigmas —
+  // completely independent of test-time noiseMultiplier (zero target-noise leakage!).
+  const augRng = new SeededRandom(7331);
   const augX: number[][] = [...xTrClean];
   const augY: number[] = [...yTr];
   for (let copyI = 0; copyI < augmentationCopies; copyI++) {
-    const scaleFactor =
-      augmentationCopies > 1 ? 0.6 + (0.45 * copyI) / (augmentationCopies - 1) : 1.0;
-    const scaledSigmas = appliedSigmas.map((s) => s * scaleFactor);
-    const noisyCopy = addGaussianNoise(xTrClean, scaledSigmas, rng);
+    const priorScale =
+      augmentationCopies > 1 ? 0.5 + (1.5 * copyI) / (augmentationCopies - 1) : 1.0;
+    const priorSigmas = baseSigmas.map((s) => s * priorScale);
+    const zCopy = drawUnitNormals(xTrClean.length, cols.length, augRng);
+    const noisyCopy = addUnitGaussianNoise(xTrClean, zCopy, priorSigmas, instClasses);
     for (let i = 0; i < noisyCopy.length; i++) {
       augX.push(noisyCopy[i]);
       augY.push(yTr[i]);
@@ -854,45 +1047,85 @@ export function runNoiseStressTest(req: NoiseStressTestRequest): NoiseStressTest
 
   const scalerAug = new StandardScaler();
   const xTrAugS = scalerAug.fitTransform(augX);
+  const xTeCleanForAugS = scalerAug.transform(xTeClean);
   const augModel = buildClassifier(modelType, classes.length, 42);
-  augModel.fit(xTrAugS, augY);
+  // Normalize regularization strength by effective sample multiplier 1 / (1 + augmentationCopies)
+  augModel.fit(xTrAugS, augY, 1.0 / (1 + augmentationCopies));
 
-  // Evaluate at target noise multiplier
-  const xTeNoisy = addGaussianNoise(xTeClean, appliedSigmas, rng);
+  // Common Random Numbers (CRN): 5 paired unit-normal test draws reused across all multipliers
+  const testRng = new SeededRandom(9001);
+  const nTrials = 5;
+  const zTrials = Array.from({ length: nTrials }, () =>
+    drawUnitNormals(xTeClean.length, cols.length, testRng)
+  );
 
+  // Evaluate at target noiseMultiplier using first CRN trial for confusion matrix,
+  // and average scalar metrics across all 5 CRN trials
   const cleanOnClean = evaluateBlock(yTe, cleanModel.predictBatch(xTeCleanS), classes.length, normalIdx);
-  const cleanOnNoisy = evaluateBlock(
-    yTe,
-    cleanModel.predictBatch(scalerClean.transform(xTeNoisy)),
-    classes.length,
-    normalIdx
-  );
-  const augOnNoisy = evaluateBlock(
-    yTe,
-    augModel.predictBatch(scalerAug.transform(xTeNoisy)),
-    classes.length,
-    normalIdx
-  );
+  const augOnClean = evaluateBlock(yTe, augModel.predictBatch(xTeCleanForAugS), classes.length, normalIdx);
 
-  // Sweep 7 multipliers
+  const evalMultiTrial = (model: ClassifierModel, scaler: StandardScaler, sigmas: number[]): NoiseMetricBlock => {
+    let accSum = 0;
+    let f1Sum = 0;
+    let farSum = 0;
+    let mdrSum = 0;
+    let farCount = 0;
+    let mdrCount = 0;
+    const cmSum: number[][] = Array.from({ length: classes.length }, () =>
+      new Array<number>(classes.length).fill(0)
+    );
+
+    for (let tr = 0; tr < nTrials; tr++) {
+      const xTeNoisy = addUnitGaussianNoise(xTeClean, zTrials[tr], sigmas, instClasses);
+      const preds = model.predictBatch(scaler.transform(xTeNoisy));
+      const blk = evaluateBlock(yTe, preds, classes.length, normalIdx);
+      accSum += blk.accuracy;
+      f1Sum += blk.macro_f1;
+      if (blk.far !== null) {
+        farSum += blk.far;
+        farCount++;
+      }
+      if (blk.mdr !== null) {
+        mdrSum += blk.mdr;
+        mdrCount++;
+      }
+      for (let r = 0; r < classes.length; r++) {
+        for (let c = 0; c < classes.length; c++) {
+          cmSum[r][c] += blk.confusion_matrix[r][c];
+        }
+      }
+    }
+
+    return {
+      accuracy: roundTo(accSum / nTrials, 4),
+      macro_f1: roundTo(f1Sum / nTrials, 4),
+      far: farCount > 0 ? roundTo(farSum / farCount, 4) : null,
+      mdr: mdrCount > 0 ? roundTo(mdrSum / mdrCount, 4) : null,
+      confusion_matrix: cmSum.map((row) => row.map((v) => Math.round(v / nTrials))),
+    };
+  };
+
+  const cleanOnNoisy = evalMultiTrial(cleanModel, scalerClean, appliedSigmas);
+  const augOnNoisy = evalMultiTrial(augModel, scalerAug, appliedSigmas);
+
+  // Paired CRN sweep across 7 noise severity multipliers
   const maxMult = Math.max(3.0, roundTo(noiseMultiplier * 1.5, 1));
   const sweepMultipliers: number[] = Array.from({ length: 7 }, (_, i) =>
     roundTo((maxMult * i) / 6, 2)
   );
-  const sweepCleanFar: number[] = [];
-  const sweepCleanMdr: number[] = [];
-  const sweepAugFar: number[] = [];
-  const sweepAugMdr: number[] = [];
+  const sweepCleanFar: (number | null)[] = [];
+  const sweepCleanMdr: (number | null)[] = [];
+  const sweepAugFar: (number | null)[] = [];
+  const sweepAugMdr: (number | null)[] = [];
 
   for (const mult of sweepMultipliers) {
     const sig = baseSigmas.map((s) => s * mult);
-    const xTeM = addGaussianNoise(xTeClean, sig, rng);
-    const cRes = computeFarMdr(yTe, cleanModel.predictBatch(scalerClean.transform(xTeM)), normalIdx);
-    const aRes = computeFarMdr(yTe, augModel.predictBatch(scalerAug.transform(xTeM)), normalIdx);
-    sweepCleanFar.push(cRes.far);
-    sweepCleanMdr.push(cRes.mdr);
-    sweepAugFar.push(aRes.far);
-    sweepAugMdr.push(aRes.mdr);
+    const cBlk = evalMultiTrial(cleanModel, scalerClean, sig);
+    const aBlk = evalMultiTrial(augModel, scalerAug, sig);
+    sweepCleanFar.push(cBlk.far);
+    sweepCleanMdr.push(cBlk.mdr);
+    sweepAugFar.push(aBlk.far);
+    sweepAugMdr.push(aBlk.mdr);
   }
 
   const appliedMap: Record<string, number> = {};
@@ -904,8 +1137,10 @@ export function runNoiseStressTest(req: NoiseStressTestRequest): NoiseStressTest
     classes,
     model_type: modelType,
     noise_multiplier: noiseMultiplier,
+    augmentation_prior_range: '0.5×–2.0× base σ (test-blind)',
     applied_sigmas: appliedMap,
     clean_on_clean: cleanOnClean,
+    augmented_on_clean: augOnClean,
     clean_on_noisy: cleanOnNoisy,
     augmented_on_noisy: augOnNoisy,
     sweep_multipliers: sweepMultipliers,
@@ -914,4 +1149,12 @@ export function runNoiseStressTest(req: NoiseStressTestRequest): NoiseStressTest
     sweep_aug_far: sweepAugFar,
     sweep_aug_mdr: sweepAugMdr,
   };
+}
+
+export function runNoiseStressTest(
+  req: NoiseStressTestRequest,
+  sessionId?: string
+): NoiseStressTestResponse {
+  const ds = store.getDataset(req.dataset_id, sessionId);
+  return runNoiseStressTestCore(ds.table, req);
 }

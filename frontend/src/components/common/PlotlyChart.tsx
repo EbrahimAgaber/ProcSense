@@ -10,9 +10,6 @@ interface PlotlyChartProps {
   onPointClick?: (pointIndex: number, curveNumber: number, xVal: unknown, yVal: unknown) => void;
 }
 
-const EMPTY_LAYOUT: Record<string, unknown> = {};
-const EMPTY_CONFIG: Record<string, unknown> = {};
-
 const DEFAULT_AXIS_STYLE = {
   gridcolor: '#E2E8F0',
   zerolinecolor: '#CBD5E1',
@@ -23,8 +20,8 @@ const DEFAULT_AXIS_STYLE = {
 
 export const PlotlyChart: React.FC<PlotlyChartProps> = ({
   data,
-  layout = EMPTY_LAYOUT,
-  config = EMPTY_CONFIG,
+  layout = {},
+  config = {},
   className = '',
   height = 300,
   onPointClick,
@@ -33,23 +30,28 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
   const onClickRef = useRef(onPointClick);
   onClickRef.current = onPointClick;
 
+  // Mount-only ResizeObserver & unmount Plotly.purge
   useEffect(() => {
-    return () => {
-      const el = containerRef.current;
-      if (el) {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const plotlyEl = el as any;
-        if (plotlyEl.removeAllListeners) {
-          plotlyEl.removeAllListeners('plotly_click');
-        }
-        Plotly.purge(el);
+    const el = containerRef.current;
+    if (!el) return;
+
+    const ro = new ResizeObserver(() => {
+      if (containerRef.current && (containerRef.current as unknown as { data?: unknown }).data) {
+        Plotly.Plots.resize(containerRef.current);
       }
+    });
+    ro.observe(el);
+
+    return () => {
+      ro.disconnect();
+      Plotly.purge(el);
     };
   }, []);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    let cancelled = false;
 
     const layoutXAxis = (layout.xaxis as Record<string, unknown> | undefined) ?? {};
     const layoutYAxis = (layout.yaxis as Record<string, unknown> | undefined) ?? {};
@@ -59,6 +61,7 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
     const mergedLayout: Record<string, unknown> = {
       paper_bgcolor: '#FFFFFF',
       plot_bgcolor: '#FAFBFD',
+      uirevision: 'keep',
       font: {
         color: '#334155',
         family: '"Plus Jakarta Sans", system-ui, -apple-system, sans-serif',
@@ -91,8 +94,6 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
       ...config,
     };
 
-    Promise.resolve(Plotly.react(el, data, mergedLayout, mergedConfig)).catch(() => {});
-
     const handleClick = (evt: {
       points?: Array<{ pointIndex: number; curveNumber: number; x: unknown; y: unknown }>;
     }) => {
@@ -102,27 +103,25 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
       }
     };
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const plotlyEl = el as any;
-    if (plotlyEl.removeAllListeners) {
-      plotlyEl.removeAllListeners('plotly_click');
-    }
-    if (plotlyEl.on) {
-      plotlyEl.on('plotly_click', handleClick);
-    }
-
-    const ro = new ResizeObserver(() => {
-      if (containerRef.current) {
-        Plotly.Plots.resize(containerRef.current);
-      }
-    });
-    ro.observe(el);
+    // Await Plotly.react so plotly_click listeners attach reliably after initial plot creation
+    Promise.resolve(Plotly.react(el, data, mergedLayout, mergedConfig))
+      .then(() => {
+        if (cancelled) return;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const plotlyEl = el as any;
+        if (plotlyEl.removeAllListeners) {
+          plotlyEl.removeAllListeners('plotly_click');
+        }
+        if (plotlyEl.on) {
+          plotlyEl.on('plotly_click', handleClick);
+        }
+      })
+      .catch(() => {
+        // Ignore aborted render on rapid unmount
+      });
 
     return () => {
-      ro.disconnect();
-      if (plotlyEl.removeAllListeners) {
-        plotlyEl.removeAllListeners('plotly_click');
-      }
+      cancelled = true;
     };
   }, [data, layout, config, height]);
 

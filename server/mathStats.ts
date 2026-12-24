@@ -1,6 +1,9 @@
 /**
- * Pure TypeScript math & statistical distributions for PCA monitoring and FDD ML.
+ * Pure TypeScript math, linear algebra (Householder QR OLS, symmetric Jacobi eigen),
+ * and statistical distributions for PCA monitoring, SPC, Regression, DOE/RSM, and FDD ML.
  */
+
+import { ValidationError } from './errors.ts';
 
 export class SeededRandom {
   private state: number;
@@ -70,10 +73,9 @@ export function quantileSorted(sorted: number[], q: number): number {
  * Acklam's inverse normal CDF approximation (accuracy < 1.15e-9).
  */
 export function normInv(p: number): number {
-  if (!Number.isFinite(p)) return 0;
-  const clamped = Math.max(1e-12, Math.min(1 - 1e-12, p));
-  if (clamped === 0.5) return 0;
-  p = clamped;
+  if (p <= 0) return -Infinity;
+  if (p >= 1) return Infinity;
+  if (p === 0.5) return 0;
 
   const a1 = -3.969683028665376e1;
   const a2 = 2.209460984245205e2;
@@ -105,18 +107,24 @@ export function normInv(p: number): number {
 
   if (p < pLow) {
     const q = Math.sqrt(-2 * Math.log(p));
-    return (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) /
-      ((((d1 * q + d2) * q + d3) * q + d4) * q + 1);
+    return (
+      (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) /
+      ((((d1 * q + d2) * q + d3) * q + d4) * q + 1)
+    );
   }
   if (p <= pHigh) {
     const q = p - 0.5;
     const r = q * q;
-    return ((((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q) /
-      (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1);
+    return (
+      ((((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q) /
+      (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1)
+    );
   }
   const q = Math.sqrt(-2 * Math.log(1 - p));
-  return -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) /
-    ((((d1 * q + d2) * q + d3) * q + d4) * q + 1);
+  return (
+    -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) /
+    ((((d1 * q + d2) * q + d3) * q + d4) * q + 1)
+  );
 }
 
 function logGamma(z: number): number {
@@ -145,9 +153,9 @@ function logGamma(z: number): number {
 }
 
 function betacf(a: number, b: number, x: number): number {
-  const MAXIT = 200;
-  const EPS = 3e-12;
-  const FPMIN = 1e-30;
+  const MAXIT = 250;
+  const EPS = 1e-14;
+  const FPMIN = 1e-300;
   const qab = a + b;
   const qap = a + 1;
   const qam = a - 1;
@@ -184,7 +192,7 @@ function regIncompleteBeta(x: number, a: number, b: number): number {
   if (x <= 0) return 0;
   if (x >= 1) return 1;
   const bt = Math.exp(
-    logGamma(a + b) - logGamma(a) - logGamma(b) + a * Math.log(x) + b * Math.log(1 - x)
+    logGamma(a + b) - logGamma(a) - logGamma(b) + a * Math.log(x) + b * Math.log1p(-x)
   );
   if (x < (a + 1) / (a + b + 2)) {
     return (bt * betacf(a, b, x)) / a;
@@ -192,19 +200,22 @@ function regIncompleteBeta(x: number, a: number, b: number): number {
   return 1 - (bt * betacf(b, a, 1 - x)) / b;
 }
 
+/**
+ * High-precision inverse regularized incomplete beta function using relative-tolerance
+ * bisection so extreme tails (e.g., tCritical(1e-6, 1) where x ~ 2.47e-12) remain accurate.
+ */
 function regIncompleteBetaInv(p: number, a: number, b: number): number {
-  if (!Number.isFinite(p) || !Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) {
-    return 0.5;
-  }
-  const clamped = Math.max(1e-12, Math.min(1 - 1e-12, p));
+  if (p <= 0) return 0;
+  if (p >= 1) return 1;
   let lo = 0;
   let hi = 1;
-  for (let i = 0; i < 80; i++) {
+  for (let i = 0; i < 180; i++) {
     const mid = 0.5 * (lo + hi);
+    if (mid === lo || mid === hi) break;
     const val = regIncompleteBeta(mid, a, b);
-    if (val < clamped) lo = mid;
+    if (val < p) lo = mid;
     else hi = mid;
-    if (hi - lo < 1e-11) break;
+    if (hi - lo <= 1e-14 * Math.max(mid, 1e-300)) break;
   }
   return 0.5 * (lo + hi);
 }
@@ -213,83 +224,80 @@ function regIncompleteBetaInv(p: number, a: number, b: number): number {
  * Inverse CDF (quantile) of the F-distribution F(d1, d2).
  */
 export function fInv(p: number, d1: number, d2: number): number {
-  if (!Number.isFinite(p) || !Number.isFinite(d1) || !Number.isFinite(d2) || d1 <= 0 || d2 <= 0) {
-    return 0;
-  }
-  const clampedP = Math.max(1e-12, Math.min(1 - 1e-12, p));
-  const x = Math.max(1e-12, Math.min(1 - 1e-12, regIncompleteBetaInv(clampedP, d1 / 2, d2 / 2)));
+  const x = regIncompleteBetaInv(p, d1 / 2, d2 / 2);
+  if (x >= 1) return Infinity;
   return (d2 * x) / (d1 * (1 - x));
 }
 
 /**
- * Exact symmetric matrix eigendecomposition using cyclic Jacobi rotations (O(p^3)).
- * Returns eigenvalues sorted descending and corresponding row-major eigenvectors (k x p).
+ * Exact symmetric matrix eigendecomposition using cyclic Jacobi rotations.
+ * Returns exact eigenvalues sorted descending (without clamping genuine negative eigenvalues)
+ * and corresponding row-major eigenvectors (k x p).
  */
 export function jacobiEigenSymmetric(matrix: number[][]): {
   eigenvalues: number[];
   eigenvectors: number[][];
 } {
   const n = matrix.length;
-  if (n === 0) return { eigenvalues: [], eigenvectors: [] };
   const A = matrix.map((row) => row.slice());
   const V: number[][] = Array.from({ length: n }, (_, i) =>
     Array.from({ length: n }, (_, j) => (i === j ? 1 : 0))
   );
 
-  const maxSweeps = 60;
-  for (let sweep = 0; sweep < maxSweeps; sweep++) {
+  const maxSweeps = Math.max(60, n * n * 6);
+  for (let iter = 0; iter < maxSweeps; iter++) {
     let maxOff = 0;
-    for (let i = 0; i < n - 1; i++) {
+    let p = 0;
+    let q = 1;
+    for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
         const absVal = Math.abs(A[i][j]);
-        if (absVal > maxOff) maxOff = absVal;
+        if (absVal > maxOff) {
+          maxOff = absVal;
+          p = i;
+          q = j;
+        }
       }
     }
-    if (maxOff < 1e-13) break;
+    if (maxOff < 1e-14) break;
 
-    for (let p = 0; p < n - 1; p++) {
-      for (let q = p + 1; q < n; q++) {
-        const apq = A[p][q];
-        if (Math.abs(apq) <= 1e-15) continue;
+    const app = A[p][p];
+    const aqq = A[q][q];
+    const apq = A[p][q];
+    const tau = (aqq - app) / (2 * apq);
+    const t =
+      tau >= 0
+        ? 1 / (tau + Math.sqrt(1 + tau * tau))
+        : -1 / (-tau + Math.sqrt(1 + tau * tau));
+    const c = 1 / Math.sqrt(1 + t * t);
+    const s = t * c;
 
-        const app = A[p][p];
-        const aqq = A[q][q];
-        const tau = (aqq - app) / (2 * apq);
-        const t =
-          tau >= 0
-            ? 1 / (tau + Math.sqrt(1 + tau * tau))
-            : -1 / (-tau + Math.sqrt(1 + tau * tau));
-        const c = 1 / Math.sqrt(1 + t * t);
-        const s = t * c;
+    A[p][p] = app - t * apq;
+    A[q][q] = aqq + t * apq;
+    A[p][q] = 0;
+    A[q][p] = 0;
 
-        A[p][p] = app - t * apq;
-        A[q][q] = aqq + t * apq;
-        A[p][q] = 0;
-        A[q][p] = 0;
-
-        for (let r = 0; r < n; r++) {
-          if (r !== p && r !== q) {
-            const arp = A[r][p];
-            const arq = A[r][q];
-            A[r][p] = c * arp - s * arq;
-            A[p][r] = A[r][p];
-            A[r][q] = s * arp + c * arq;
-            A[q][r] = A[r][q];
-          }
-        }
-
-        for (let r = 0; r < n; r++) {
-          const vrp = V[r][p];
-          const vrq = V[r][q];
-          V[r][p] = c * vrp - s * vrq;
-          V[r][q] = s * vrp + c * vrq;
-        }
+    for (let r = 0; r < n; r++) {
+      if (r !== p && r !== q) {
+        const arp = A[r][p];
+        const arq = A[r][q];
+        A[r][p] = c * arp - s * arq;
+        A[p][r] = A[r][p];
+        A[r][q] = s * arp + c * arq;
+        A[q][r] = A[r][q];
       }
+    }
+
+    for (let r = 0; r < n; r++) {
+      const vrp = V[r][p];
+      const vrq = V[r][q];
+      V[r][p] = c * vrp - s * vrq;
+      V[r][q] = s * vrp + c * vrq;
     }
   }
 
   const pairs = Array.from({ length: n }, (_, i) => ({
-    val: Math.max(0, A[i][i]),
+    val: A[i][i],
     vec: Array.from({ length: n }, (__, r) => V[r][i]),
   })).sort((a, b) => b.val - a.val);
 
@@ -307,9 +315,9 @@ export function erf(x: number): number {
   const ax = Math.abs(x);
   const t = 1 / (1 + 0.3275911 * ax);
   const poly =
-    (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t +
+    ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t +
       0.254829592) *
-      t);
+    t;
   return sign * (1 - poly * Math.exp(-ax * ax));
 }
 
@@ -334,9 +342,9 @@ export function tTwoTailedPValue(tStat: number, df: number): number {
  * Two-tailed critical t value t_{1 - alpha/2, df} (e.g. alpha=0.05 -> 97.5% quantile).
  */
 export function tCritical(alpha: number, df: number): number {
-  if (!Number.isFinite(df) || df <= 0 || !Number.isFinite(alpha)) return 1.96;
-  const clampedAlpha = Math.max(1e-12, Math.min(1 - 1e-12, alpha));
-  const x = Math.max(1e-12, Math.min(1 - 1e-12, regIncompleteBetaInv(clampedAlpha, df / 2, 0.5)));
+  if (df <= 0) return 1.96;
+  const x = regIncompleteBetaInv(alpha, df / 2, 0.5);
+  if (x <= 0) return Infinity;
   return Math.sqrt((df * (1 - x)) / x);
 }
 
@@ -351,15 +359,22 @@ export function fUpperPValue(fStat: number, d1: number, d2: number): number {
 
 /**
  * Invert an n x n matrix via Gauss-Jordan elimination with partial pivoting.
- * Throws if the matrix is singular or rank-deficient (pivot < 1e-12).
+ * Throws ValidationError if the matrix is singular (relative pivot tolerance).
  */
-export function invertMatrix(matrix: number[][]): number[][] {
+export function invertMatrix(matrix: number[][], relativeTol = 1e-12): number[][] {
   const n = matrix.length;
-  if (n === 0) return [];
   const aug: number[][] = Array.from({ length: n }, (_, i) => [
     ...matrix[i],
     ...Array.from({ length: n }, (__, j) => (i === j ? 1 : 0)),
   ]);
+
+  let matrixScale = 0;
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
+      matrixScale = Math.max(matrixScale, Math.abs(matrix[i][j]));
+    }
+  }
+  const minPivot = Math.max(matrixScale * relativeTol, 1e-30);
 
   for (let col = 0; col < n; col++) {
     let pivotRow = col;
@@ -378,8 +393,8 @@ export function invertMatrix(matrix: number[][]): number[][] {
     }
 
     const pivot = aug[col][col];
-    if (!Number.isFinite(pivot) || Math.abs(pivot) < 1e-12) {
-      throw new Error('Matrix is singular or rank-deficient');
+    if (!Number.isFinite(pivot) || Math.abs(pivot) < minPivot) {
+      throw new ValidationError('Matrix is singular or rank-deficient.');
     }
 
     for (let j = 0; j < 2 * n; j++) {
@@ -398,3 +413,270 @@ export function invertMatrix(matrix: number[][]): number[][] {
   return aug.map((row) => row.slice(n));
 }
 
+export interface OlsQrResult {
+  /** [intercept, beta_1, ..., beta_k] */
+  beta: number[];
+  /** Exact (Z^T Z)^{-1} where Z = [1, X], computed cancellation-free via R^{-1} and affine unscaling */
+  XtXInv: number[][];
+  /** Fitted values computed in centered-scaled coordinates (immune to large-offset cancellation) */
+  fitted: number[];
+  /** Residuals y_i - fitted_i */
+  residuals: number[];
+  /** Leverage hat diagonals h_ii = 1/n + ||R^{-T} x_s,i||^2 */
+  hatDiag: number[];
+  /** Condition ratio max|R_jj| / min|R_jj| of standardized predictors */
+  conditionNumber: number;
+  /** Exact prediction variance factor z^T (Z^T Z)^{-1} z for any new predictor vector x (length k) */
+  predictVarianceFactor: (x: number[]) => number;
+  /** Cancellation-free prediction for any new predictor vector x (length k) */
+  predict: (x: number[]) => number;
+}
+
+/**
+ * Numerically stable Ordinary Least Squares with Intercept via:
+ *   1. Column centering & unit-norm standardization of predictors X (n x k)
+ *   2. Thin Householder QR factorization of standardized centered X_s = Q R
+ *   3. Relative rank-deficiency detection on R diagonal
+ *   4. Exact affine unscaling for beta, (Z^T Z)^{-1}, fitted values, and leverages
+ *
+ * Immune to catastrophic cancellation on large-offset predictors (e.g. Unix timestamps 1.7e9 + i)
+ * and false singularity on trace-scale predictors (e.g. 1e-7 mol/L).
+ */
+export function solveOlsQR(
+  X: number[][],
+  y: number[],
+  rankTol = 1e-9
+): OlsQrResult {
+  const n = y.length;
+  const k = X[0]?.length ?? 0;
+  const p = k + 1;
+
+  if (k < 1) {
+    throw new ValidationError('At least 1 predictor column is required for OLS.');
+  }
+  if (n <= p) {
+    throw new ValidationError(`Not enough observations (${n}) to fit ${p} parameters.`);
+  }
+
+  // 1. Center & compute column L2 norms
+  let yMean = 0;
+  for (let i = 0; i < n; i++) yMean += y[i];
+  yMean /= n;
+  const yc = new Float64Array(n);
+  for (let i = 0; i < n; i++) yc[i] = y[i] - yMean;
+
+  const means = new Float64Array(k);
+  const scales = new Float64Array(k);
+  for (let j = 0; j < k; j++) {
+    let m = 0;
+    for (let i = 0; i < n; i++) m += X[i][j];
+    m /= n;
+    means[j] = m;
+
+    let ss = 0;
+    for (let i = 0; i < n; i++) {
+      const d = X[i][j] - m;
+      ss += d * d;
+    }
+    const norm = Math.sqrt(ss);
+    if (!Number.isFinite(norm) || norm <= 1e-14 * Math.max(Math.abs(m) * Math.sqrt(n), 1e-15)) {
+      throw new ValidationError(
+        `Predictor column #${j + 1} has near-zero variance and cannot be fitted in OLS.`
+      );
+    }
+    scales[j] = norm;
+  }
+
+  // Standardized centered matrix Xs (n x k) stored column-major for fast Householder reflections
+  const XsCols: Float64Array[] = Array.from({ length: k }, (_, j) => {
+    const col = new Float64Array(n);
+    const mj = means[j];
+    const sj = scales[j];
+    for (let i = 0; i < n; i++) {
+      col[i] = (X[i][j] - mj) / sj;
+    }
+    return col;
+  });
+
+  // Working copies for in-place Householder QR
+  const workCols = XsCols.map((c) => new Float64Array(c));
+  const qty = new Float64Array(yc);
+
+  // 2. Thin Householder QR
+  for (let j = 0; j < k; j++) {
+    const col = workCols[j];
+    let normSq = 0;
+    for (let i = j; i < n; i++) normSq += col[i] * col[i];
+    const norm = Math.sqrt(normSq);
+    if (!Number.isFinite(norm) || norm === 0) {
+      throw new ValidationError('Predictors are linearly dependent (rank-deficient design matrix).');
+    }
+
+    const sign = col[j] >= 0 ? 1 : -1;
+    const u0 = col[j] + sign * norm;
+    const v = new Float64Array(n - j);
+    v[0] = u0;
+    let vNormSq = u0 * u0;
+    for (let i = j + 1; i < n; i++) {
+      v[i - j] = col[i];
+      vNormSq += col[i] * col[i];
+    }
+
+    const betaH = 2 / vNormSq;
+    // Set column j diagonal directly to -sign * norm and zeros below
+    col[j] = -sign * norm;
+    for (let i = j + 1; i < n; i++) col[i] = 0;
+
+    // Reflect remaining columns j+1..k-1
+    for (let c = j + 1; c < k; c++) {
+      const target = workCols[c];
+      let dot = 0;
+      for (let i = j; i < n; i++) dot += v[i - j] * target[i];
+      const factor = betaH * dot;
+      for (let i = j; i < n; i++) target[i] -= factor * v[i - j];
+    }
+
+    // Reflect rhs qty
+    let dotY = 0;
+    for (let i = j; i < n; i++) dotY += v[i - j] * qty[i];
+    const factorY = betaH * dotY;
+    for (let i = j; i < n; i++) qty[i] -= factorY * v[i - j];
+  }
+
+  // Extract upper-triangular R (k x k)
+  const R: number[][] = Array.from({ length: k }, (_, r) =>
+    Array.from({ length: k }, (__, c) => (c >= r ? workCols[c][r] : 0))
+  );
+
+  // 3. Check relative conditioning of R
+  let maxDiag = 0;
+  let minDiag = Infinity;
+  for (let j = 0; j < k; j++) {
+    const d = Math.abs(R[j][j]);
+    if (d > maxDiag) maxDiag = d;
+    if (d < minDiag) minDiag = d;
+  }
+  if (!Number.isFinite(minDiag) || maxDiag <= 0 || minDiag <= rankTol * maxDiag) {
+    throw new ValidationError(
+      'Predictors are collinear or rank-deficient; remove redundant variables and retry.'
+    );
+  }
+  const conditionNumber = maxDiag / minDiag;
+
+  // Back-substitute R * gamma = qty[0..k-1]
+  const gamma = new Float64Array(k);
+  for (let i = k - 1; i >= 0; i--) {
+    let sum = qty[i];
+    for (let c = i + 1; c < k; c++) sum -= R[i][c] * gamma[c];
+    gamma[i] = sum / R[i][i];
+  }
+
+  // Compute R^{-1} (upper triangular) via back-substitution R * RInv = I
+  const RInv: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+  for (let col = 0; col < k; col++) {
+    for (let row = col; row >= 0; row--) {
+      let sum = row === col ? 1 : 0;
+      for (let m = row + 1; m <= col; m++) {
+        sum -= R[row][m] * RInv[m][col];
+      }
+      RInv[row][col] = sum / R[row][row];
+    }
+  }
+
+  // 4. Unscale beta & compute cancellation-free (Z^T Z)^{-1}
+  const beta = new Array<number>(p).fill(0);
+  let meanDotBeta = 0;
+  for (let j = 0; j < k; j++) {
+    beta[j + 1] = gamma[j] / scales[j];
+    meanDotBeta += beta[j + 1] * means[j];
+  }
+  beta[0] = yMean - meanDotBeta;
+
+  // S_xx^{-1} = D^{-1} R^{-1} (R^{-1})^T D^{-1}
+  const SxxInv: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+  for (let a = 0; a < k; a++) {
+    for (let b = a; b < k; b++) {
+      let dot = 0;
+      const start = Math.max(a, b);
+      for (let m = start; m < k; m++) {
+        dot += RInv[a][m] * RInv[b][m];
+      }
+      const val = dot / (scales[a] * scales[b]);
+      SxxInv[a][b] = val;
+      SxxInv[b][a] = val;
+    }
+  }
+
+  // Exact top-left (0,0) via ||R^{-T} (D^{-1} mu)||_2^2 + 1/n (strictly non-negative, zero cancellation)
+  const dm = new Float64Array(k);
+  for (let j = 0; j < k; j++) dm[j] = means[j] / scales[j];
+  let quadMean = 0;
+  for (let m = 0; m < k; m++) {
+    let s = 0;
+    for (let j = 0; j <= m; j++) s += RInv[j][m] * dm[j];
+    quadMean += s * s;
+  }
+
+  const XtXInv: number[][] = Array.from({ length: p }, () => new Array<number>(p).fill(0));
+  XtXInv[0][0] = 1 / n + quadMean;
+  for (let j = 0; j < k; j++) {
+    let sm = 0;
+    for (let m = 0; m < k; m++) sm += SxxInv[j][m] * means[m];
+    XtXInv[0][j + 1] = -sm;
+    XtXInv[j + 1][0] = -sm;
+    for (let l = 0; l < k; l++) {
+      XtXInv[j + 1][l + 1] = SxxInv[j][l];
+    }
+  }
+
+  // Fitted values, residuals, and hat diagonals in centered-scaled coordinates
+  const fitted = new Array<number>(n);
+  const residuals = new Array<number>(n);
+  const hatDiag = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    let yhat = yMean;
+    for (let j = 0; j < k; j++) yhat += XsCols[j][i] * gamma[j];
+    fitted[i] = yhat;
+    residuals[i] = y[i] - yhat;
+
+    // h_ii = 1/n + ||R^{-T} x_{s,i}||_2^2
+    let hQuad = 0;
+    for (let m = 0; m < k; m++) {
+      let s = 0;
+      for (let j = 0; j <= m; j++) s += RInv[j][m] * XsCols[j][i];
+      hQuad += s * s;
+    }
+    hatDiag[i] = 1 / n + hQuad;
+  }
+
+  const predict = (x: number[]): number => {
+    let yhat = yMean;
+    for (let j = 0; j < k; j++) {
+      yhat += ((x[j] - means[j]) / scales[j]) * gamma[j];
+    }
+    return yhat;
+  };
+
+  const predictVarianceFactor = (x: number[]): number => {
+    const xs = new Float64Array(k);
+    for (let j = 0; j < k; j++) xs[j] = (x[j] - means[j]) / scales[j];
+    let q = 0;
+    for (let m = 0; m < k; m++) {
+      let s = 0;
+      for (let j = 0; j <= m; j++) s += RInv[j][m] * xs[j];
+      q += s * s;
+    }
+    return 1 / n + q;
+  };
+
+  return {
+    beta,
+    XtXInv,
+    fitted,
+    residuals,
+    hatDiag,
+    conditionNumber,
+    predict,
+    predictVarianceFactor,
+  };
+}

@@ -21,108 +21,89 @@ import type {
 
 const API_BASE = '/api';
 
-export interface DatasetSummaryItem {
-  dataset_id: string;
-  filename: string;
-  rows: number;
-  cols: number;
+// In-memory session token only (never written to localStorage/sessionStorage)
+let sessionToken: string | null = null;
+let sessionExpiresAt = 0;
+let pendingSessionPromise: Promise<string> | null = null;
+
+async function ensureSession(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && sessionToken && Date.now() < sessionExpiresAt - 60_000) {
+    return sessionToken;
+  }
+  if (!pendingSessionPromise) {
+    pendingSessionPromise = fetch(`${API_BASE}/session`, { method: 'POST' })
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(`Failed to initialize API session (HTTP ${res.status}).`);
+        }
+        const data = (await res.json()) as { token: string; expires_at: number };
+        sessionToken = data.token;
+        sessionExpiresAt = data.expires_at;
+        return data.token;
+      })
+      .finally(() => {
+        pendingSessionPromise = null;
+      });
+  }
+  return pendingSessionPromise;
 }
 
 async function handleResponse<T>(res: Response): Promise<T> {
-  const rawText = await res.text();
-  let parsed: unknown = undefined;
-  if (rawText) {
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      // Non-JSON response body
-    }
-  }
-
   if (!res.ok) {
-    let detail = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ''}`;
-    if (parsed && typeof parsed === 'object') {
-      const errObj = parsed as { detail?: unknown };
-      if (typeof errObj.detail === 'string' && errObj.detail.trim()) {
-        detail = errObj.detail;
-      } else if (errObj.detail !== undefined) {
-        detail = JSON.stringify(errObj.detail);
-      } else {
-        detail = JSON.stringify(parsed);
-      }
-    } else if (rawText.trim()) {
-      detail = `${detail}: ${rawText.trim().slice(0, 300)}`;
+    let detail = `HTTP ${res.status}`;
+    try {
+      const err = await res.json();
+      detail = err.detail || JSON.stringify(err);
+    } catch {
+      detail = await res.text();
     }
     throw new Error(detail);
   }
-
-  if (parsed !== undefined) {
-    return parsed as T;
-  }
-  if (!rawText) {
-    return undefined as T;
-  }
-  throw new Error(`HTTP ${res.status}: Expected JSON response, received: ${rawText.trim().slice(0, 200)}`);
+  return res.json() as Promise<T>;
 }
 
-async function requestJson<T>(
-  url: string,
-  options: {
-    method?: string;
-    body?: unknown;
-    signal?: AbortSignal;
-  } = {}
+async function authFetch<T>(
+  path: string,
+  init: RequestInit = {},
+  retryOn401 = true
 ): Promise<T> {
-  const { method = 'GET', body, signal } = options;
-  const headers: Record<string, string> = {};
-  if (body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-  }
-  const res = await fetch(url, {
-    method,
-    headers: Object.keys(headers).length > 0 ? headers : undefined,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal,
+  const token = await ensureSession();
+  const headers = new Headers(init.headers ?? {});
+  headers.set('Authorization', `Bearer ${token}`);
+
+  const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers,
   });
+
+  if (res.status === 401 && retryOn401) {
+    await ensureSession(true);
+    return authFetch<T>(path, init, false);
+  }
   return handleResponse<T>(res);
 }
 
 export const api = {
   async health(signal?: AbortSignal): Promise<{ status: string; service: string }> {
-    return requestJson(`${API_BASE}/health`, { signal });
+    const res = await fetch(`${API_BASE}/health`, { signal });
+    return handleResponse(res);
   },
 
   async uploadDataset(file: File, signal?: AbortSignal): Promise<DatasetInfo> {
     const form = new FormData();
     form.append('file', file);
-    const res = await fetch(`${API_BASE}/data/upload`, {
+    return authFetch<DatasetInfo>('/data/upload', {
       method: 'POST',
       body: form,
       signal,
     });
-    return handleResponse(res);
   },
 
   async loadSampleCstr(signal?: AbortSignal): Promise<DatasetInfo> {
-    return requestJson(`${API_BASE}/data/load-sample`, { method: 'POST', signal });
-  },
-
-  async listDatasets(signal?: AbortSignal): Promise<{ datasets: DatasetSummaryItem[] }> {
-    return requestJson(`${API_BASE}/data`, { signal });
-  },
-
-  async deleteDataset(
-    datasetId: string,
-    signal?: AbortSignal
-  ): Promise<{ deleted: boolean; dataset_id: string }> {
-    return requestJson(`${API_BASE}/data/${encodeURIComponent(datasetId)}`, {
-      method: 'DELETE',
+    return authFetch<DatasetInfo>('/data/load-sample', {
+      method: 'POST',
       signal,
     });
-  },
-
-  getExportDatasetUrl(datasetId: string, format: 'csv' | 'xlsx' = 'csv'): string {
-    return `${API_BASE}/data/${encodeURIComponent(datasetId)}/export?format=${encodeURIComponent(format)}`;
   },
 
   async getDatasetRows(
@@ -130,9 +111,15 @@ export const api = {
     offset = 0,
     limit = 2000,
     signal?: AbortSignal
-  ): Promise<{ dataset_id: string; total_rows: number; offset: number; limit: number; rows: Record<string, unknown>[] }> {
-    return requestJson(
-      `${API_BASE}/data/${encodeURIComponent(datasetId)}/rows?offset=${offset}&limit=${limit}`,
+  ): Promise<{
+    dataset_id: string;
+    total_rows: number;
+    offset: number;
+    limit: number;
+    rows: Record<string, unknown>[];
+  }> {
+    return authFetch(
+      `/data/${encodeURIComponent(datasetId)}/rows?offset=${offset}&limit=${limit}`,
       { signal }
     );
   },
@@ -143,9 +130,10 @@ export const api = {
     columns?: string[],
     signal?: AbortSignal
   ): Promise<DatasetInfo> {
-    return requestJson(`${API_BASE}/data/clean`, {
+    return authFetch<DatasetInfo>('/data/clean', {
       method: 'POST',
-      body: { dataset_id: datasetId, strategy, columns },
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dataset_id: datasetId, strategy, columns }),
       signal,
     });
   },
@@ -156,16 +144,16 @@ export const api = {
       feature_columns: string[];
       label_column?: string;
       normal_label?: string;
-      baseline_rows?: number;
       n_components?: number | null;
       variance_threshold?: number;
       confidence?: number;
     },
     signal?: AbortSignal
   ): Promise<PCAResult> {
-    return requestJson(`${API_BASE}/fdd/pca`, {
+    return authFetch<PCAResult>('/fdd/pca', {
       method: 'POST',
-      body: payload,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       signal,
     });
   },
@@ -175,9 +163,10 @@ export const api = {
     rowIndex: number,
     signal?: AbortSignal
   ): Promise<PCAContribution> {
-    return requestJson(`${API_BASE}/fdd/pca/contributions`, {
+    return authFetch<PCAContribution>('/fdd/pca/contributions', {
       method: 'POST',
-      body: { model_id: modelId, row_index: rowIndex },
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model_id: modelId, row_index: rowIndex }),
       signal,
     });
   },
@@ -202,9 +191,10 @@ export const api = {
     },
     signal?: AbortSignal
   ): Promise<SupervisedFDDResult> {
-    return requestJson(`${API_BASE}/fdd/supervised/train`, {
+    return authFetch<SupervisedFDDResult>('/fdd/supervised/train', {
       method: 'POST',
-      body: payload,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       signal,
     });
   },
@@ -228,9 +218,10 @@ export const api = {
     },
     signal?: AbortSignal
   ): Promise<NoiseStressTestResult> {
-    return requestJson(`${API_BASE}/fdd/noise-stress-test`, {
+    return authFetch<NoiseStressTestResult>('/fdd/noise-stress-test', {
       method: 'POST',
-      body: payload,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       signal,
     });
   },
@@ -251,9 +242,10 @@ export const api = {
     },
     signal?: AbortSignal
   ): Promise<SPCResult> {
-    return requestJson(`${API_BASE}/stats/spc`, {
+    return authFetch<SPCResult>('/stats/spc', {
       method: 'POST',
-      body: payload,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       signal,
     });
   },
@@ -271,9 +263,10 @@ export const api = {
     },
     signal?: AbortSignal
   ): Promise<CapabilityResult> {
-    return requestJson(`${API_BASE}/stats/capability`, {
+    return authFetch<CapabilityResult>('/stats/capability', {
       method: 'POST',
-      body: payload,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       signal,
     });
   },
@@ -289,9 +282,10 @@ export const api = {
     },
     signal?: AbortSignal
   ): Promise<RegressionResult> {
-    return requestJson(`${API_BASE}/stats/regression`, {
+    return authFetch<RegressionResult>('/stats/regression', {
       method: 'POST',
-      body: payload,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       signal,
     });
   },
@@ -306,9 +300,10 @@ export const api = {
     },
     signal?: AbortSignal
   ): Promise<DOEGenerateResult> {
-    return requestJson(`${API_BASE}/doe/generate`, {
+    return authFetch<DOEGenerateResult>('/doe/generate', {
       method: 'POST',
-      body: payload,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       signal,
     });
   },
@@ -322,9 +317,10 @@ export const api = {
     },
     signal?: AbortSignal
   ): Promise<DOESimulateResult> {
-    return requestJson(`${API_BASE}/doe/simulate`, {
+    return authFetch<DOESimulateResult>('/doe/simulate', {
       method: 'POST',
-      body: payload,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       signal,
     });
   },
@@ -343,9 +339,10 @@ export const api = {
     },
     signal?: AbortSignal
   ): Promise<RSMResult> {
-    return requestJson(`${API_BASE}/doe/analyze`, {
+    return authFetch<RSMResult>('/doe/analyze', {
       method: 'POST',
-      body: payload,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       signal,
     });
   },

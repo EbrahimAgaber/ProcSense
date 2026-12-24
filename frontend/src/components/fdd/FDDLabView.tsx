@@ -1,10 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Brain,
-  Crosshair,
   Database,
-  Download,
   Play,
   ShieldAlert,
   Waves,
@@ -20,13 +18,9 @@ type FddTab = 'pca' | 'supervised' | 'noise';
 const LIGHT_INPUT_CLASS =
   'rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 font-mono text-xs text-piw-ink transition-colors focus:border-piw-accent focus:outline-none';
 
-function csvEscape(value: string | number | null | undefined): string {
-  if (value === null || value === undefined) return '';
-  const str = String(value);
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
+function formatRate(val: number | null | undefined, decimals = 2): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return 'N/A';
+  return `${(val * 100).toFixed(decimals)}%`;
 }
 
 export const FDDLabView: React.FC = () => {
@@ -35,7 +29,6 @@ export const FDDLabView: React.FC = () => {
   const autoMapColumns = useWorkbenchStore((s) => s.autoMapColumns);
   const tagRegistry = useWorkbenchStore((s) => s.tagRegistry);
   const splitView = useWorkbenchStore((s) => s.splitView);
-  const replayRows = useWorkbenchStore((s) => s.replayRows);
   const replayIndex = useWorkbenchStore((s) => s.replayIndex);
   const setReplayIndex = useWorkbenchStore((s) => s.setReplayIndex);
 
@@ -51,29 +44,22 @@ export const FDDLabView: React.FC = () => {
   const [tab, setTab] = useState<FddTab>('pca');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const activeDatasetIdRef = useRef<string | undefined>(dataset?.dataset_id);
-  activeDatasetIdRef.current = dataset?.dataset_id;
+  const activeReqRef = useRef<AbortController | null>(null);
 
-  const setClampedReplayIndex = useCallback(
-    (rowIdx: number) => {
-      if (replayRows.length === 0) {
-        setReplayIndex(Math.max(0, rowIdx));
-        return;
-      }
-      setReplayIndex(Math.max(0, Math.min(rowIdx, replayRows.length - 1)));
-    },
-    [replayRows.length, setReplayIndex]
-  );
+  useEffect(() => {
+    return () => {
+      activeReqRef.current?.abort();
+    };
+  }, []);
 
-  const inspectOnPid = useCallback(
-    (rowIdx: number) => {
-      setClampedReplayIndex(rowIdx);
-      useWorkbenchStore.getState().setSplitView(true);
-    },
-    [setClampedReplayIndex]
-  );
+  const nextAbortSignal = () => {
+    activeReqRef.current?.abort();
+    const ctrl = new AbortController();
+    activeReqRef.current = ctrl;
+    return ctrl.signal;
+  };
 
-  const allNumericCols = useMemo(
+  const numericCols = useMemo(
     () =>
       (dataset?.columns ?? [])
         .filter(
@@ -95,11 +81,6 @@ export const FDDLabView: React.FC = () => {
   const [labelCol, setLabelCol] = useState<string>('fault_label');
   const [normalLabel, setNormalLabel] = useState<string>('Normal');
 
-  const numericCols = useMemo(
-    () => allNumericCols.filter((c) => c !== labelCol),
-    [allNumericCols, labelCol]
-  );
-
   // PCA config
   const [varianceThreshold, setVarianceThreshold] = useState(0.9);
   const [confidence, setConfidence] = useState(0.99);
@@ -117,23 +98,18 @@ export const FDDLabView: React.FC = () => {
   >({});
 
   useEffect(() => {
-    setLoading(false);
-    setError(null);
     if (!dataset) return;
+    setSelectedFeatures(numericCols);
     const defaultLbl =
       labelCandidates.find((c) => c.toLowerCase() === 'fault_label') ||
       labelCandidates.find((c) => c.toLowerCase().includes('fault')) ||
-      labelCandidates.find((c) =>
-        ['label', 'class', 'target', 'fault_code'].includes(c.toLowerCase())
-      ) ||
       labelCandidates[labelCandidates.length - 1] ||
       '';
     setLabelCol(defaultLbl);
-    setSelectedFeatures(allNumericCols.filter((c) => c !== defaultLbl));
 
     const nextNoise: Record<string, { instrument_class: InstrumentClass; sigma: number }> = {};
     for (const colSummary of dataset.columns) {
-      if (!allNumericCols.includes(colSummary.name)) continue;
+      if (!numericCols.includes(colSummary.name)) continue;
       const instClass = inferInstrumentClass(colSummary.name);
       const meanOrSpan = colSummary.mean ?? 100;
       nextNoise[colSummary.name] = {
@@ -142,138 +118,72 @@ export const FDDLabView: React.FC = () => {
       };
     }
     setNoiseTable(nextNoise);
-  }, [dataset, allNumericCols, labelCandidates]);
-
-  // Exclude active labelCol from selectedFeatures to prevent target leakage
-  useEffect(() => {
-    if (!labelCol) return;
-    setSelectedFeatures((prev) => prev.filter((c) => c !== labelCol));
-  }, [labelCol]);
+  }, [dataset, numericCols, labelCandidates]);
 
   const handleLoadSample = async () => {
+    const signal = nextAbortSignal();
     setLoading(true);
     setError(null);
     try {
-      const info = await api.loadSampleCstr();
-      const rowRes = await api.getDatasetRows(info.dataset_id, 0, Math.min(info.rows, 5000));
+      const info = await api.loadSampleCstr(signal);
+      const rowRes = await api.getDatasetRows(info.dataset_id, 0, Math.min(info.rows, 5000), signal);
       setDataset(info, rowRes.rows);
       autoMapColumns();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to load sample dataset.');
+      if ((e as Error).name !== 'AbortError') {
+        setError(e instanceof Error ? e.message : 'Failed to load sample dataset.');
+      }
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   };
 
   const handleRunPCA = async () => {
     if (!dataset) return;
-    const reqDatasetId = dataset.dataset_id;
-    const safeFeatures = selectedFeatures.filter((c) => c !== labelCol);
-    const clampedVariance = Math.min(0.999, Math.max(0.5, varianceThreshold));
+    const signal = nextAbortSignal();
     setLoading(true);
     setError(null);
     try {
-      const res = await api.runPCA({
-        dataset_id: reqDatasetId,
-        feature_columns: safeFeatures,
-        label_column: labelCol || undefined,
-        normal_label: normalLabel || undefined,
-        variance_threshold: clampedVariance,
-        confidence,
-      });
-      if (activeDatasetIdRef.current !== reqDatasetId) return;
+      const res = await api.runPCA(
+        {
+          dataset_id: dataset.dataset_id,
+          feature_columns: selectedFeatures,
+          label_column: labelCol || undefined,
+          normal_label: normalLabel || undefined,
+          variance_threshold: varianceThreshold,
+          confidence,
+        },
+        signal
+      );
       setPcaResult(res);
       const firstAlarm = res.t2_alarms.findIndex((a, idx) => a || res.spe_alarms[idx]);
-      const targetIdx = firstAlarm >= 0 ? firstAlarm : Math.min(replayIndex, Math.max(0, res.t2_values.length - 1));
-      const contrib = await api.getPCAContributions(res.model_id, targetIdx);
-      if (activeDatasetIdRef.current !== reqDatasetId) return;
+      const targetIdx = firstAlarm >= 0 ? firstAlarm : replayIndex;
+      const contrib = await api.getPCAContributions(res.model_id, targetIdx, signal);
       setPcaContribution(contrib);
-      setClampedReplayIndex(targetIdx);
+      setReplayIndex(targetIdx);
     } catch (e) {
-      if (activeDatasetIdRef.current !== reqDatasetId) return;
-      setError(e instanceof Error ? e.message : 'PCA failed.');
-    } finally {
-      if (activeDatasetIdRef.current === reqDatasetId) {
-        setLoading(false);
+      if ((e as Error).name !== 'AbortError') {
+        setError(e instanceof Error ? e.message : 'PCA failed.');
       }
+    } finally {
+      if (!signal.aborted) setLoading(false);
     }
   };
 
   const handleInspectPCARow = async (idx: number) => {
-    if (!pcaResult || !dataset) return;
-    const reqDatasetId = dataset.dataset_id;
-    setClampedReplayIndex(idx);
+    if (!pcaResult) return;
+    setReplayIndex(idx);
     try {
       const contrib = await api.getPCAContributions(pcaResult.model_id, idx);
-      if (activeDatasetIdRef.current !== reqDatasetId) return;
       setPcaContribution(contrib);
     } catch (e) {
-      if (activeDatasetIdRef.current !== reqDatasetId) return;
-      setError(e instanceof Error ? e.message : 'Failed to load PCA contributions for selected sample.');
+      console.error(e);
     }
-  };
-
-  const handleJumpToPeakPCA = async () => {
-    if (!pcaResult || pcaResult.t2_values.length === 0) return;
-    const t2Denom = pcaResult.t2_limit > 0 ? pcaResult.t2_limit : 1;
-    const speDenom = pcaResult.spe_limit > 0 ? pcaResult.spe_limit : 1;
-    let peakIdx = 0;
-    let peakScore = -Infinity;
-    for (let i = 0; i < pcaResult.t2_values.length; i++) {
-      const score = Math.max(
-        (pcaResult.t2_values[i] ?? 0) / t2Denom,
-        (pcaResult.spe_values[i] ?? 0) / speDenom
-      );
-      if (score > peakScore) {
-        peakScore = score;
-        peakIdx = i;
-      }
-    }
-    useWorkbenchStore.getState().setSplitView(true);
-    await handleInspectPCARow(peakIdx);
-  };
-
-  const exportDelaysCsv = () => {
-    if (!supervisedResult || supervisedResult.detection_delays.length === 0) return;
-    const headers = [
-      'Fault Episode',
-      'Onset Row',
-      'ML Detect Row',
-      'ML Delay (steps)',
-      'Plant Alarm Detect Row',
-      'Plant Alarm Delay (steps)',
-      'ML Lead-Time Advantage (steps)',
-    ];
-    const lines = [
-      headers.map(csvEscape).join(','),
-      ...supervisedResult.detection_delays.map((ep) =>
-        [
-          ep.fault_label,
-          ep.episode_start_idx,
-          ep.ml_detect_idx ?? '',
-          ep.ml_delay_steps ?? '',
-          ep.alarm_detect_idx ?? '',
-          ep.alarm_delay_steps ?? '',
-          ep.lead_time_advantage ?? '',
-        ]
-          .map(csvEscape)
-          .join(',')
-      ),
-    ];
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `fdd_detection_delays_${supervisedResult.model_type}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
   };
 
   const handleTrainSupervised = async () => {
     if (!dataset) return;
-    const reqDatasetId = dataset.dataset_id;
-    const safeFeatures = selectedFeatures.filter((c) => c !== labelCol);
-    const clampedTestSize = Math.min(0.5, Math.max(0.1, testSize));
+    const signal = nextAbortSignal();
     setLoading(true);
     setError(null);
     try {
@@ -288,63 +198,62 @@ export const FDDLabView: React.FC = () => {
           hihi: t.hihi,
         }));
 
-      const res = await api.trainSupervisedFDD({
-        dataset_id: reqDatasetId,
-        feature_columns: safeFeatures,
-        label_column: labelCol,
-        normal_label: normalLabel,
-        model_type: modelType,
-        split_strategy: splitStrategy,
-        test_size: clampedTestSize,
-        alarm_limits: alarmLimits,
-      });
-      if (activeDatasetIdRef.current !== reqDatasetId) return;
+      const res = await api.trainSupervisedFDD(
+        {
+          dataset_id: dataset.dataset_id,
+          feature_columns: selectedFeatures,
+          label_column: labelCol,
+          normal_label: normalLabel,
+          model_type: modelType,
+          split_strategy: splitStrategy,
+          test_size: testSize,
+          alarm_limits: alarmLimits,
+        },
+        signal
+      );
       setSupervisedResult(res);
     } catch (e) {
-      if (activeDatasetIdRef.current !== reqDatasetId) return;
-      setError(e instanceof Error ? e.message : 'Supervised training failed.');
-    } finally {
-      if (activeDatasetIdRef.current === reqDatasetId) {
-        setLoading(false);
+      if ((e as Error).name !== 'AbortError') {
+        setError(e instanceof Error ? e.message : 'Supervised training failed.');
       }
+    } finally {
+      if (!signal.aborted) setLoading(false);
     }
   };
 
   const handleRunNoiseStress = async () => {
     if (!dataset) return;
-    const reqDatasetId = dataset.dataset_id;
-    const safeFeatures = selectedFeatures.filter((c) => c !== labelCol);
-    const clampedTestSize = Math.min(0.5, Math.max(0.1, testSize));
-    const clampedAugCopies = Math.min(10, Math.max(0, Math.round(augCopies)));
+    const signal = nextAbortSignal();
     setLoading(true);
     setError(null);
     try {
-      const noise_configs = safeFeatures.map((col) => ({
+      const noise_configs = selectedFeatures.map((col) => ({
         column: col,
         instrument_class: noiseTable[col]?.instrument_class ?? inferInstrumentClass(col),
-        sigma: Math.max(0, noiseTable[col]?.sigma ?? 0.1),
+        sigma: noiseTable[col]?.sigma ?? 0.1,
       }));
-      const res = await api.runNoiseStressTest({
-        dataset_id: reqDatasetId,
-        feature_columns: safeFeatures,
-        label_column: labelCol,
-        normal_label: normalLabel,
-        model_type: modelType,
-        split_strategy: splitStrategy,
-        test_size: clampedTestSize,
-        noise_configs,
-        noise_multiplier: noiseMultiplier,
-        augmentation_copies: clampedAugCopies,
-      });
-      if (activeDatasetIdRef.current !== reqDatasetId) return;
+      const res = await api.runNoiseStressTest(
+        {
+          dataset_id: dataset.dataset_id,
+          feature_columns: selectedFeatures,
+          label_column: labelCol,
+          normal_label: normalLabel,
+          model_type: modelType,
+          split_strategy: splitStrategy,
+          test_size: testSize,
+          noise_configs,
+          noise_multiplier: noiseMultiplier,
+          augmentation_copies: augCopies,
+        },
+        signal
+      );
       setNoiseResult(res);
     } catch (e) {
-      if (activeDatasetIdRef.current !== reqDatasetId) return;
-      setError(e instanceof Error ? e.message : 'Noise stress-test failed.');
-    } finally {
-      if (activeDatasetIdRef.current === reqDatasetId) {
-        setLoading(false);
+      if ((e as Error).name !== 'AbortError') {
+        setError(e instanceof Error ? e.message : 'Noise stress-test failed.');
       }
+    } finally {
+      if (!signal.aborted) setLoading(false);
     }
   };
 
@@ -507,12 +416,9 @@ export const FDDLabView: React.FC = () => {
                     type="number"
                     step="0.05"
                     min="0.5"
-                    max="0.999"
+                    max="0.99"
                     value={varianceThreshold}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      setVarianceThreshold(Number.isFinite(v) ? Math.min(0.999, Math.max(0.5, v)) : 0.9);
-                    }}
+                    onChange={(e) => setVarianceThreshold(Number(e.target.value))}
                     className={`w-24 tabular-nums ${LIGHT_INPUT_CLASS}`}
                   />
                 </div>
@@ -546,14 +452,11 @@ export const FDDLabView: React.FC = () => {
                       PCs:{' '}
                       <strong className="font-semibold text-piw-ink">
                         {pcaResult.n_components} (
-                        {pcaResult.cumulative_variance.length > 0
-                          ? `${(
-                              pcaResult.cumulative_variance[
-                                pcaResult.cumulative_variance.length - 1
-                              ] * 100
-                            ).toFixed(1)}% var`
-                          : '—'}
-                        )
+                        {(
+                          pcaResult.cumulative_variance[pcaResult.cumulative_variance.length - 1] *
+                          100
+                        ).toFixed(1)}
+                        % var)
                       </strong>
                     </span>
                     {pcaResult.alarm_rate_normal !== null &&
@@ -574,20 +477,17 @@ export const FDDLabView: React.FC = () => {
                           </strong>
                         </span>
                       )}
-                    <button
-                      type="button"
-                      onClick={() => void handleJumpToPeakPCA()}
-                      className="inline-flex items-center gap-1.5 rounded-md border border-piw-accentBorder bg-piw-accentSoft px-2.5 py-1 font-sans text-[11px] font-semibold text-piw-accent transition-colors hover:bg-piw-accent hover:text-white"
-                    >
-                      <Crosshair className="h-3.5 w-3.5" />
-                      Jump to Peak T²/SPE
-                    </button>
                   </div>
                 )}
               </div>
 
               {pcaResult && (
                 <>
+                  {pcaResult.baseline_warning && (
+                    <div className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-[11px] font-medium text-amber-900">
+                      ▲ {pcaResult.baseline_warning}
+                    </div>
+                  )}
                   <div className={`grid grid-cols-1 gap-5 ${splitView ? '' : 'xl:grid-cols-2'}`}>
                     {/* Hotelling's T^2 Chart */}
                     <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
@@ -615,46 +515,36 @@ export const FDDLabView: React.FC = () => {
                             name: 'T²',
                             line: { color: '#1D4ED8', width: 1.8 },
                           },
-                          ...(pcaResult.timestamps.length > 0
-                            ? [
-                                {
-                                  x: [
-                                    pcaResult.timestamps[0],
-                                    pcaResult.timestamps[pcaResult.timestamps.length - 1],
-                                  ],
-                                  y: [pcaResult.t2_limit, pcaResult.t2_limit],
-                                  type: 'scatter',
-                                  mode: 'lines',
-                                  name: 'T² UCL',
-                                  line: { color: '#DC2626', width: 1.5, dash: 'dash' },
-                                },
-                              ]
-                            : []),
-                          ...(replayIndex >= 0 && replayIndex < pcaResult.timestamps.length
-                            ? [
-                                {
-                                  x: [pcaResult.timestamps[replayIndex]],
-                                  y: [pcaResult.t2_values[replayIndex]],
-                                  type: 'scatter',
-                                  mode: 'markers',
-                                  name: 'Selected',
-                                  marker: {
-                                    color: '#D97706',
-                                    size: 9,
-                                    line: { color: '#FFFFFF', width: 1.5 },
-                                  },
-                                },
-                              ]
-                            : []),
+                          {
+                            x: [
+                              pcaResult.timestamps[0],
+                              pcaResult.timestamps[pcaResult.timestamps.length - 1],
+                            ],
+                            y: [pcaResult.t2_limit, pcaResult.t2_limit],
+                            type: 'scatter',
+                            mode: 'lines',
+                            name: 'T² UCL',
+                            line: { color: '#DC2626', width: 1.5, dash: 'dash' },
+                          },
+                          {
+                            x: [pcaResult.timestamps[replayIndex]],
+                            y: [pcaResult.t2_values[replayIndex]],
+                            type: 'scatter',
+                            mode: 'markers',
+                            name: 'Selected',
+                            marker: {
+                              color: '#D97706',
+                              size: 9,
+                              line: { color: '#FFFFFF', width: 1.5 },
+                            },
+                          },
                         ]}
                         layout={{
                           xaxis: { title: 'Sample / Time (min)' },
                           yaxis: { title: 'Hotelling T²' },
                           showlegend: false,
                         }}
-                        onPointClick={(idx, curveNum) => {
-                          if (curveNum === 0) void handleInspectPCARow(idx);
-                        }}
+                        onPointClick={(idx) => handleInspectPCARow(idx)}
                       />
                     </div>
 
@@ -684,46 +574,36 @@ export const FDDLabView: React.FC = () => {
                             name: 'SPE',
                             line: { color: '#7C3AED', width: 1.8 },
                           },
-                          ...(pcaResult.timestamps.length > 0
-                            ? [
-                                {
-                                  x: [
-                                    pcaResult.timestamps[0],
-                                    pcaResult.timestamps[pcaResult.timestamps.length - 1],
-                                  ],
-                                  y: [pcaResult.spe_limit, pcaResult.spe_limit],
-                                  type: 'scatter',
-                                  mode: 'lines',
-                                  name: 'SPE UCL',
-                                  line: { color: '#DC2626', width: 1.5, dash: 'dash' },
-                                },
-                              ]
-                            : []),
-                          ...(replayIndex >= 0 && replayIndex < pcaResult.timestamps.length
-                            ? [
-                                {
-                                  x: [pcaResult.timestamps[replayIndex]],
-                                  y: [pcaResult.spe_values[replayIndex]],
-                                  type: 'scatter',
-                                  mode: 'markers',
-                                  name: 'Selected',
-                                  marker: {
-                                    color: '#D97706',
-                                    size: 9,
-                                    line: { color: '#FFFFFF', width: 1.5 },
-                                  },
-                                },
-                              ]
-                            : []),
+                          {
+                            x: [
+                              pcaResult.timestamps[0],
+                              pcaResult.timestamps[pcaResult.timestamps.length - 1],
+                            ],
+                            y: [pcaResult.spe_limit, pcaResult.spe_limit],
+                            type: 'scatter',
+                            mode: 'lines',
+                            name: 'SPE UCL',
+                            line: { color: '#DC2626', width: 1.5, dash: 'dash' },
+                          },
+                          {
+                            x: [pcaResult.timestamps[replayIndex]],
+                            y: [pcaResult.spe_values[replayIndex]],
+                            type: 'scatter',
+                            mode: 'markers',
+                            name: 'Selected',
+                            marker: {
+                              color: '#D97706',
+                              size: 9,
+                              line: { color: '#FFFFFF', width: 1.5 },
+                            },
+                          },
                         ]}
                         layout={{
                           xaxis: { title: 'Sample / Time (min)' },
                           yaxis: { title: 'SPE (Q)' },
                           showlegend: false,
                         }}
-                        onPointClick={(idx, curveNum) => {
-                          if (curveNum === 0) void handleInspectPCARow(idx);
-                        }}
+                        onPointClick={(idx) => handleInspectPCARow(idx)}
                       />
                     </div>
                   </div>
@@ -736,9 +616,15 @@ export const FDDLabView: React.FC = () => {
                           <h3 className="text-[13px] font-semibold text-piw-ink">
                             Sensor Contribution Plot · Sample #{pcaContribution.row_index}
                           </h3>
-                          <span className="font-mono text-[11px] font-semibold text-piw-crit">
-                            ▲ Top Driver: {pcaContribution.top_sensor}
-                          </span>
+                          {pcaContribution.is_alarmed ? (
+                            <span className="font-mono text-[11px] font-semibold text-piw-crit">
+                              ▲ Root-Cause Driver: {pcaContribution.root_cause_sensor ?? pcaContribution.top_sensor}
+                            </span>
+                          ) : (
+                            <span className="font-mono text-[11px] font-semibold text-piw-nominal">
+                              ● Normal Operation (within T² &amp; SPE UCLs)
+                            </span>
+                          )}
                         </div>
                         <span className="font-mono tabular-nums text-[11px] text-piw-inkMuted">
                           T² = {pcaContribution.t2_value.toFixed(2)} (UCL{' '}
@@ -794,8 +680,8 @@ export const FDDLabView: React.FC = () => {
                     className={LIGHT_INPUT_CLASS}
                   >
                     <option value="random_forest">Random Forest</option>
-                    <option value="xgboost">XGBoost</option>
-                    <option value="svm">SVM (RBF)</option>
+                    <option value="xgboost">XGBoost (GBDT)</option>
+                    <option value="svm">SVM (RBF Kernel)</option>
                   </select>
                 </div>
                 <div>
@@ -823,10 +709,7 @@ export const FDDLabView: React.FC = () => {
                     min="0.1"
                     max="0.5"
                     value={testSize}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      setTestSize(Number.isFinite(v) ? Math.min(0.5, Math.max(0.1, v)) : 0.3);
-                    }}
+                    onChange={(e) => setTestSize(Number(e.target.value))}
                     className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
                   />
                 </div>
@@ -842,6 +725,16 @@ export const FDDLabView: React.FC = () => {
 
               {supervisedResult && (
                 <>
+                  {supervisedResult.split_warning && (
+                    <div className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-[11px] font-medium text-amber-900">
+                      ▲ {supervisedResult.split_warning}
+                    </div>
+                  )}
+                  {supervisedResult.model_description && (
+                    <div className="font-mono text-[11px] text-piw-inkMuted">
+                      Model: <span className="font-medium text-piw-inkSecondary">{supervisedResult.model_description}</span>
+                    </div>
+                  )}
                   {/* Unified 4-Column KPI Metric Strip */}
                   <div className="grid grid-cols-2 divide-y divide-piw-border overflow-hidden rounded-xl border border-piw-border bg-piw-surface shadow-xs md:grid-cols-4 md:divide-x md:divide-y-0">
                     {[
@@ -857,12 +750,12 @@ export const FDDLabView: React.FC = () => {
                       },
                       {
                         label: 'False Alarm Rate (FAR)',
-                        value: `${(supervisedResult.far * 100).toFixed(2)}%`,
+                        value: formatRate(supervisedResult.far),
                         color: 'text-piw-warn',
                       },
                       {
                         label: 'Missed Detection (MDR)',
-                        value: `${(supervisedResult.mdr * 100).toFixed(2)}%`,
+                        value: formatRate(supervisedResult.mdr),
                         color: 'text-piw-crit',
                       },
                     ].map((kpi) => (
@@ -920,189 +813,112 @@ export const FDDLabView: React.FC = () => {
                       <h3 className="mb-2 text-[13px] font-semibold text-piw-ink">
                         Sensor Feature Importance
                       </h3>
-                      {(() => {
-                        const sortedImportance = Object.entries(
-                          supervisedResult.feature_importance
-                        ).sort(([, a], [, b]) => a - b);
-                        return (
-                          <PlotlyChart
-                            height={330}
-                            data={[
-                              {
-                                x: sortedImportance.map(([, val]) => val),
-                                y: sortedImportance.map(([feat]) => feat),
-                                type: 'bar',
-                                orientation: 'h',
-                                marker: { color: '#1D4ED8' },
-                              },
-                            ]}
-                            layout={{
-                              xaxis: { title: 'Normalized Importance' },
-                              yaxis: { automargin: true },
-                              margin: { t: 16, r: 18, b: 44, l: 92 },
-                            }}
-                          />
-                        );
-                      })()}
+                      <PlotlyChart
+                        height={330}
+                        data={[
+                          {
+                            x: Object.values(supervisedResult.feature_importance),
+                            y: Object.keys(supervisedResult.feature_importance),
+                            type: 'bar',
+                            orientation: 'h',
+                            marker: { color: '#1D4ED8' },
+                          },
+                        ]}
+                        layout={{
+                          xaxis: { title: 'Normalized Importance' },
+                          yaxis: { automargin: true },
+                          margin: { t: 16, r: 18, b: 44, l: 92 },
+                        }}
+                      />
                     </div>
                   </div>
 
-                  {/* Per-Class Precision / Recall / F1 / Support */}
-                  {supervisedResult.per_class_metrics &&
-                    supervisedResult.per_class_metrics.length > 0 && (
-                      <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
-                        <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-                          <h3 className="text-[13px] font-semibold text-piw-ink">
-                            Per-Class Classification Metrics
-                          </h3>
-                          <span className="text-[11px] text-piw-inkMuted">
-                            Precision, recall, F1-score, and test support per fault class
-                          </span>
-                        </div>
-                        <div className="overflow-x-auto">
-                          <table className="w-full border-collapse text-left font-mono text-[11px]">
-                            <thead className="border-b border-piw-border text-[10px] font-semibold uppercase tracking-wide text-piw-inkMuted">
-                              <tr>
-                                <th className="py-2 pr-4">Class Label</th>
-                                <th className="py-2 pr-4 text-right">Precision</th>
-                                <th className="py-2 pr-4 text-right">Recall</th>
-                                <th className="py-2 pr-4 text-right">F1-Score</th>
-                                <th className="py-2 text-right">Support</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-piw-border tabular-nums">
-                              {supervisedResult.per_class_metrics.map((m) => (
-                                <tr key={m.label} className="hover:bg-piw-canvas">
-                                  <td className="py-2 pr-4 font-semibold text-piw-ink">
-                                    {m.label}
-                                  </td>
-                                  <td className="py-2 pr-4 text-right text-piw-inkSecondary">
-                                    {(m.precision * 100).toFixed(1)}%
-                                  </td>
-                                  <td className="py-2 pr-4 text-right text-piw-inkSecondary">
-                                    {(m.recall * 100).toFixed(1)}%
-                                  </td>
-                                  <td
-                                    className={`py-2 pr-4 text-right font-semibold ${
-                                      m.f1 >= 0.9
-                                        ? 'text-piw-nominal'
-                                        : m.f1 >= 0.75
-                                          ? 'text-piw-warn'
-                                          : 'text-piw-crit'
-                                    }`}
-                                  >
-                                    {(m.f1 * 100).toFixed(1)}%
-                                  </td>
-                                  <td className="py-2 text-right text-piw-inkMuted">
-                                    {m.support.toLocaleString()}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-                    )}
-
                   {/* Detection Delay vs. Traditional Plant Alarms */}
                   <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
-                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <h3 className="text-[13px] font-semibold text-piw-ink">
-                          Detection Delay: ML Classifier vs. Traditional DCS Alarms
-                        </h3>
-                        <span className="text-[11px] text-piw-inkMuted">
-                          Click an episode row or Inspect on P&amp;ID to jump Live Replay to fault onset
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={exportDelaysCsv}
-                        disabled={supervisedResult.detection_delays.length === 0}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-[11px] font-medium text-piw-ink transition-colors hover:bg-piw-subtle disabled:opacity-40"
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        Export Delays CSV
-                      </button>
+                    <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                      <h3 className="text-[13px] font-semibold text-piw-ink">
+                        Detection Delay: ML Classifier vs. Traditional DCS Alarms
+                      </h3>
+                      <span className="text-[11px] text-piw-inkMuted">
+                        Click an episode row to jump Live P&amp;ID Replay to fault onset
+                      </span>
                     </div>
-                    {supervisedResult.detection_delays.length === 0 ? (
-                      <div className="py-4 text-center font-mono text-xs text-piw-inkMuted">
-                        No fault episodes detected in the evaluated split.
-                      </div>
-                    ) : (
-                      <div className="overflow-x-auto">
-                        <table className="w-full border-collapse text-left font-mono text-[11px]">
-                          <thead className="border-b border-piw-border text-[10px] font-semibold uppercase tracking-wide text-piw-inkMuted">
-                            <tr>
-                              <th className="py-2 pr-4">Fault Episode</th>
-                              <th className="py-2 pr-4">Onset Row</th>
-                              <th className="py-2 pr-4">ML Delay</th>
-                              <th className="py-2 pr-4">Plant Alarm Delay</th>
-                              <th className="py-2 pr-4">ML Lead-Time Advantage</th>
-                              <th className="py-2 text-right">Action</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-piw-border">
-                            {supervisedResult.detection_delays.map((ep, i) => (
-                              <tr
-                                key={`${ep.fault_label}-${i}`}
-                                onClick={() => setClampedReplayIndex(ep.episode_start_idx)}
-                                className="cursor-pointer transition-colors hover:bg-piw-accentSoft/45"
-                              >
-                                <td className="py-2 pr-4 font-semibold text-piw-crit">
-                                  {ep.fault_label}
-                                </td>
-                                <td className="py-2 pr-4 tabular-nums text-piw-inkSecondary">
-                                  #{ep.episode_start_idx}
-                                </td>
-                                <td className="py-2 pr-4 tabular-nums font-medium text-piw-accent">
-                                  {ep.ml_delay_steps !== null && ep.ml_delay_steps !== undefined
-                                    ? `${ep.ml_delay_steps} min`
+                    <div className="overflow-x-auto">
+                      <table className="w-full border-collapse text-left font-mono text-[11px]">
+                        <thead className="border-b border-piw-border text-[10px] font-semibold uppercase tracking-wide text-piw-inkMuted">
+                          <tr>
+                            <th className="py-2 pr-4">Fault Episode</th>
+                            <th className="py-2 pr-4">Scope</th>
+                            <th className="py-2 pr-4">Onset Row</th>
+                            <th className="py-2 pr-4">ML Delay</th>
+                            <th className="py-2 pr-4">Plant Alarm Delay</th>
+                            <th className="py-2">ML Lead-Time Advantage</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-piw-border">
+                          {supervisedResult.detection_delays.map((ep, i) => (
+                            <tr
+                              key={`${ep.fault_label}-${i}`}
+                              onClick={() => setReplayIndex(ep.episode_start_idx)}
+                              className="cursor-pointer transition-colors hover:bg-piw-accentSoft/45"
+                            >
+                              <td className="py-2 pr-4 font-semibold text-piw-crit">
+                                {ep.fault_label}
+                              </td>
+                              <td className="py-2 pr-4">
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                                    ep.evaluation_scope === 'test_only'
+                                      ? 'bg-piw-accentSoft text-piw-accent'
+                                      : 'bg-piw-subtle text-piw-inkMuted'
+                                  }`}
+                                >
+                                  {ep.evaluation_scope === 'test_only'
+                                    ? 'Test'
+                                    : ep.evaluation_scope === 'partial_test'
+                                      ? 'Partial'
+                                      : 'Train'}
+                                </span>
+                              </td>
+                              <td className="py-2 pr-4 tabular-nums text-piw-inkSecondary">
+                                #{ep.episode_start_idx}
+                              </td>
+                              <td className="py-2 pr-4 tabular-nums font-medium text-piw-accent">
+                                {ep.ml_delay_steps !== null && ep.ml_delay_steps !== undefined
+                                  ? `${ep.ml_delay_steps} min`
+                                  : ep.evaluation_scope === 'train_only'
+                                    ? 'In-sample'
                                     : 'Missed'}
-                                </td>
-                                <td className="py-2 pr-4 tabular-nums text-piw-warn">
-                                  {ep.alarm_delay_steps !== null &&
-                                  ep.alarm_delay_steps !== undefined
-                                    ? `${ep.alarm_delay_steps} min`
-                                    : 'No Alarm'}
-                                </td>
-                                <td className="py-2 pr-4 tabular-nums">
-                                  {ep.lead_time_advantage !== null &&
-                                  ep.lead_time_advantage !== undefined ? (
-                                    <span
-                                      className={`font-semibold ${
-                                        ep.lead_time_advantage >= 0
-                                          ? 'text-piw-nominal'
-                                          : 'text-piw-warn'
-                                      }`}
-                                    >
-                                      {ep.lead_time_advantage >= 0
-                                        ? `● +${ep.lead_time_advantage} min earlier`
-                                        : `▲ ${ep.lead_time_advantage} min`}
-                                    </span>
-                                  ) : (
-                                    <span className="text-piw-inkMuted">—</span>
-                                  )}
-                                </td>
-                                <td className="py-2 text-right font-sans">
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      inspectOnPid(ep.episode_start_idx);
-                                    }}
-                                    className="inline-flex items-center gap-1 rounded-md border border-piw-accentBorder bg-piw-accentSoft px-2 py-0.5 text-[11px] font-medium text-piw-accent transition-colors hover:bg-piw-accent hover:text-white"
+                              </td>
+                              <td className="py-2 pr-4 tabular-nums text-piw-warn">
+                                {ep.alarm_delay_steps !== null &&
+                                ep.alarm_delay_steps !== undefined
+                                  ? `${ep.alarm_delay_steps} min`
+                                  : 'No Alarm'}
+                              </td>
+                              <td className="py-2 tabular-nums">
+                                {ep.lead_time_advantage !== null &&
+                                ep.lead_time_advantage !== undefined ? (
+                                  <span
+                                    className={`font-semibold ${
+                                      ep.lead_time_advantage >= 0
+                                        ? 'text-piw-nominal'
+                                        : 'text-piw-warn'
+                                    }`}
                                   >
-                                    <Crosshair className="h-3 w-3" />
-                                    Inspect on P&amp;ID
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                    )}
+                                    {ep.lead_time_advantage >= 0
+                                      ? `● +${ep.lead_time_advantage} min earlier`
+                                      : `▲ ${ep.lead_time_advantage} min`}
+                                  </span>
+                                ) : (
+                                  <span className="text-piw-inkMuted">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 </>
               )}
@@ -1153,13 +969,12 @@ export const FDDLabView: React.FC = () => {
                               step="any"
                               min="0"
                               value={entry.sigma}
-                              onChange={(e) => {
-                                const v = Number(e.target.value);
+                              onChange={(e) =>
                                 setNoiseTable((prev) => ({
                                   ...prev,
-                                  [col]: { ...entry, sigma: Number.isFinite(v) ? Math.max(0, v) : 0 },
-                                }));
-                              }}
+                                  [col]: { ...entry, sigma: Number(e.target.value) || 0 },
+                                }))
+                              }
                               className="w-16 rounded-md border border-piw-borderStrong bg-piw-surface px-1.5 py-1 text-right font-mono tabular-nums text-[11px] text-piw-ink focus:border-piw-accent focus:outline-none"
                             />
                           </div>
@@ -1210,8 +1025,8 @@ export const FDDLabView: React.FC = () => {
                           className={`w-full ${LIGHT_INPUT_CLASS}`}
                         >
                           <option value="random_forest">Random Forest</option>
-                          <option value="xgboost">XGBoost</option>
-                          <option value="svm">SVM</option>
+                          <option value="xgboost">XGBoost (GBDT)</option>
+                          <option value="svm">SVM (RBF Kernel)</option>
                         </select>
                       </div>
                       <div>
@@ -1224,13 +1039,10 @@ export const FDDLabView: React.FC = () => {
                         <input
                           id="noise-aug-copies"
                           type="number"
-                          min={0}
-                          max={10}
+                          min={1}
+                          max={8}
                           value={augCopies}
-                          onChange={(e) => {
-                            const v = Math.round(Number(e.target.value));
-                            setAugCopies(Number.isFinite(v) ? Math.min(10, Math.max(0, v)) : 3);
-                          }}
+                          onChange={(e) => setAugCopies(Number(e.target.value))}
                           className={`w-full tabular-nums ${LIGHT_INPUT_CLASS}`}
                         />
                       </div>
@@ -1250,24 +1062,43 @@ export const FDDLabView: React.FC = () => {
 
               {noiseResult && (
                 <>
-                  {/* 3-Way Benchmark Grid */}
-                  <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                  {noiseResult.augmentation_prior_range && (
+                    <div className="font-mono text-[11px] text-piw-inkMuted">
+                      Augmentation Envelope:{' '}
+                      <span className="font-medium text-piw-inkSecondary">
+                        {noiseResult.augmentation_prior_range}
+                      </span>{' '}
+                      · 5-trial paired Common Random Numbers (CRN)
+                    </div>
+                  )}
+                  {/* 4-Way Benchmark Grid (includes Augmented -> Clean to expose clean-data trade-off) */}
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
                     {[
                       {
-                        title: 'Clean-Trained → Clean Test',
+                        title: 'Clean → Clean Test',
                         subtitle: 'Baseline laboratory performance',
                         block: noiseResult.clean_on_clean,
                         border: 'border-piw-border',
                       },
+                      ...(noiseResult.augmented_on_clean
+                        ? [
+                            {
+                              title: 'Noise-Aug → Clean Test',
+                              subtitle: 'Clean-data accuracy retention check',
+                              block: noiseResult.augmented_on_clean,
+                              border: 'border-sky-300',
+                            },
+                          ]
+                        : []),
                       {
-                        title: `Clean-Trained → Noisy (${noiseResult.noise_multiplier}×)`,
+                        title: `Clean → Noisy (${noiseResult.noise_multiplier}×)`,
                         subtitle: 'Unprotected deployment under plant noise',
                         block: noiseResult.clean_on_noisy,
                         border: 'border-red-300',
                       },
                       {
-                        title: `Noise-Augmented → Noisy (${noiseResult.noise_multiplier}×)`,
-                        subtitle: 'Robust model trained with ISA noise augmentation',
+                        title: `Noise-Aug → Noisy (${noiseResult.noise_multiplier}×)`,
+                        subtitle: 'Test-blind noise-augmented robustness',
                         block: noiseResult.augmented_on_noisy,
                         border: 'border-emerald-300',
                       },
@@ -1294,13 +1125,13 @@ export const FDDLabView: React.FC = () => {
                           <div>
                             <div className="text-[10px] text-piw-inkMuted">FAR</div>
                             <div className="text-base font-bold text-piw-warn">
-                              {(card.block.far * 100).toFixed(2)}%
+                              {formatRate(card.block.far)}
                             </div>
                           </div>
                           <div>
                             <div className="text-[10px] text-piw-inkMuted">MDR</div>
                             <div className="text-base font-bold text-piw-crit">
-                              {(card.block.mdr * 100).toFixed(2)}%
+                              {formatRate(card.block.mdr)}
                             </div>
                           </div>
                         </div>
@@ -1312,59 +1143,50 @@ export const FDDLabView: React.FC = () => {
                   <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
                     <h3 className="mb-2 text-[13px] font-semibold text-piw-ink">
                       FAR &amp; MDR Degradation Across Plant Noise Severity (0× →{' '}
-                      {noiseResult.sweep_multipliers.length > 0
-                        ? `${Math.max(...noiseResult.sweep_multipliers)}×`
-                        : '—'}
-                      )
+                      {Math.max(...noiseResult.sweep_multipliers)}×)
                     </h3>
-                    {noiseResult.sweep_multipliers.length === 0 ? (
-                      <div className="py-6 text-center font-mono text-xs text-piw-inkMuted">
-                        No noise sweep points returned for this run.
-                      </div>
-                    ) : (
-                      <PlotlyChart
-                        height={285}
-                        data={[
-                          {
-                            x: noiseResult.sweep_multipliers,
-                            y: noiseResult.sweep_clean_far.map((v) => v * 100),
-                            type: 'scatter',
-                            mode: 'lines+markers',
-                            name: 'Clean Model FAR (%)',
-                            line: { color: '#D97706', dash: 'dot', width: 2 },
-                          },
-                          {
-                            x: noiseResult.sweep_multipliers,
-                            y: noiseResult.sweep_aug_far.map((v) => v * 100),
-                            type: 'scatter',
-                            mode: 'lines+markers',
-                            name: 'Noise-Aug Model FAR (%)',
-                            line: { color: '#15803D', width: 2.2 },
-                          },
-                          {
-                            x: noiseResult.sweep_multipliers,
-                            y: noiseResult.sweep_clean_mdr.map((v) => v * 100),
-                            type: 'scatter',
-                            mode: 'lines+markers',
-                            name: 'Clean Model MDR (%)',
-                            line: { color: '#DC2626', dash: 'dot', width: 2 },
-                          },
-                          {
-                            x: noiseResult.sweep_multipliers,
-                            y: noiseResult.sweep_aug_mdr.map((v) => v * 100),
-                            type: 'scatter',
-                            mode: 'lines+markers',
-                            name: 'Noise-Aug Model MDR (%)',
-                            line: { color: '#1D4ED8', width: 2.2 },
-                          },
-                        ]}
-                        layout={{
-                          xaxis: { title: 'Instrument Noise Multiplier (× Base σ)' },
-                          yaxis: { title: 'Rate (%)' },
-                          legend: { orientation: 'h', y: 1.15 },
-                        }}
-                      />
-                    )}
+                    <PlotlyChart
+                      height={285}
+                      data={[
+                        {
+                          x: noiseResult.sweep_multipliers,
+                          y: noiseResult.sweep_clean_far.map((v) => (v !== null ? v * 100 : null)),
+                          type: 'scatter',
+                          mode: 'lines+markers',
+                          name: 'Clean Model FAR (%)',
+                          line: { color: '#D97706', dash: 'dot', width: 2 },
+                        },
+                        {
+                          x: noiseResult.sweep_multipliers,
+                          y: noiseResult.sweep_aug_far.map((v) => (v !== null ? v * 100 : null)),
+                          type: 'scatter',
+                          mode: 'lines+markers',
+                          name: 'Noise-Aug Model FAR (%)',
+                          line: { color: '#15803D', width: 2.2 },
+                        },
+                        {
+                          x: noiseResult.sweep_multipliers,
+                          y: noiseResult.sweep_clean_mdr.map((v) => (v !== null ? v * 100 : null)),
+                          type: 'scatter',
+                          mode: 'lines+markers',
+                          name: 'Clean Model MDR (%)',
+                          line: { color: '#DC2626', dash: 'dot', width: 2 },
+                        },
+                        {
+                          x: noiseResult.sweep_multipliers,
+                          y: noiseResult.sweep_aug_mdr.map((v) => (v !== null ? v * 100 : null)),
+                          type: 'scatter',
+                          mode: 'lines+markers',
+                          name: 'Noise-Aug Model MDR (%)',
+                          line: { color: '#1D4ED8', width: 2.2 },
+                        },
+                      ]}
+                      layout={{
+                        xaxis: { title: 'Instrument Noise Multiplier (× Base σ)' },
+                        yaxis: { title: 'Rate (%)' },
+                        legend: { orientation: 'h', y: 1.15 },
+                      }}
+                    />
                   </div>
                 </>
               )}

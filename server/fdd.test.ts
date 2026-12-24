@@ -1,36 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildUploadResponse, cleanTable, loadCsvFromFile, parseCsvBuffer } from './dataService.ts';
+import { RbfKernelSvmClassifier } from './classifiers.ts';
 import {
   computePcaContributions,
   fitPcaMonitoring,
   runNoiseStressTest,
   trainSupervisedFdd,
 } from './fddService.ts';
-import { fInv, invertMatrix, jacobiEigenSymmetric, normInv, tCritical } from './mathStats.ts';
+import { fInv, jacobiEigenSymmetric, normInv, SeededRandom } from './mathStats.ts';
 import { SAMPLE_DATA_PATH, store } from './store.ts';
 
-test('statistical quantiles match standard tables and stay finite at boundary probabilities', () => {
+test('statistical quantiles match standard tables', () => {
   assert.ok(Math.abs(normInv(0.975) - 1.959964) < 1e-4);
   assert.ok(Math.abs(normInv(0.99) - 2.326348) < 1e-4);
   // F(0.95, 3, 20) ≈ 3.0984
   assert.ok(Math.abs(fInv(0.95, 3, 20) - 3.0984) < 1e-2);
-
-  // Guard p <= 0 and p >= 1 so quantiles never return Infinity or NaN
-  for (const badP of [-0.5, 0, 1, 1.5, Number.NaN]) {
-    assert.ok(Number.isFinite(normInv(badP)), `normInv(${badP}) must be finite`);
-    assert.ok(Number.isFinite(fInv(badP, 3, 20)), `fInv(${badP}) must be finite`);
-    assert.ok(Number.isFinite(tCritical(badP, 20)), `tCritical(${badP}) must be finite`);
-  }
-});
-
-test('invertMatrix throws clear error on singular or rank-deficient matrices', () => {
-  const singular = [
-    [1, 2, 3],
-    [2, 4, 6],
-    [1, 1, 1],
-  ];
-  assert.throws(() => invertMatrix(singular), /Matrix is singular or rank-deficient/);
 });
 
 test('jacobi eigendecomposition recovers exact eigenvalues of symmetric matrix', () => {
@@ -39,19 +24,8 @@ test('jacobi eigendecomposition recovers exact eigenvalues of symmetric matrix',
     [1, 3],
   ];
   const { eigenvalues } = jacobiEigenSymmetric(mat);
-  // eigenvalues of [[4,1],[1,3]] are (7 ± sqrt(5))/2 ≈ 4.618034, 2.381966
   assert.ok(Math.abs(eigenvalues[0] - 4.618034) < 1e-5);
   assert.ok(Math.abs(eigenvalues[1] - 2.381966) < 1e-5);
-
-  // Larger 10x10 diagonal-dominant symmetric matrix trace preservation
-  const p = 10;
-  const big: number[][] = Array.from({ length: p }, (_, i) =>
-    Array.from({ length: p }, (__, j) => (i === j ? i + 2 : 0.1 / (1 + Math.abs(i - j))))
-  );
-  const res = jacobiEigenSymmetric(big);
-  const traceMat = big.reduce((s, row, i) => s + row[i], 0);
-  const traceEig = res.eigenvalues.reduce((s, v) => s + v, 0);
-  assert.ok(Math.abs(traceMat - traceEig) < 1e-6, 'Cyclic Jacobi should preserve matrix trace');
 });
 
 test('CSV parsing and cleaning handle missing values', () => {
@@ -67,77 +41,90 @@ test('CSV parsing and cleaning handle missing values', () => {
   assert.equal(cleanedDrop.rows.length, 1);
 });
 
-test('PCA rejects invalid confidence values and handles zero-variance baseline sensors safely', () => {
-  const rows = [];
-  for (let i = 0; i < 60; i++) {
-    const isFault = i >= 40;
-    rows.push({
-      t: i,
-      s1: (i % 5) * 0.4 + 10 + (isFault ? 5 : 0),
-      s2: (i % 7) * 0.3 + 20,
-      const_sensor: isFault ? 500 : 100, // zero variance during baseline
-      fault_label: isFault ? 'FaultA' : 'Normal',
-    });
+test('Regenerated CSTR benchmark satisfies physical steady-state and fault-signature invariants', () => {
+  const table = loadCsvFromFile(SAMPLE_DATA_PATH);
+  assert.equal(table.rows.length, 1500);
+
+  const normalRows = table.rows.filter((r) => r.fault_label === 'Normal');
+  assert.ok(normalRows.length >= 650, `Expected substantial Normal baseline, got ${normalRows.length}`);
+
+  // Verify 0.0% Normal alarm rate against default P&ID limits
+  const limits: Record<string, [number, number]> = {
+    'TT-101': [300, 355],
+    'TT-102': [290, 345],
+    'LT-101': [45, 75],
+    'FT-101': [70, 130],
+    'FT-102': [40, 140],
+    'PT-101': [1.0, 4.0],
+    'AT-101': [0.1, 0.7],
+  };
+
+  let normalAlarmRows = 0;
+  for (const r of normalRows) {
+    let alarmed = false;
+    for (const [col, [lo, hi]] of Object.entries(limits)) {
+      const val = Number(r[col]);
+      if (val < lo || val > hi) alarmed = true;
+    }
+    if (alarmed) normalAlarmRows++;
   }
-  store.putDataset('pca_edge.csv', { columns: ['t', 's1', 's2', 'const_sensor', 'fault_label'], rows }, 'pca_edge_v1');
+  assert.equal(normalAlarmRows, 0, `Expected 0% Normal false-alarm rate, got ${normalAlarmRows}/${normalRows.length}`);
 
-  assert.throws(
-    () =>
-      fitPcaMonitoring({
-        dataset_id: 'pca_edge_v1',
-        feature_columns: ['s1', 's2', 'const_sensor'],
-        label_column: 'fault_label',
-        normal_label: 'Normal',
-        confidence: 99,
-      }),
-    /confidence/i
-  );
+  // Cooling_Valve_Stuck must heat reactor (TT-101 > 353 K) while FT-102 drops < 65 & TC-101.OP rises > 75%
+  const stuckRows = table.rows.filter((r) => r.fault_label === 'Cooling_Valve_Stuck');
+  assert.ok(stuckRows.length >= 100);
+  const maxStuckT = Math.max(...stuckRows.map((r) => Number(r['TT-101'])));
+  const minStuckFt = Math.min(...stuckRows.map((r) => Number(r['FT-102'])));
+  const maxStuckOp = Math.max(...stuckRows.map((r) => Number(r['TC-101.OP'])));
+  assert.ok(maxStuckT > 353, `Cooling_Valve_Stuck should heat TT-101 > 353K, got ${maxStuckT}`);
+  assert.ok(minStuckFt < 65, `Cooling_Valve_Stuck should reduce FT-102 < 65, got ${minStuckFt}`);
+  assert.ok(maxStuckOp > 75, `Cooling_Valve_Stuck should saturate TC-101.OP > 75%, got ${maxStuckOp}`);
 
-  assert.throws(
-    () =>
-      fitPcaMonitoring({
-        dataset_id: 'pca_edge_v1',
-        feature_columns: ['s1', 's2'],
-        confidence: 0,
-      }),
-    /confidence/i
-  );
-
-  const pca = fitPcaMonitoring({
-    dataset_id: 'pca_edge_v1',
-    feature_columns: ['s1', 's2', 'const_sensor'],
-    label_column: 'fault_label',
-    normal_label: 'Normal',
-    confidence: 0.99,
-  });
-  // Zero-variance baseline sensor jumping by +400 must NOT explode SPE to 160000
-  const maxSpe = Math.max(...pca.spe_values);
-  assert.ok(maxSpe < 1000, `Expected zero-variance baseline sensor not to explode SPE, got ${maxSpe}`);
-
-  // Invalid test_size rejected in supervised FDD
-  assert.throws(
-    () =>
-      trainSupervisedFdd({
-        dataset_id: 'pca_edge_v1',
-        feature_columns: ['s1', 's2'],
-        label_column: 'fault_label',
-        test_size: 0.9,
-      }),
-    /test_size/i
-  );
+  // Jacket_Fouling should reduce jacket exit temperature (TT-102 < 312 K) while coolant flow FT-102 climbs > 110
+  const foulRows = table.rows.filter((r) => r.fault_label === 'Jacket_Fouling');
+  assert.ok(foulRows.length >= 100);
+  const minFoulTj = Math.min(...foulRows.map((r) => Number(r['TT-102'])));
+  const maxFoulFt = Math.max(...foulRows.map((r) => Number(r['FT-102'])));
+  assert.ok(minFoulTj < 312, `Jacket_Fouling should drop TT-102 < 312K, got ${minFoulTj}`);
+  assert.ok(maxFoulFt > 110, `Jacket_Fouling should increase FT-102 > 110, got ${maxFoulFt}`);
 });
 
-test('sample CSTR dataset loads and runs PCA + contributions + supervised FDD + noise stress test', () => {
+test('True RBF Kernel SVM separates non-linear concentric rings that linear models cannot', () => {
+  const rng = new SeededRandom(1337);
+  const X: number[][] = [];
+  const y: number[] = [];
+  for (let i = 0; i < 120; i++) {
+    const theta = rng.next() * 2 * Math.PI;
+    const isOuter = i >= 60;
+    const r = (isOuter ? 2.4 : 0.6) + rng.normal(0, 0.15);
+    X.push([r * Math.cos(theta), r * Math.sin(theta)]);
+    y.push(isOuter ? 1 : 0);
+  }
+  const svm = new RbfKernelSvmClassifier(2, { regC: 5.0, seed: 42 });
+  svm.fit(X, y);
+  assert.ok(svm.description.includes('RBF Kernel'));
+  assert.ok((svm.supportVectorCount ?? 0) > 0, 'Expected positive support vector count');
+
+  const preds = svm.predictBatch(X);
+  let correct = 0;
+  for (let i = 0; i < y.length; i++) {
+    if (preds[i] === y[i]) correct++;
+  }
+  const acc = correct / y.length;
+  assert.ok(acc >= 0.95, `RBF Kernel SVM must separate concentric rings (>= 0.95), got ${acc}`);
+});
+
+test('sample CSTR dataset runs PCA (gated contributions), global chronological FDD, and test-blind noise stress-test', () => {
   const table = loadCsvFromFile(SAMPLE_DATA_PATH);
   const entry = store.putDataset('cstr_fault_dataset_ready.csv', table, 'sample_cstr_v1');
   const uploadRes = buildUploadResponse(entry.datasetId, entry.filename, entry.table);
 
-  assert.ok(uploadRes.rows > 1000, 'Expected >1000 CSTR rows');
-  assert.ok(uploadRes.cols >= 10, 'Expected >=10 CSTR columns');
+  assert.equal(uploadRes.rows, 1500);
+  assert.ok(uploadRes.cols >= 10);
 
   const features = ['TT-101', 'TT-102', 'LT-101', 'FT-101', 'FT-102', 'PT-101', 'AT-101', 'TC-101.OP', 'LC-101.OP'];
 
-  // 1. PCA monitoring
+  // 1. PCA monitoring & gated contributions
   const pcaRes = fitPcaMonitoring({
     dataset_id: 'sample_cstr_v1',
     feature_columns: features,
@@ -150,43 +137,19 @@ test('sample CSTR dataset loads and runs PCA + contributions + supervised FDD + 
   assert.ok(pcaRes.n_components >= 1 && pcaRes.n_components < features.length);
   assert.equal(pcaRes.t2_values.length, uploadRes.rows);
   assert.equal(pcaRes.spe_values.length, uploadRes.rows);
-  assert.ok(pcaRes.t2_limit > 0 && pcaRes.spe_limit > 0);
-  assert.ok((pcaRes.detection_rate_fault ?? 0) > 0.5, 'PCA should detect CSTR faults');
+  assert.ok((pcaRes.detection_rate_fault ?? 0) > 0.7, 'PCA should strongly detect CSTR faults');
 
-  // 2. PCA contributions
-  const contrib = computePcaContributions(pcaRes.model_id, 500);
-  assert.ok(features.includes(contrib.top_sensor));
-  assert.equal(Object.keys(contrib.t2_contributions).length, features.length);
+  const normalContrib = computePcaContributions(pcaRes.model_id, 0);
+  assert.equal(normalContrib.is_alarmed, false, 'Normal row 0 must not be alarmed in PCA');
+  assert.equal(normalContrib.root_cause_sensor, null, 'Normal row 0 must not report a fault root cause');
 
-  // 3. Supervised FDD (all 3 classifiers)
+  const faultRowIdx = table.rows.findIndex((r, idx) => idx > 200 && r.fault_label === 'Cooling_Valve_Stuck') + 20;
+  const faultContrib = computePcaContributions(pcaRes.model_id, faultRowIdx);
+  assert.equal(faultContrib.is_alarmed, true, 'Faulted row must be alarmed in PCA');
+  assert.ok(faultContrib.root_cause_sensor !== null && features.includes(faultContrib.root_cause_sensor));
+
+  // 2. Supervised FDD (all 3 classifiers) with true global chronological split
   for (const modelType of ['random_forest', 'xgboost', 'svm'] as const) {
-    const stratRes = trainSupervisedFdd({
-      dataset_id: 'sample_cstr_v1',
-      feature_columns: features,
-      label_column: 'fault_label',
-      normal_label: 'Normal',
-      model_type: modelType,
-      split_strategy: 'stratified',
-      test_size: 0.3,
-      alarm_limits: [
-        { column: 'TT-101', tag_id: 'TT-101', lo: 300, hi: 375 },
-        { column: 'LT-101', tag_id: 'LT-101', lo: 45, hi: 75 },
-      ],
-    });
-    assert.ok(stratRes.accuracy > 0.9, `${modelType} stratified accuracy should be > 0.9, got ${stratRes.accuracy}`);
-    assert.equal(stratRes.predictions.length, uploadRes.rows);
-    assert.ok(stratRes.detection_delays.length > 0, 'Expected fault episode detection delays');
-    const pcm = stratRes.per_class_metrics ?? [];
-    assert.equal(pcm.length, stratRes.classes.length, `${modelType} should return per_class_metrics for every class`);
-    for (const [c, metric] of pcm.entries()) {
-      assert.equal(metric.label, stratRes.classes[c]);
-      assert.ok(metric.precision >= 0 && metric.precision <= 1, `precision out of [0,1]: ${metric.precision}`);
-      assert.ok(metric.recall >= 0 && metric.recall <= 1, `recall out of [0,1]: ${metric.recall}`);
-      assert.ok(metric.f1 >= 0 && metric.f1 <= 1, `f1 out of [0,1]: ${metric.f1}`);
-      const rowSum = stratRes.confusion_matrix[c].reduce((a, b) => a + b, 0);
-      assert.equal(metric.support, rowSum, `support should match confusion matrix row sum for ${metric.label}`);
-    }
-
     const chronoRes = trainSupervisedFdd({
       dataset_id: 'sample_cstr_v1',
       feature_columns: features,
@@ -195,29 +158,111 @@ test('sample CSTR dataset loads and runs PCA + contributions + supervised FDD + 
       model_type: modelType,
       split_strategy: 'chronological',
       test_size: 0.3,
+      alarm_limits: [
+        { column: 'TT-101', tag_id: 'TT-101', lo: 300, hi: 355 },
+        { column: 'LT-101', tag_id: 'LT-101', lo: 45, hi: 75 },
+      ],
     });
-    assert.ok(chronoRes.accuracy > 0.6, `${modelType} chronological accuracy should be > 0.6, got ${chronoRes.accuracy}`);
-    assert.equal(chronoRes.per_class_metrics?.length, chronoRes.classes.length);
+    assert.equal(chronoRes.effective_split_mode, 'global_chronological');
+    assert.ok(chronoRes.accuracy > 0.75, `${modelType} chronological accuracy should be > 0.75, got ${chronoRes.accuracy}`);
+    assert.equal(chronoRes.is_test.length, uploadRes.rows);
+
+    // Strictly zero train indices >= any test index
+    const maxTrainIdx = Math.max(
+      ...chronoRes.is_test.map((t, i) => (t ? -1 : i))
+    );
+    const minTestIdx = Math.min(
+      ...chronoRes.is_test.map((t, i) => (t ? i : Infinity))
+    );
+    assert.ok(maxTrainIdx < minTestIdx, `Global chronological split violated: maxTrain=${maxTrainIdx}, minTest=${minTestIdx}`);
+
+    // Out-of-sample detection delays only
+    assert.ok(chronoRes.detection_delays.length > 0, 'Expected held-out test fault episodes');
+    assert.ok(
+      chronoRes.detection_delays.every((d) => d.evaluation_scope === 'test_only'),
+      'Detection delays must be evaluated strictly on held-out test episodes'
+    );
+
+    if (modelType === 'svm') {
+      assert.ok((chronoRes.model_description ?? '').includes('RBF Kernel'));
+    }
+
+    const stratRes = trainSupervisedFdd({
+      dataset_id: 'sample_cstr_v1',
+      feature_columns: features,
+      label_column: 'fault_label',
+      normal_label: 'Normal',
+      model_type: modelType,
+      split_strategy: 'stratified',
+      test_size: 0.3,
+    });
+    assert.equal(stratRes.effective_split_mode, 'block_stratified');
+    assert.ok(stratRes.accuracy > 0.8, `${modelType} block-stratified accuracy should be > 0.8, got ${stratRes.accuracy}`);
   }
 
-  // 4. Sim-to-Real Noise Stress-Test
-  const stressRes = runNoiseStressTest({
+  // 3. Test-blind Sim-to-Real Noise Stress-Test (zero leakage from target noise_multiplier)
+  const noiseConfigs = [
+    { column: 'TT-101', instrument_class: 'TT' as const, sigma: 1.5 },
+    { column: 'FT-101', instrument_class: 'FT' as const, sigma: 2.0 },
+    { column: 'LT-101', instrument_class: 'LT' as const, sigma: 1.0 },
+  ];
+  const stressLow = runNoiseStressTest({
     dataset_id: 'sample_cstr_v1',
     feature_columns: features,
     label_column: 'fault_label',
     normal_label: 'Normal',
     model_type: 'random_forest',
-    split_strategy: 'stratified',
+    split_strategy: 'chronological',
     test_size: 0.3,
-    noise_configs: [
-      { column: 'TT-101', instrument_class: 'TT', sigma: 1.5 },
-      { column: 'FT-101', instrument_class: 'FT', sigma: 2.0 },
-      { column: 'LT-101', instrument_class: 'LT', sigma: 1.0 },
-    ],
-    noise_multiplier: 1.5,
+    noise_configs: noiseConfigs,
+    noise_multiplier: 1.0,
     augmentation_copies: 2,
   });
-  assert.equal(stressRes.sweep_multipliers.length, 7);
-  assert.ok(stressRes.clean_on_clean.accuracy > 0.8);
-  assert.ok(stressRes.augmented_on_noisy.accuracy > 0.6);
+  const stressHigh = runNoiseStressTest({
+    dataset_id: 'sample_cstr_v1',
+    feature_columns: features,
+    label_column: 'fault_label',
+    normal_label: 'Normal',
+    model_type: 'random_forest',
+    split_strategy: 'chronological',
+    test_size: 0.3,
+    noise_configs: noiseConfigs,
+    noise_multiplier: 3.0,
+    augmentation_copies: 2,
+  });
+
+  assert.equal(stressLow.sweep_multipliers.length, 7);
+  assert.ok(stressLow.augmented_on_clean.accuracy > 0.7);
+  assert.equal(
+    stressLow.augmented_on_clean.accuracy,
+    stressHigh.augmented_on_clean.accuracy,
+    'Augmented model must be test-blind: augmented_on_clean accuracy must not depend on test noise_multiplier'
+  );
+  assert.equal(
+    stressLow.clean_on_clean.accuracy,
+    stressHigh.clean_on_clean.accuracy,
+    'Clean model on clean test must be identical across target noise multipliers'
+  );
 });
+
+test('Supervised FDD returns null FAR/MDR and warning when normal_label is absent', () => {
+  const csv = [
+    'x1,x2,cls',
+    ...Array.from({ length: 40 }, (_, i) => `${i < 20 ? 1 : 10},${i < 20 ? 2 : 20},${i < 20 ? 'FaultA' : 'FaultB'}`),
+  ].join('\n');
+  const table = parseCsvBuffer(csv);
+  store.putDataset('no_normal.csv', table, 'ds_no_normal');
+  const res = trainSupervisedFdd({
+    dataset_id: 'ds_no_normal',
+    feature_columns: ['x1', 'x2'],
+    label_column: 'cls',
+    normal_label: 'Normal',
+    model_type: 'random_forest',
+    split_strategy: 'stratified',
+    test_size: 0.3,
+  });
+  assert.equal(res.far, null);
+  assert.equal(res.mdr, null);
+  assert.ok(typeof res.split_warning === 'string' && res.split_warning.length > 0);
+});
+

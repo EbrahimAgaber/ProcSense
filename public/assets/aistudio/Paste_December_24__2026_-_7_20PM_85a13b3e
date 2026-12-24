@@ -1,0 +1,152 @@
+# ProcSense — End-to-End Critical Assessment
+
+**Scope:** Read-only scientific, engineering, and empirical runtime audit of [ProcSense](file:///home/antigravity/EbrahimAgaber/ProcSense) (*Process Intelligence Workbench* v0.2.0) conducted by a 6-specialist swarm:
+- **Chemical Engineering & Process Control Scientist** (`chem-scientist`)
+- **ML & FDD Research Scientist** (`ml-scientist`)
+- **Industrial Statistician & DOE/RSM Scientist** (`stats-scientist`)
+- **Principal Backend, Data & Security Engineer** (`backend-engineer`)
+- **Staff Frontend & Data Visualization Engineer** (`frontend-engineer`)
+- **Principal QA & Runtime Verification Engineer** (`qa-verifier`)
+
+---
+
+## Executive Verdict
+
+ProcSense has an ambitious, cohesive product vision and a clean green build baseline (`npm run lint`: 0 errors; `npm test`: 24/24 passing in `12.3s`; `npm run build`: succeeds). Many core statistical primitives (ASTM SPC constants, time-varying EWMA, tabular CUSUM, Stephens Anderson–Darling, PRESS $R^2$, Lack-of-Fit ANOVA, and Alcala–Qin CDC contribution sums) are implemented accurately.
+
+However, **the application is not yet scientifically valid or production-safe**. Three cross-cutting systemic flaws undermine its flagship claims:
+
+1. **Flagship Benchmark Invalidation (Physics + ML Split Interaction):** The built-in 1,500-minute CSTR dataset extinguishes at $t = 0 \to 2\text{ min}$, causing **100% of "Normal" rows (820/820)** to sit in CRITICAL plant alarm (`alarm_delay_steps = 0` for all faults) while physically inverting `Cooling_Valve_Stuck`. Simultaneously, the chronological ML splitter silently falls back to a per-class 70/30 tail split, forcing ML detection delays to `70%` of each episode (`-112` to `-133` steps disadvantage).
+2. **Scientific & Algorithmic Misrepresentation:** The "Exothermic CSTR Pilot-Plant Simulator" is a unit-blind coded quadratic polynomial; "SVM (RBF)" / "Linear SVM" is actually 80-D Random Fourier Features + softmax logistic regression; the Sim-to-Real Noise Stress-Test trains on the exact test noise multiplier ("teaching to the test"); OLS fails catastrophically on offset/small-scale predictors; RSM optimization stalls on spherical boundaries and extrapolates outside Box–Behnken regions; and "ISO 22514-2 Percentile" capability has ~2× (+99%) optimistic bias at $n \ge 20$.
+3. **Production Security, Stability & Performance Gaps:** Unauthenticated global in-memory state leaks datasets across users; `POST /api/doe/analyze` allows a trivial $5^k$ CPU hang; 6 reproducible HTTP 500 crashes are silently swallowed with zero logging; synchronous ML/noise runs block the Node event loop for `>1.2s`; and the frontend suffers $O(N^2)$ replay recomputation, 60 ms full Plotly redraws, async click-binding races, and zero `AbortController` request cancellation.
+
+---
+
+## Empirical Baseline (`qa-verifier`)
+
+| Check | Command | Result | Key Observations |
+|---|---|---|---|
+| **Typecheck** | `npm run lint` | **PASS** (0 errors) | Frontend + server strict TS clean (though `noUnusedLocals`/`noUnusedParameters` disabled in frontend). |
+| **Unit Tests** | `npm test` | **PASS** (24/24, `12.30s`) | `doe.test.ts` (7), `fdd.test.ts` (6), `stats.test.ts` (11). Test #13 takes `9.80s` (80% of runtime). |
+| **Production Build** | `npm run build` | **PASS** (`35.4s` client, `18ms` server) | Oversized chunks: `vendor-plotly` (`4,682 kB` / `1,418 kB` gz), `vendor-export` (`575 kB` / `171 kB` gz). |
+| **Dependency Audit** | `npm audit` | **6 vulnerabilities** | 1 Critical (`jspdf`), 3 High (`dompurify`, `unzipper`/`exceljs`), 2 Moderate (`csv-parse`, `uuid`). |
+| **Test Coverage Gaps** | Static + runtime audit | **0% on 5 layers** | Zero tests for Express routes (`server/routes.ts`), CSV/XLSX I/O, `SessionStore`, `classifiers.ts` unit invariants, and all 20 frontend files. |
+
+---
+
+## Critical Findings (P0)
+
+### 1. Built-in CSTR Dataset Extinguishes at $t = 2\text{ min}$ → 100% Normal False-Alarm Rate & Inverted Faults
+- **Domain:** Chemical Engineering (`chem-scientist`)
+- **Locations:** [cstr_fault_dataset_ready.csv](file:///home/antigravity/EbrahimAgaber/ProcSense/sample_data/cstr_fault_dataset_ready.csv), [defaultCstrFlowsheet.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/data/defaultCstrFlowsheet.ts#L85), [fddService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/fddService.ts#L591-L671)
+- **Evidence:** Starting near `TT-101 = 350.13 K` at $t=0$, the reactor quenches by $t=2\text{ min}$ to a cold steady state (`304.86 ± 0.49 K`, `AT-101 = 0.980 mol/L` ≈ 2% conversion instead of ~70–75%). Because `TT-101` is 45 K below `TC-101`'s 350 K setpoint, `TC-101.OP` saturates at `0.0%` for 1,498/1,500 rows, `FT-102` clamps at `5.0 L/min`, and `PT-101` clamps at `1.200 bar`.
+- **Impact:**
+  - **820/820 Normal rows (100%)** fire 5–6 simultaneous CRITICAL alarms against `DEFAULT_TAG_REGISTRY`, forcing `alarm_delay_steps = 0` on all 4 fault episodes.
+  - **`Cooling_Valve_Stuck`** (rows 360–519) increases coolant flow 7× (`5 → 35 L/min`), *cooling* the reactor instead of causing exothermic runaway.
+  - **`Jacket_Fouling`** (rows 890–1079) shifts `TT-101` by only `0.05 K` (<1/5 of sensor noise) with zero controller response.
+  - Startup quench (rows 0–15), post-disturbance cooldown (790–820), and sensor recalibration snap (1340) are mislabeled `Normal`, contaminating PCA/SPC baselines.
+
+### 2. Broken Chronological Split Fallback & Catastrophic Detection-Delay Bias
+- **Domain:** ML / FDD (`ml-scientist`)
+- **Locations:** [fddService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/fddService.ts#L410-L458) (`splitIndices`), [fddService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/fddService.ts#L591-L671) (`computeDetectionDelays`)
+- **Evidence:** `splitIndices` requires all classes on both sides of a single chronological cutoff (`cutoff = 1050`), which fails whenever faults occur sequentially. It silently falls back to a per-class 70/30 tail split:
+  - Leaks future faults into training for past test faults and splits every episode across adjacent time steps (`t → t+1`) with zero embargo.
+  - Because the first 70% of each fault episode is in TRAIN while `computeDetectionDelays` measures `mlDet - start` only over `epTestIndices`, the earliest possible ML detection is `start + 0.7 * len` (empirically verified: `ml_delay_steps = 112–133` for RF on CSTR).
+  - Under `stratified` split, `t±1` neighbor leakage inflates RF accuracy from `68.7%` to `96.9%`. Confirmation logic (line 634) also checks consecutive *test* indices rather than consecutive timestamps.
+
+### 3. Severe Algorithm Misrepresentation: "SVM (RBF)" / "Linear SVM" Is Actually RFF Softmax Logistic Regression
+- **Domain:** ML / FDD (`ml-scientist`)
+- **Locations:** [classifiers.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/classifiers.ts#L636-L801) (`RbfKernelClassifier`), [FDDLabView.tsx](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/components/fdd/FDDLabView.tsx#L798), [DOCUMENTATION.md](file:///home/antigravity/EbrahimAgaber/ProcSense/DOCUMENTATION.md#L72)
+- **Evidence:** UI displays `SVM (RBF)` and `DOCUMENTATION.md` documents `Linear SVM (One-vs-Rest)` with hinge loss. The actual code projects inputs through 80-D Random Fourier Features ($\mathcal{O}(1/\sqrt{D}) \approx 11\%$ kernel approximation error) and trains L2-regularized multinomial softmax cross-entropy with 110 epochs of full-batch Adam—no hinge loss, no margin maximization, no support vectors.
+
+### 4. Target-Noise Leakage ("Teaching to the Test") in Sim-to-Real Noise Stress-Test
+- **Domain:** ML / FDD (`ml-scientist`)
+- **Locations:** [fddService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/fddService.ts#L841-L896) (`runNoiseStressTest`), [classifiers.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/classifiers.ts#L713)
+- **Evidence:** `augModel` is retrained on copies perturbed at `[0.60, 1.05] × appliedSigmas`, where `appliedSigmas = baseSigmas * noiseMultiplier` is the exact test-time noise level. Row duplication (`1 + augmentationCopies`, default 4×) also weakens L2/Hessian regularization by 4× in `RbfKernelClassifier` and `GradientBoostedClassifier`, confounding the clean-vs-augmented comparison, and `augmented_on_clean` is never reported.
+
+### 5. Uncentered/Unscaled OLS Normal Equations Cause Catastrophic Cancellation & False Singularity
+- **Domain:** Industrial Statistics (`stats-scientist`)
+- **Locations:** [statsService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/statsService.ts#L850-L868), [mathStats.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/mathStats.ts#L356-L399)
+- **Evidence:** Forming $X^T X$ on raw predictors squares condition number ($\kappa(X^T X) = \kappa(X)^2$). With large-offset predictors (e.g., Unix timestamps $1.7 \times 10^9 + i$) or trace concentrations ($x \sim 10^{-7}$), `invertMatrix`'s absolute `1e-12` pivot threshold falsely throws `Matrix is singular or rank-deficient` even on an exact noiseless line $y = 10 + 2i$ (verified numerically).
+
+### 6. RSM Optimizer Stalls on Spherical Boundaries ($\|x\| \le \alpha$)
+- **Domain:** Experimental Design (`stats-scientist`)
+- **Locations:** [doeService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/doeService.ts#L628-L704)
+- **Evidence:** Axis-aligned and 45° steps that exit the sphere are rejected without radial projection, stalling optimization along curved boundary arcs. Verified on 2-factor rotatable CCD ($y = 10 + 3A + 2B$: stalls at `(1.275, 0.613)` vs. exact `(1.177, 0.785)`) and 3-factor rotatable CCD ($y = 50 + 4A + 4B + 4C$: returns asymmetric `(1.293, 0.671, 0.841)` vs. exact `(0.971, 0.971, 0.971)`). Single-start refinement also risks local optima.
+
+### 7. Unauthenticated Global Shared In-Memory State (Cross-User Data Exposure)
+- **Domain:** Backend & Security (`backend-engineer`)
+- **Locations:** [store.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/store.ts#L121-L198), [routes.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/routes.ts#L102-L213)
+- **Evidence:** Process-wide singleton `SessionStore` has no authentication or tenant scoping. `GET /api/data` lists all users' uploaded datasets; any caller can read, export, or delete another user's plant data. Uploading 50 files evicts all other users' datasets (`MAX_DATASETS = 50`). All state is lost on restart.
+
+### 8. Trivial Event-Loop Hang (Algorithmic DoS) & Memory Amplification / XLSX Zip-Bomb OOM
+- **Domain:** Backend & Security (`backend-engineer`, verified by `qa-verifier`)
+- **Locations:** [doeService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/doeService.ts#L309-L313), [doeService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/doeService.ts#L633-L651), [dataService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/dataService.ts#L123-L249), [routes.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/routes.ts#L44-L47)
+- **Evidence:**
+  - `POST /api/doe/analyze` has no upper bound on `factors.length`; sending `k = 14` triggers $5^{14} \approx 6.1 \times 10^9$ synchronous iterations, freezing the server at 100% CPU indefinitely.
+  - `multer.memoryStorage()` (25 MB) → UTF-8 string → `csv-parse/sync` → `Record<string, CellValue>[]` expands RAM ~5–10× (~150–250 MB per upload) with no byte budget across 50 datasets + 50 PCA `xScaled` copies.
+  - `exceljs` loads untrusted `.xlsx` buffers with no uncompressed size/row guard (zip-bomb OOM).
+  - Live runtime measurements (`qa-verifier`): `POST /api/fdd/noise-stress-test` (`1,301ms`) stalled concurrent `GET /api/health` for **`1,272ms`**; `xgboost` training blocked the event loop for **`1,232ms`**.
+
+---
+
+## High Findings (P1)
+
+### Chemical Engineering & Process Control (`chem-scientist`)
+- **Fake "Exothermic CSTR Pilot-Plant Simulator" & DOE DOF Violation** ([doeService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/doeService.ts#L170-L212), [useWorkbenchStore.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/store/useWorkbenchStore.ts#L251-L255)): `simulatePilotResponses` evaluates a hardcoded quadratic polynomial in *coded* coordinates `x0..x3`, ignoring physical units/bounds and guaranteeing zero true Lack-of-Fit. Default DOE factors treat `TT-101`, `FT-101`, and `FT-102` as 3 independent inputs, violating steady-state CSTR energy-balance degrees of freedom.
+- **ISA-5.1 P&ID Compliance Violations** ([defaultCstrFlowsheet.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/data/defaultCstrFlowsheet.ts#L58-L273), [ISAEquipmentNodes.tsx](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/components/pid/ISAEquipmentNodes.tsx#L417-L495)): Control valves tagged `V-1..V-3` (ISA-5.1 `V` = Vessel, should be `FV/LV/TV-101`); transmitters wired inline as solid `process` piping (`AT-101` is a dead-end sink); field sensor bubbles draw a solid midline (which denotes panel/control-room mounting in ISA-5.1); missing `FO`/`FC` valve fail-safes, `PSV`, and `TSHH`; duplicate tag-to-column mapping (`TC-101` & `V-3` both map to `TC-101.OP` with conflicting alarm limits).
+- **Missing ISA-18.2 Alarm Management & Operator Mismatch** ([useWorkbenchStore.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/store/useWorkbenchStore.ts#L186-L193), [fddService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/fddService.ts#L608-L611)): No deadband/hysteresis, on/off-delay, or chattering detection; frontend uses `>=`/`<=` while backend uses strict `>`/`<`.
+- **Undirected 1-Hop Fault Propagation** ([useWorkbenchStore.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/store/useWorkbenchStore.ts#L691-L699)): Propagates bidirectionally (upstream and downstream) across both `process` and `signal` edges for 1 hop only.
+
+### Machine Learning & FDD (`ml-scientist`)
+- **Unconditional PCA Root-Cause Highlighting** ([fddService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/fddService.ts#L379-L396), [useWorkbenchStore.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/store/useWorkbenchStore.ts#L641-L699)): `top_sensor` normalizes $T^2$ and SPE contributions 50/50 regardless of UCL exceedance, and P&ID overlays flag `isRootCause: true` even on completely normal rows (`T² = 0.66 << 13.43`, `SPE = 0.21 << 2.75`).
+- **PCA Rank Deficiency, Zero-Variance Blinding & Phase I FAR** ([fddService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/fddService.ts#L126-L298)): `k` is not capped by numerical rank ($\lambda_c$ clamped to `1e-9` explodes $T^2$ on collinear/$n < p$ data); constant baseline sensors are silently zeroed across fault rows; `alarm_rate_normal` is computed in-sample (`7.32%` at 99% confidence on CSTR) and baseline fallback on label mismatch is silent.
+- **Deceptive `0%` FAR/MDR & Unmarked In-Sample Replay** ([fddService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/fddService.ts#L528-L553), [LiveReplayBar.tsx](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/components/replay/LiveReplayBar.tsx#L125-L175)): Missing `normalLabel` returns `0.00%` FAR/MDR instead of `null`; Live Replay displays memorized training predictions without an `is_test` indicator.
+- **Noise Stress-Test Statistical Flaws** ([fddService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/fddService.ts#L808-L896)): Single unpaired Monte Carlo draws cause noisy non-monotonic curves; UI allows `augCopies = 0` but backend clamps to `1..8`; unbounded Gaussian noise creates negative flows/concentrations/valve openings.
+
+### Industrial Statistics & DOE/RSM (`stats-scientist`)
+- **+99% Optimistic Bias in "ISO 22514-2 Percentile" Capability** ([statsService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/statsService.ts#L739-L759)): Uses raw empirical quantiles at $n \ge 20$ to estimate $P_{0.135}/P_{99.865}$ (which requires $n \gtrsim 1000$ or parametric fitting). Verified via 500-trial Monte Carlo on $\text{Exp}(1)$, $n=25$, true $C_p = 1.000$: returns mean `1.991`. Also labels overall $P_p/P_{pk}$ as $C_p/C_{pk}$.
+- **RSM Experimental Region Mismatch** ([doeService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/doeService.ts#L597-L619)): `maxDesignAbs > 1.01` sets `useSphericalRegion = false` for Box–Behnken (extrapolating to unmeasured corners `(1,1,1)` at $\|x\| = \sqrt{3}$), while 3-factor rotatable CCD ($\alpha = 1.6818 < \sqrt{3}$) excludes its own 8 factorial corners.
+- **Nelson/Western Electric Rule 4 Misses `[0, 1]` Violations** ([statsService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/statsService.ts#L191-L211)): `i >= 2` gate + current-point condition misses 2-of-3 $>2\sigma$ violations occurring in the first two points.
+- **Invalid `2 * coef` Effect for Quadratic Terms** ([doeService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/doeService.ts#L502)): `square` terms span $[0, 1]$, not $[-1, 1]$; `effect` should be `null`.
+
+### Backend, Security & Live Runtime (`backend-engineer` + `qa-verifier`)
+- **6 Reproducible HTTP 500 Crashes + Zero Logging** ([routes.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/routes.ts#L70-L78)): Empirically triggered `500 Internal server error` via float `n_components: 2.5`, `alarm_limits: [null]`, `noise_configs: [null]`, `factors: [null, null]`, and DOE `runs` with `null` or missing `coded`—none logged to stderr/server log.
+- **Missing Security Hardening** ([server.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server.ts#L11-L16)): Hardcodes `HOST = '0.0.0.0'`, lacks `helmet`, rate limiting, and request timeouts; prototype pollution vectors in `doeService.ts` (`f.id` / `hold_values` unchecked); CSV formula injection on export ([dataService.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/server/dataService.ts#L439-L456)); 6 `npm audit` vulnerabilities (including Critical `jspdf@2.5.2`).
+
+### Frontend & Visualization (`frontend-engineer`)
+- **$O(N^2)$ Live Replay & 60 ms Plotly Re-render Storm** ([ISAEquipmentNodes.tsx](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/components/pid/ISAEquipmentNodes.tsx#L6-L31), [LiveReplayBar.tsx](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/components/replay/LiveReplayBar.tsx#L32-L45)): 14+ un-memoized ISA nodes each recompute full `computeLiveOverlays()` every 60 ms tick; Split View redraws full 1,500-point Plotly SVGs every tick.
+- **`PlotlyChart` Async Click-Listener Race & Lost Camera/Zoom** ([PlotlyChart.tsx](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/components/common/PlotlyChart.tsx#L50-L127)): `plotlyEl.on('plotly_click', ...)` binds synchronously before async `Plotly.react` resolves; inline `data`/`layout` objects churn `ResizeObserver` and reset zoom/3D camera (no `uirevision`).
+- **Zero `AbortController` Usage** ([client.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/api/client.ts#L68-L88)): `signal?: AbortSignal` is never passed anywhere; rapid interactions in SPC, DOE, FDD, and Live Replay can resolve out of order.
+- **Bundle Bloat** ([PIDStudio.tsx](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/components/pid/PIDStudio.tsx#L12-L13), [PlotlyChart.tsx](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/components/common/PlotlyChart.tsx#L2)): Eagerly loads `jspdf` (344 KB) + `html-to-image` on initial route and ships 4.4 MB monolithic `plotly.js-dist-min` for only 7 trace types.
+- **Cross-Module Sync & Keyboard Hijacking** ([useWorkbenchStore.ts](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/store/useWorkbenchStore.ts#L274-L318), [LiveReplayBar.tsx](file:///home/antigravity/EbrahimAgaber/ProcSense/frontend/src/components/replay/LiveReplayBar.tsx#L47-L81)): 5,000-row client truncation breaks PCA heat on P&ID for rows `>= 5000`; Undo drops `faultNodeMap`; global `Space`/`Arrow`/`Ctrl+Z` hijacking breaks button activation and Split View workflows; `useVesselLevelPct` leaks `LT-101` onto unrelated vessels.
+
+---
+
+## Medium & Low Findings Summary
+
+- **Silent Invalid-Input Coercion (`qa-verifier`):** `noise_multiplier: -2`, `cusum_h: -5`, invalid `chart_type` / `design_type` / `split_strategy` / `model_order` / `goal`, duplicate DOE factor IDs, 2-row supervised training (`accuracy: 0`), and `baseline_rows: 1` all return `200 OK` with corrupted/degenerate results.
+- **Numerical & Statistical Polish (`stats-scientist`):** `jacobiEigenSymmetric` silently clamps negative eigenvalues to `0`; `regIncompleteBetaInv` has 17.6% tail error at `tCritical(1e-6, 1)`; capability mixes within vs. overall sigma for `sigma_level` vs. PPM; Durbin–Watson and Xbar-R ignore row-index gaps; outlier check uses raw residuals instead of studentized residuals; RSM ANOVA omits Linear/Square/2FI block rows; Derringer–Suich lacks custom bounds/weights/multi-response.
+- **ML & Domain Polish (`ml-scientist`, `chem-scientist`):** CDC contribution smearing (add RBC) and wrong CDC formula in [DOCUMENTATION.md](file:///home/antigravity/EbrahimAgaber/ProcSense/DOCUMENTATION.md#L238); tree splits use raw quantiles instead of midpoints; GBDT omits multi-class Hessian factor of `2`; ISA noise sigmas ignore engineering units and corrupt digital controller outputs (`OP`); documentation overstates mechanistic physics and ISA-5.1 compliance.
+- **Backend Data & Express Hygiene (`backend-engineer`):** `@types/express` v5 mismatch with Express v4; `handleRouteError` maps all generic `Error`s to 400 and leaks raw JSZip internals on corrupt `.xlsx`; `detectDelimiter` splits full 25 MB strings; `parseXlsxBuffer` locks `maxCols` to row 1; `cleanTable` rounds imputed values to 6 decimals (zeroing trace values); LRU eviction does not cascade to dependent PCA models; no compression or `server.closeIdleConnections()`.
+- **Frontend UX, Architecture & A11y (`frontend-engineer`):** Monolithic 1.3k–2.0k LOC views (`DOERSMView`, `SPCStatsView`, `FDDLabView`) reset local config on tab switch while keeping stale Zustand results; `SPCStatsView` hardcodes `normal_label: 'Normal'`; hardcoded `min` time units; missing Tailwind token `border-piw-critBorder`; branding mismatch (`Process Workbench` vs. `ProcSense`); P&ID export flashes theme without concurrency guard; missing ARIA tablist/keyboard support in `DOERSMView` and `WorksheetView`; `LiveReplayBar` outside `ErrorBoundary`.
+
+---
+
+## Prioritized Remediation Roadmap
+
+### Phase 0 — Immediate Correctness, Scientific Validity & Security (P0)
+1. **Regenerate CSTR Benchmark Dataset:** Simulate from a stabilized ignited-state CSTR ODE (`TT-101 ≈ 350 K`, `TC-101.OP ≈ 50%`, `<1%` Normal alarm rate) with physically accurate fault directions and clean baseline windows.
+2. **Fix FDD Splitting, Stress-Testing & Model Naming:** Implement episode-level/blocked splitting with embargo gaps and `is_test` mask; decouple noise-augmentation training distribution from test `noiseMultiplier` with normalized regularization + multi-trial Common Random Numbers; rename `svm` to `RBF Kernel Logistic (RFF)` (or implement a true hinge-loss SVM).
+3. **Fix OLS Conditioning & RSM Optimization:** Center/scale predictors or use Householder QR/SVD in `statsService.ts`; replace unprojected RSM grid search with canonical/ridge analysis or multi-start projected optimization using true design radius ($R_{\text{BBD}} = \sqrt{2}$, $R_{\text{CCD}} = \max(\alpha, \sqrt{k})$).
+4. **Lock Down Backend Validation & DoS Vectors:** Add Zod schemas on all routes (cap `factors.length <= 4`, `runs.length <= 500`, reject `null`/invalid enums/`__proto__`); log 500s; default `HOST` to `127.0.0.1`; add `helmet`, rate limiting, and CSV formula neutralization; scope `SessionStore` per authenticated session with byte-size budgets and XLSX zip-bomb guards.
+
+### Phase 1 — High-Impact Engineering, Domain & UX Fixes (P1)
+5. **Scientific Upgrades:** Replace coded quadratic DOE simulator with a mechanistic steady-state CSTR solver (with valid independent DOE factors); fit parametric distributions (Weibull/Lognormal/Johnson) or require $n \ge 1000$ for ISO 22514-2 non-normal capability; gate PCA root-cause highlighting on active UCL exceedance + add RBC and rank capping; fix Nelson Rule 4 `[0, 1]` boundary and `square` effect column.
+6. **ISA-5.1 / ISA-18.2 Fidelity:** Fix valve tags (`FV/LV/TV-101`), separate process piping from instrument taps, remove field-bubble midlines, deduplicate controller/valve alarm specs, add deadband/on-delay hysteresis, and make fault propagation directed (`process` downstream + `signal` causal chain).
+7. **Frontend Performance & Reliability:** Memoize `computeLiveOverlays` once per replay tick + `React.memo` ISA nodes; fix `PlotlyChart` async `plotly_click` binding, mount-only `ResizeObserver`, and `uirevision`; wire `AbortController` across all API calls; dynamically import `jspdf`/`html-to-image` and build a partial Plotly bundle; fix global keyboard hijacking, `faultNodeMap` undo, and 5,000-row replay sync.
+8. **Offload Compute & Patch Dependencies:** Move ML/PCA/XLSX work to `worker_threads`; upgrade `jspdf`, `csv-parse`, and isolate/replace `exceljs`.
+
+### Phase 2 — Maintainability, Testing & Polish (P2)
+9. **Test Suite Expansion:** Add HTTP integration tests for all routes (covering all 6 fixed 500s and enum validation), CSV/XLSX I/O tests, `SessionStore` eviction/TTL tests, classifier unit benchmarks, and frontend component/E2E tests.
+10. **Architecture & A11y:** Split 1.3k–2.0k LOC views into sub-tab modules with lifted Zustand config state; expose `normal_label` in SPC and dynamic time units; add keyboard/ARIA compliance in `DOERSMView` and `WorksheetView`; update `DOCUMENTATION.md` and `README.md` to match verified behavior.

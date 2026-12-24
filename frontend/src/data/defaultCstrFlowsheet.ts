@@ -8,9 +8,9 @@ export function inferInstrumentClass(tagId: string): InstrumentClass {
     upper.startsWith('TC-') ||
     upper.startsWith('LC-') ||
     upper.startsWith('FC-') ||
-    upper.startsWith('PC-') ||
-    upper.startsWith('AC-') ||
-    upper.startsWith('V-')
+    upper.startsWith('FV-') ||
+    upper.startsWith('LV-') ||
+    upper.startsWith('TV-')
   ) {
     return 'OP';
   }
@@ -51,14 +51,14 @@ export const DEFAULT_CSTR_NODES: PIDNode[] = [
   {
     id: 'ft-101',
     type: 'sensor',
-    position: { x: 165, y: 110 },
+    position: { x: 165, y: 105 },
     data: { tagId: 'FT-101', kind: 'sensor', label: 'Feed Flow', subtitle: 'L/min' },
   },
   {
-    id: 'v-1',
+    id: 'fv-101',
     type: 'valve',
     position: { x: 245, y: 220 },
-    data: { tagId: 'V-1', kind: 'valve', label: 'Feed Valve', subtitle: 'FCV' },
+    data: { tagId: 'FV-101', kind: 'valve', label: 'Feed Valve', subtitle: 'FCV' },
   },
   {
     id: 'cstr-101',
@@ -69,7 +69,7 @@ export const DEFAULT_CSTR_NODES: PIDNode[] = [
   {
     id: 'pt-101',
     type: 'sensor',
-    position: { x: 445, y: 25 },
+    position: { x: 445, y: 20 },
     data: { tagId: 'PT-101', kind: 'sensor', label: 'Reactor Press', subtitle: 'bar' },
   },
   {
@@ -91,10 +91,10 @@ export const DEFAULT_CSTR_NODES: PIDNode[] = [
     data: { tagId: 'TT-102', kind: 'sensor', label: 'Jacket Temp', subtitle: 'K' },
   },
   {
-    id: 'v-3',
+    id: 'tv-101',
     type: 'valve',
     position: { x: 425, y: 415 },
-    data: { tagId: 'V-3', kind: 'valve', label: 'Cooling Valve', subtitle: 'TCV' },
+    data: { tagId: 'TV-101', kind: 'valve', label: 'Cooling Valve', subtitle: 'TCV' },
   },
   {
     id: 'ft-102',
@@ -115,15 +115,15 @@ export const DEFAULT_CSTR_NODES: PIDNode[] = [
     data: { tagId: 'LC-101', kind: 'controller', label: 'Level PID', subtitle: 'SP 60%' },
   },
   {
-    id: 'v-2',
+    id: 'lv-101',
     type: 'valve',
     position: { x: 745, y: 425 },
-    data: { tagId: 'V-2', kind: 'valve', label: 'Outlet Valve', subtitle: 'LCV' },
+    data: { tagId: 'LV-101', kind: 'valve', label: 'Outlet Valve', subtitle: 'LCV' },
   },
   {
     id: 'at-101',
     type: 'sensor',
-    position: { x: 890, y: 415 },
+    position: { x: 895, y: 415 },
     data: { tagId: 'AT-101', kind: 'sensor', label: 'Product Conc A', subtitle: 'mol/L' },
   },
 ];
@@ -132,19 +132,19 @@ const processEdgeStyle = { stroke: '#0369a1', strokeWidth: 2.25 };
 const signalEdgeStyle = { stroke: '#b45309', strokeWidth: 1.75, strokeDasharray: '6 4' };
 
 export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
-  // Process streams (solid)
+  // Process streams (solid) — equipment & valves only, never terminating inside a transmitter bubble
   {
-    id: 'e-p101-v1',
+    id: 'e-p101-fv101',
     source: 'p-101',
-    target: 'v-1',
+    target: 'fv-101',
     type: 'smoothstep',
     style: processEdgeStyle,
     markerEnd: { type: MarkerType.ArrowClosed, color: '#0369a1' },
     data: { streamType: 'process' },
   },
   {
-    id: 'e-v1-cstr',
-    source: 'v-1',
+    id: 'e-fv101-cstr',
+    source: 'fv-101',
     target: 'cstr-101',
     type: 'smoothstep',
     style: processEdgeStyle,
@@ -152,17 +152,8 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     data: { streamType: 'process' },
   },
   {
-    id: 'e-ft102-v3',
-    source: 'ft-102',
-    target: 'v-3',
-    type: 'smoothstep',
-    style: processEdgeStyle,
-    markerEnd: { type: MarkerType.ArrowClosed, color: '#0369a1' },
-    data: { streamType: 'process' },
-  },
-  {
-    id: 'e-v3-cstr',
-    source: 'v-3',
+    id: 'e-tv101-cstr',
+    source: 'tv-101',
     target: 'cstr-101',
     targetHandle: 'bottom',
     type: 'smoothstep',
@@ -171,29 +162,36 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     data: { streamType: 'process' },
   },
   {
-    id: 'e-cstr-v2',
+    id: 'e-cstr-lv101',
     source: 'cstr-101',
     sourceHandle: 'right',
-    target: 'v-2',
+    target: 'lv-101',
     type: 'smoothstep',
     style: processEdgeStyle,
     markerEnd: { type: MarkerType.ArrowClosed, color: '#0369a1' },
     data: { streamType: 'process' },
   },
+  // Control & instrument measurement tap signals (dashed ISA-5.1 signal lines)
   {
-    id: 'e-v2-at101',
-    source: 'v-2',
-    target: 'at-101',
-    type: 'smoothstep',
-    style: processEdgeStyle,
-    markerEnd: { type: MarkerType.ArrowClosed, color: '#0369a1' },
-    data: { streamType: 'process' },
-  },
-  // Control & instrument signals (dashed)
-  {
-    id: 's-v1-ft101',
-    source: 'v-1',
+    id: 's-fv101-ft101',
+    source: 'fv-101',
     target: 'ft-101',
+    type: 'smoothstep',
+    style: signalEdgeStyle,
+    data: { streamType: 'signal' },
+  },
+  {
+    id: 's-tv101-ft102',
+    source: 'tv-101',
+    target: 'ft-102',
+    type: 'smoothstep',
+    style: signalEdgeStyle,
+    data: { streamType: 'signal' },
+  },
+  {
+    id: 's-lv101-at101',
+    source: 'lv-101',
+    target: 'at-101',
     type: 'smoothstep',
     style: signalEdgeStyle,
     data: { streamType: 'signal' },
@@ -226,9 +224,9 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     data: { streamType: 'signal' },
   },
   {
-    id: 's-tc101-v3',
+    id: 's-tc101-tv101',
     source: 'tc-101',
-    target: 'v-3',
+    target: 'tv-101',
     type: 'smoothstep',
     style: signalEdgeStyle,
     markerEnd: { type: MarkerType.ArrowClosed, color: '#b45309' },
@@ -237,7 +235,7 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
   {
     id: 's-cstr-tt102',
     source: 'cstr-101',
-    sourceHandle: 'bottom-out',
+    sourceHandle: 'bottom',
     target: 'tt-102',
     type: 'smoothstep',
     style: signalEdgeStyle,
@@ -262,9 +260,9 @@ export const DEFAULT_CSTR_EDGES: PIDEdge[] = [
     data: { streamType: 'signal' },
   },
   {
-    id: 's-lc101-v2',
+    id: 's-lc101-lv101',
     source: 'lc-101',
-    target: 'v-2',
+    target: 'lv-101',
     type: 'smoothstep',
     style: signalEdgeStyle,
     markerEnd: { type: MarkerType.ArrowClosed, color: '#b45309' },
@@ -281,43 +279,32 @@ export const DEFAULT_TAG_REGISTRY: Record<string, TagSpec> = {
     units: 'L/min',
     instrumentClass: 'CUSTOM',
   },
-  'V-1': {
-    tagId: 'V-1',
-    nodeId: 'v-1',
+  'FV-101': {
+    tagId: 'FV-101',
+    nodeId: 'fv-101',
     kind: 'valve',
     description: 'Feed Control Valve',
     units: '%',
     instrumentClass: 'OP',
   },
-  'V-2': {
-    tagId: 'V-2',
-    nodeId: 'v-2',
+  // Valves display live controller output without duplicating ISA-18.2 alarm thresholds owned by LC-101 / TC-101
+  'LV-101': {
+    tagId: 'LV-101',
+    nodeId: 'lv-101',
     kind: 'valve',
     description: 'Reactor Outlet Control Valve',
     units: '%',
     instrumentClass: 'OP',
     mappedColumn: 'LC-101.OP',
-    normalMin: 35,
-    normalMax: 65,
-    lo: 20,
-    hi: 80,
-    lolo: 10,
-    hihi: 92,
   },
-  'V-3': {
-    tagId: 'V-3',
-    nodeId: 'v-3',
+  'TV-101': {
+    tagId: 'TV-101',
+    nodeId: 'tv-101',
     kind: 'valve',
     description: 'Cooling Jacket Control Valve',
     units: '%',
     instrumentClass: 'OP',
     mappedColumn: 'TC-101.OP',
-    normalMin: 30,
-    normalMax: 70,
-    lo: 18,
-    hi: 82,
-    lolo: 8,
-    hihi: 94,
   },
   'CSTR-101': {
     tagId: 'CSTR-101',
@@ -465,8 +452,8 @@ export const DEFAULT_TAG_REGISTRY: Record<string, TagSpec> = {
 };
 
 export const DEFAULT_FAULT_NODE_MAP: Record<string, string[]> = {
-  Cooling_Valve_Stuck: ['v-3', 'ft-102', 'tc-101', 'cstr-101'],
-  Feed_Temp_Disturbance: ['p-101', 'v-1', 'tt-101', 'cstr-101'],
+  Cooling_Valve_Stuck: ['tv-101', 'ft-102', 'tc-101', 'cstr-101'],
+  Feed_Temp_Disturbance: ['p-101', 'fv-101', 'tt-101', 'cstr-101'],
   Jacket_Fouling: ['cstr-101', 'tt-102', 'tt-101'],
-  Level_Sensor_Drift: ['lt-101', 'lc-101', 'v-2'],
+  Level_Sensor_Drift: ['lt-101', 'lc-101', 'lv-101'],
 };

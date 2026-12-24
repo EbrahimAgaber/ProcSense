@@ -9,8 +9,6 @@ import {
   useReactFlow,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { toPng, toSvg } from 'html-to-image';
-import { jsPDF } from 'jspdf';
 import {
   Download,
   FileJson,
@@ -243,6 +241,7 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
         const cls = node.classList;
         return !(cls?.contains('react-flow__controls') || cls?.contains('react-flow__minimap'));
       };
+      const { toPng, toSvg } = await import('html-to-image');
       if (format === 'svg') {
         const dataUrl = await toSvg(el, { backgroundColor: '#ffffff', filter });
         const a = document.createElement('a');
@@ -256,7 +255,10 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
         a.download = 'pid_flowsheet.png';
         a.click();
       } else {
-        const dataUrl = await toPng(el, { backgroundColor: '#ffffff', pixelRatio: 2, filter });
+        const [{ jsPDF }, dataUrl] = await Promise.all([
+          import('jspdf'),
+          toPng(el, { backgroundColor: '#ffffff', pixelRatio: 2, filter }),
+        ]);
         const pdf = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
         const w = pdf.internal.pageSize.getWidth();
         const h = pdf.internal.pageSize.getHeight();

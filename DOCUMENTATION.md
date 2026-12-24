@@ -69,11 +69,11 @@
 │   Express API Router (server/routes.ts) — 13 REST Endpoints                │
 │   ├── server/dataService.ts   (CSV/XLSX ingestion, profiling, cleaning)    │
 │   ├── server/fddService.ts    (PCA T²/SPE, Contributions, Supervised FDD)  │
-│   ├── server/classifiers.ts   (Random Forest, GBDT/XGBoost, Linear SVM)    │
-│   ├── server/statsService.ts  (SPC Charts, Capability, OLS Regression)     │
-│   ├── server/doeService.ts    (DOE Generator, RSM OLS, Desirability Opt.)  │
-│   ├── server/mathStats.ts     (Jacobi Eigen, Matrix Inv, Beta/Gamma/t/F)   │
-│   └── server/store.ts         (In-memory Dataset & PCA Model Registry)     │
+│   ├── server/classifiers.ts   (Random Forest, GBDT/XGBoost, RBF Kernel SVM) │
+│   ├── server/statsService.ts  (SPC Charts, Capability, QR OLS Regression)  │
+│   ├── server/doeService.ts    (DOE Generator, Mechanistic CSTR, RSM Opt.)  │
+│   ├── server/mathStats.ts     (Householder QR OLS, Jacobi Eigen, t/F/Beta) │
+│   └── server/store.ts         (Session-Isolated Dataset & Model Registry)  │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -184,11 +184,11 @@ Organized into three analytical tabs:
    - Plots interactive Hotelling's $T^2$ and Squared Prediction Error ($Q$/SPE) charts with Upper Control Limits at chosen confidence (95% / 99%).
    - **Click-to-Diagnose:** Clicking any sample fetches per-sensor $T^2$ and SPE **Contribution Plots**, ranks the top offending transmitter, and synchronizes **Live P&ID Replay** to that exact timestamp.
 2. **Supervised FDD & Alarm Benchmark:**
-   - Trains pure TypeScript **Random Forest**, **XGBoost-style Gradient Boosted Trees**, or **Linear SVM (One-vs-Rest)** with either **Chronological** (leakage-free industrial split) or **Stratified** train/test splits.
-   - Outputs Accuracy, Macro F1, Precision/Recall, interactive **Confusion Matrix Heatmap**, per-sensor **Feature Importance**, and **Detection Delay Comparison** (measuring how many minutes earlier ML detects each fault episode compared to static plant HI/LO/HIHI/LOLO alarms).
+   - Trains pure TypeScript **Random Forest**, **XGBoost-style Gradient Boosted Trees**, or **One-vs-Rest RBF Kernel SVM (L2-Hinge Dual Coordinate Descent)** with either **Chronological** (global time-ordered with embargo gap) or **Block-Stratified** train/test splits, offloaded to Node.js worker threads.
+   - Outputs Accuracy, Macro F1, FAR/MDR, interactive **Confusion Matrix Heatmap**, per-sensor **Feature Importance**, and out-of-sample **Detection Delay Comparison** (measuring how many minutes earlier ML detects held-out test fault episodes compared to static plant HI/LO/HIHI/LOLO alarms).
 3. **Sim-to-Real Noise Stress-Test:**
    - Assigns realistic ISA-grade instrument noise standard deviations ($\sigma$) per transmitter class (e.g., `TT ±0.5 K`, `FT ±1%`, `PT ±0.015 bar`, `AT ±2%`).
-   - Evaluates three regimes side-by-side: **Clean Model on Clean Data**, **Clean Model on Noisy Plant Data** (quantifying real-world degradation), and **Noise-Augmented Model on Noisy Plant Data** (demonstrating robustness recovery via data augmentation).
+   - Evaluates four regimes side-by-side with 5-trial paired Common Random Numbers (CRN): **Clean → Clean**, **Noise-Augmented → Clean** (clean-data trade-off), **Clean → Noisy**, and **Test-Blind Noise-Augmented (fixed $0.5\times\text{–}2.0\times$ base $\sigma$) → Noisy**.
 
 ### 4.5 Phase 3 — Statistical Process Control & Stats (SPC & Stats)
 Organized into three analytical tabs:
@@ -235,18 +235,18 @@ Given standardized $n \times m$ normal matrix $Z$ with top $a$ eigenvectors $P \
 - **Hotelling's $T^2$:** $T_i^2 = \mathbf{t}_i^\top \Lambda^{-1} \mathbf{t}_i$, with control limit:
   $$T^2_{\text{UCL}} = \frac{a(n^2 - 1)}{n(n - a)} F_{1-\alpha}(a, n - a)$$
 - **Squared Prediction Error (SPE / $Q$):** $Q_i = \|\mathbf{z}_i - \mathbf{z}_i P P^\top\|_2^2$, with Jackson–Mudholkar control limit using residual eigenvalue moments $\theta_1, \theta_2, \theta_3$ and $h_0 = 1 - \frac{2\theta_1\theta_3}{3\theta_2^2}$.
-- **Variable Contributions:** Complete decomposition $c^{\text{SPE}}_j = e_j^2$ and $c^{T^2}_j = \left(\sum_{k=1}^a \frac{t_k}{\lambda_k} P_{jk} z_j\right)^2$.
+- **Variable Contributions (Alcala & Qin, 2009 Complete Decomposition):** $c^{\text{SPE}}_j = (z_j - \hat{z}_j)^2$ and $c^{T^2}_j = \left(P \Lambda^{-1/2} P^\top \mathbf{z}\right)_j^2$, with root-cause attribution gated on active $T^2$ or SPE UCL exceedance.
 
 ### Statistical Process Control & Capability (`server/statsService.ts`)
 - **I-MR:** Short-term within-sigma estimated via moving range $\hat{\sigma}_{\text{within}} = \overline{MR} / d_2(2)$ where $d_2(2) = 1.128$; $\text{UCL}_{MR} = D_4(2)\overline{MR} = 3.267\,\overline{MR}$.
 - **$\bar{X}$-$R$:** Tabulated AIAG/Montgomery constants $A_2, D_3, D_4, d_2$ for subgroup sizes $n \in [2, 10]$.
 - **EWMA:** $z_t = \lambda x_t + (1 - \lambda) z_{t-1}$ with exact time-varying limits $\mu_0 \pm L \sigma \sqrt{\frac{\lambda}{2 - \lambda}[1 - (1 - \lambda)^{2t}]}$.
 - **CUSUM:** Two-sided tabular accumulators $C_t^+ = \max(0, x_t - (\mu_0 + K) + C_{t-1}^+)$ and $C_t^- = \max(0, (\mu_0 - K) - x_t + C_{t-1}^-)$ against $H = h\sigma$.
-- **Western Electric Rules:** Automated scanning for Rule 1 ($|z| > 3$), Rule 2 (2 of 3 beyond $2\sigma$ same side), Rule 3 (4 of 5 beyond $1\sigma$ same side), and Rule 4 (8 consecutive points same side of center line).
+- **Nelson / Western Electric Rules (1–4):** Automated scanning for Rule 1 ($|z| > 3$), Rule 2 (9 consecutive points same side of center line), Rule 3 (6 consecutive points steadily increasing or decreasing), and Rule 4 (2 of 3 consecutive points beyond $2\sigma$ same side, including early series `[0, 1]`).
 - **Process Capability:** $C_p = \frac{\text{USL} - \text{LSL}}{6\hat{\sigma}_w}$, $C_{pk} = \min\left(\frac{\text{USL} - \bar{x}}{3\hat{\sigma}_w}, \frac{\bar{x} - \text{LSL}}{3\hat{\sigma}_w}\right)$, overall $P_p, P_{pk}$ using sample $s$, Taguchi $C_{pm} = \frac{\text{USL} - \text{LSL}}{6\sqrt{s^2 + (\bar{x} - T)^2}}$, and Stephens-adjusted Anderson–Darling statistic $A^{2*} = A^2(1 + 0.75/n + 2.25/n^2)$.
 
 ### Response Surface Methodology & Desirability (`server/doeService.ts`)
-- **Second-Order RSM Model:** $\hat{y}(\mathbf{x}) = \beta_0 + \sum_{i=1}^k \beta_i x_i + \sum_{i=1}^k \beta_{ii} x_i^2 + \sum_{i<j} \beta_{ij} x_i x_j$, solved via normal equations $(Z^\top Z)^{-1} Z^\top \mathbf{y}$ with automatic full-rank conditioning check (`quadratic → 2fi → linear`).
+- **Second-Order RSM Model:** $\hat{y}(\mathbf{x}) = \beta_0 + \sum_{i=1}^k \beta_i x_i + \sum_{i=1}^k \beta_{ii} x_i^2 + \sum_{i<j} \beta_{ij} x_i x_j$, solved via centered-standardized Householder QR OLS (`solveOlsQR`) with automatic full-rank step-down (`quadratic → 2fi → linear`) and multi-start Projected Gradient Optimization over the exact experimental region (spherical CCD $\|\mathbf{x}\|_2 \le \alpha$, Box–Behnken $\|\mathbf{x}\|_2 \le \sqrt{2} \cap [-1, 1]^k$, or cuboidal $[-1, 1]^k$).
 - **Exact PRESS Predicted $R^2$:** Uses the exact Hat matrix diagonal $h_{ii} = \mathbf{z}_i^\top (Z^\top Z)^{-1} \mathbf{z}_i$:
   $$\text{PRESS} = \sum_{i=1}^n \left(\frac{y_i - \hat{y}_i}{1 - h_{ii}}\right)^2, \qquad R^2_{\text{pred}} = 1 - \frac{\text{PRESS}}{\text{SS}_{\text{Total}}}$$
 - **Lack-of-Fit ANOVA:** Partitions residual error into **Pure Error** from replicated design points ($\text{SS}_{\text{PE}}, \text{df}_{\text{PE}}$) and **Lack-of-Fit** ($\text{SS}_{\text{LOF}} = \text{SS}_E - \text{SS}_{\text{PE}}, \text{df}_{\text{LOF}} = \text{df}_E - \text{df}_{\text{PE}}$) with $F_{\text{LOF}} = \text{MS}_{\text{LOF}} / \text{MS}_{\text{PE}}$.

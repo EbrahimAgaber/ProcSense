@@ -2,17 +2,22 @@
  * Phase 4: Design of Experiments (DOE) & Response Surface Methodology (RSM) engine.
  * Pure TypeScript generator for 2^k Full Factorial, 2^(k-1) Fractional Factorial,
  * Central Composite Design (Rotatable & Face-Centered), and Box-Behnken Design,
- * plus Second-Order RSM OLS, Lack-of-Fit ANOVA, PRESS Predicted R², 2D/3D Surface
- * Grids, and Derringer-Suich Desirability Optimization.
+ * plus Mechanistic CSTR Pilot Simulation, QR-Conditioned Second-Order RSM OLS,
+ * Lack-of-Fit ANOVA, PRESS Predicted R², 2D/3D Surface Grids, and
+ * Multi-Start Projected Gradient Derringer-Suich Desirability Optimization.
  */
+import { simulateMechanisticCstrYield } from './cstrSimulator.ts';
+import { ValidationError } from './errors.ts';
 import {
   fUpperPValue,
   invertMatrix,
   roundTo,
   SeededRandom,
+  solveOlsQR,
   tCritical,
   tTwoTailedPValue,
 } from './mathStats.ts';
+import { assertSafeKey } from './validation.ts';
 import type {
   AnovaRow,
   DOEGenerateRequest,
@@ -31,6 +36,28 @@ import type {
   RSMTermResult,
 } from './types.ts';
 
+const MAX_DOE_FACTORS = 4;
+const MAX_DOE_RUNS = 500;
+
+function validateFactors(factors: DOEFactorSpec[]): void {
+  if (!Array.isArray(factors) || factors.length < 2 || factors.length > MAX_DOE_FACTORS) {
+    throw new ValidationError(`DOE supports between 2 and ${MAX_DOE_FACTORS} continuous process factors.`);
+  }
+  const seen = new Set<string>();
+  for (const f of factors) {
+    if (!f || typeof f.id !== 'string' || !assertSafeKey(f.id)) {
+      throw new ValidationError(`Invalid DOE factor ID '${String(f?.id ?? '')}'.`);
+    }
+    if (seen.has(f.id)) {
+      throw new ValidationError(`Duplicate DOE factor ID '${f.id}'.`);
+    }
+    seen.add(f.id);
+    if (!Number.isFinite(f.low) || !Number.isFinite(f.high) || f.high <= f.low) {
+      throw new ValidationError(`Factor '${f.name}' must have High strictly greater than Low.`);
+    }
+  }
+}
+
 function codedToNatural(codedVal: number, factor: DOEFactorSpec): number {
   const center = 0.5 * (factor.low + factor.high);
   const halfSpan = 0.5 * (factor.high - factor.low);
@@ -41,16 +68,9 @@ function codedToNatural(codedVal: number, factor: DOEFactorSpec): number {
  * Generate standard industrial DOE design matrix (2 to 4 factors).
  */
 export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse {
+  validateFactors(req.factors);
   const factors = req.factors;
   const k = factors.length;
-  if (k < 2 || k > 4) {
-    throw new Error('DOE supports between 2 and 4 continuous process factors.');
-  }
-  for (const f of factors) {
-    if (!Number.isFinite(f.low) || !Number.isFinite(f.high) || f.high <= f.low) {
-      throw new Error(`Factor '${f.name}' must have High strictly greater than Low.`);
-    }
-  }
 
   const designType = req.design_type;
   const nCenter = Math.max(0, Math.min(10, Math.round(req.center_points ?? 3)));
@@ -68,13 +88,12 @@ export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse 
     }
   } else if (designType === 'fractional_factorial') {
     if (k < 3) {
-      throw new Error('Fractional factorial 2^(k-1) requires at least 3 factors.');
+      throw new ValidationError('Fractional factorial 2^(k-1) requires at least 3 factors.');
     }
     const baseK = k - 1;
     const nCorners = 1 << baseK;
     for (let mask = 0; mask < nCorners; mask++) {
       const base = Array.from({ length: baseK }, (_, j) => ((mask >> j) & 1 ? 1 : -1));
-      // Defining relation: last factor = product of first (k-1) factors (highest resolution)
       const aliasVal = base.reduce<number>((acc, v) => acc * v, 1);
       rawPoints.push({ point_type: 'Corner', vec: [...base, aliasVal] });
     }
@@ -102,9 +121,8 @@ export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse 
     }
   } else if (designType === 'box_behnken') {
     if (k < 3) {
-      throw new Error('Box-Behnken Design requires at least 3 factors.');
+      throw new ValidationError('Box-Behnken Design requires at least 3 factors.');
     }
-    // Pairwise 2^2 factorials on all (i, j) pairs with remaining factors at 0
     for (let i = 0; i < k; i++) {
       for (let j = i + 1; j < k; j++) {
         for (const vi of [-1, 1]) {
@@ -121,6 +139,8 @@ export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse 
     for (let c = 0; c < cCount; c++) {
       rawPoints.push({ point_type: 'Center', vec: new Array<number>(k).fill(0) });
     }
+  } else {
+    throw new ValidationError(`Unsupported DOE design type '${String(designType)}'.`);
   }
 
   const nRuns = rawPoints.length;
@@ -167,36 +187,77 @@ export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse 
   };
 }
 
+function classifyThirdFactorKind(f: DOEFactorSpec): 'concentration' | 'coolant' | 'catalyst' {
+  const text = `${f.name} ${f.units}`.toLowerCase();
+  if (/conc|mol\/l|ca0|at-101|molar/.test(text)) return 'concentration';
+  if (/cool|jacket|ft-102|water/.test(text)) return 'coolant';
+  return 'catalyst';
+}
+
+function resolveTemperatureK(naturalVal: number, f: DOEFactorSpec): number {
+  const text = `${f.name} ${f.units}`.toLowerCase();
+  if (f.low >= 240 && f.high <= 490) return naturalVal;
+  if ((text.includes('°c') || text.includes('degc') || /\bc\b/.test(f.units.toLowerCase())) && f.high < 240) {
+    return naturalVal + 273.15;
+  }
+  // Smooth physical fallback if user supplies an arbitrary positive range
+  const mid = 0.5 * (f.low + f.high);
+  const scale = Math.max(Math.abs(mid), 1);
+  return 305 + 40 * Math.max(0, Math.min(2, naturalVal / scale));
+}
+
+function resolveFlowLMin(naturalVal: number, f: DOEFactorSpec): number {
+  if (f.low >= 5 && f.high <= 600 && naturalVal > 0) return naturalVal;
+  const mid = Math.max(Math.abs(0.5 * (f.low + f.high)), 1e-6);
+  return Math.max(5, 100 * (naturalVal / mid));
+}
+
 /**
- * Simulate realistic exothermic CSTR pilot-plant yield (%) responses across any DOE design.
- * Exhibits genuine optimum curvature (Arrhenius activation vs. side-reaction degradation
- * and residence-time / cooling-duty interactions) plus small lab measurement noise.
+ * Simulate realistic exothermic CSTR pilot-plant yield (%) responses across any DOE design
+ * using a mechanistic steady-state series-parallel CSTR solver (A -> B -> C) driven by the
+ * natural physical factor levels (Temperature K, Feed Flow L/min, Feed Conc or Coolant Flow).
  */
 export function simulatePilotResponses(req: DOESimulateRequest): DOESimulateResponse {
+  validateFactors(req.factors);
+  if (!Array.isArray(req.runs) || req.runs.length === 0 || req.runs.length > MAX_DOE_RUNS) {
+    throw new ValidationError(`DOE simulation requires between 1 and ${MAX_DOE_RUNS} runs.`);
+  }
+
   const rng = new SeededRandom(req.seed ?? 108);
   const noiseStd = Math.max(0, req.noise_std ?? 0.55);
-  const fIds = req.factors.map((f) => f.id);
+  const factors = req.factors;
+  const thirdKind = factors[2] ? classifyThirdFactorKind(factors[2]) : undefined;
 
   const populated: DOERunRow[] = req.runs.map((run) => {
-    const x0 = run.coded[fIds[0]] ?? 0; // e.g., Reactor Temp
-    const x1 = run.coded[fIds[1]] ?? 0; // e.g., Feed Flow (residence time)
-    const x2 = fIds[2] ? run.coded[fIds[2]] ?? 0 : 0; // e.g., Coolant Flow
-    const x3 = fIds[3] ? run.coded[fIds[3]] ?? 0 : 0; // Optional 4th factor
+    const f0 = factors[0];
+    const f1 = factors[1];
+    const nat0 = Number.isFinite(run.natural?.[f0.id])
+      ? run.natural[f0.id]
+      : codedToNatural(run.coded[f0.id] ?? 0, f0);
+    const nat1 = Number.isFinite(run.natural?.[f1.id])
+      ? run.natural[f1.id]
+      : codedToNatural(run.coded[f1.id] ?? 0, f1);
 
-    // Smooth nonlinear chemical yield ridge peaking near (x0 ≈ +0.42, x1 ≈ -0.35, x2 ≈ +0.28)
-    const yTrue =
-      88.4 +
-      4.1 * x0 -
-      2.8 * x1 +
-      2.2 * x2 +
-      1.1 * x3 -
-      4.8 * x0 * x0 -
-      3.1 * x1 * x1 -
-      2.4 * x2 * x2 -
-      1.2 * x3 * x3 +
-      2.35 * x0 * x2 -
-      1.45 * x0 * x1 +
-      0.85 * x1 * x2;
+    const tempK = resolveTemperatureK(nat0, f0);
+    const feedFlowLMin = resolveFlowLMin(nat1, f1);
+    const thirdNatural = factors[2]
+      ? Number.isFinite(run.natural?.[factors[2].id])
+        ? run.natural[factors[2].id]
+        : codedToNatural(run.coded[factors[2].id] ?? 0, factors[2])
+      : undefined;
+    const fourthNatural = factors[3]
+      ? Number.isFinite(run.natural?.[factors[3].id])
+        ? run.natural[factors[3].id]
+        : codedToNatural(run.coded[factors[3].id] ?? 0, factors[3])
+      : undefined;
+
+    const yTrue = simulateMechanisticCstrYield({
+      tempK,
+      feedFlowLMin,
+      thirdNatural,
+      thirdKind,
+      fourthNatural,
+    });
 
     const yObs = Math.max(0, Math.min(100, yTrue + rng.normal(0, noiseStd)));
     return {
@@ -215,7 +276,9 @@ interface TermDef {
   term: string;
   label: string;
   kind: 'intercept' | 'linear' | 'square' | 'interaction';
-  evalRow: (coded: Record<string, number>) => number;
+  i?: number;
+  j?: number;
+  evalVec: (x: number[]) => number;
 }
 
 function buildModelTerms(factors: DOEFactorSpec[], order: RSMModelOrder): TermDef[] {
@@ -224,29 +287,35 @@ function buildModelTerms(factors: DOEFactorSpec[], order: RSMModelOrder): TermDe
       term: 'Intercept',
       label: 'Constant',
       kind: 'intercept',
-      evalRow: () => 1,
+      evalVec: () => 1,
     },
   ];
 
   // Linear terms
-  for (const f of factors) {
+  for (let i = 0; i < factors.length; i++) {
+    const f = factors[i];
+    const idx = i;
     terms.push({
       term: f.id,
       label: f.name,
       kind: 'linear',
-      evalRow: (c) => c[f.id] ?? 0,
+      i: idx,
+      evalVec: (x) => x[idx] ?? 0,
     });
   }
 
   // Quadratic (square) terms
   if (order === 'quadratic') {
-    for (const f of factors) {
+    for (let i = 0; i < factors.length; i++) {
+      const f = factors[i];
+      const idx = i;
       terms.push({
         term: `${f.id}²`,
         label: `${f.name} × ${f.name}`,
         kind: 'square',
-        evalRow: (c) => {
-          const v = c[f.id] ?? 0;
+        i: idx,
+        evalVec: (x) => {
+          const v = x[idx] ?? 0;
           return v * v;
         },
       });
@@ -259,11 +328,15 @@ function buildModelTerms(factors: DOEFactorSpec[], order: RSMModelOrder): TermDe
       for (let j = i + 1; j < factors.length; j++) {
         const fi = factors[i];
         const fj = factors[j];
+        const ii = i;
+        const jj = j;
         terms.push({
           term: `${fi.id}·${fj.id}`,
           label: `${fi.name} × ${fj.name}`,
           kind: 'interaction',
-          evalRow: (c) => (c[fi.id] ?? 0) * (c[fj.id] ?? 0),
+          i: ii,
+          j: jj,
+          evalVec: (x) => (x[ii] ?? 0) * (x[jj] ?? 0),
         });
       }
     }
@@ -290,34 +363,340 @@ function computeDesirability(
     if (y <= yMin) return 1;
     return (yMax - y) / span;
   }
-  // Target goal — expand bounds if targetVal lies outside observed [yMin, yMax]
-  const margin = Math.max(0.1 * span, 1e-3);
-  const lowBound = targetVal <= yMin ? targetVal - margin : yMin;
-  const highBound = targetVal >= yMax ? targetVal + margin : yMax;
-  if (y <= lowBound || y >= highBound) return 0;
+  if (y <= yMin || y >= yMax) return 0;
   if (y <= targetVal) {
-    return (y - lowBound) / Math.max(targetVal - lowBound, 1e-6);
+    return (y - yMin) / Math.max(targetVal - yMin, 1e-6);
   }
-  return (highBound - y) / Math.max(highBound - targetVal, 1e-6);
+  return (yMax - y) / Math.max(yMax - targetVal, 1e-6);
+}
+
+interface ExperimentalRegion {
+  kind: 'spherical' | 'box_behnken' | 'cuboidal';
+  radius: number;
+  boxBound: number;
 }
 
 /**
- * Fit RSM OLS model, compute Lack-of-Fit ANOVA, PRESS Predicted R², Main Effects,
- * 2D/3D Response Surface Grid, and Derringer-Suich Desirability Optimum.
+ * Infer the true experimental region from the design points:
+ *  - Rotatable CCD (axial points beyond ±1): Spherical ball ||x||_2 <= alpha (no artificial 1.5 clip)
+ *  - Box-Behnken (k >= 3, edge midpoints with ||x|| <= sqrt(2) and at least one zero coord per run):
+ *      Intersection of ball ||x||_2 <= sqrt(2) and cube [-1, 1]^k (never extrapolates to cube corners)
+ *  - Face-Centered CCD / Factorials: Cuboidal hypercube [-boxBound, boxBound]^k
+ */
+function inferExperimentalRegion(
+  validRuns: DOERunRow[],
+  factors: DOEFactorSpec[]
+): ExperimentalRegion {
+  const k = factors.length;
+  let maxCoordAbs = 0;
+  let maxAxialAbs = 0;
+  let maxNorm = 0;
+  let hasFullCorner = false;
+
+  for (const r of validRuns) {
+    let normSq = 0;
+    let nonZeroCount = 0;
+    for (const f of factors) {
+      const v = Math.abs(r.coded[f.id] ?? 0);
+      if (v > maxCoordAbs) maxCoordAbs = v;
+      if (v > 1e-3) nonZeroCount++;
+      normSq += v * v;
+    }
+    const norm = Math.sqrt(normSq);
+    if (norm > maxNorm) maxNorm = norm;
+    if (nonZeroCount === 1 && maxCoordAbs > 1e-3) {
+      for (const f of factors) {
+        const v = Math.abs(r.coded[f.id] ?? 0);
+        if (v > maxAxialAbs) maxAxialAbs = v;
+      }
+    }
+    if (nonZeroCount === k) {
+      hasFullCorner = true;
+    }
+  }
+
+  // Rotatable / spherical CCD with axial points beyond unit cube
+  if (maxCoordAbs > 1.005) {
+    const sphereRadius = maxAxialAbs > 1.005 ? maxAxialAbs : maxCoordAbs;
+    return {
+      kind: 'spherical',
+      radius: sphereRadius,
+      boxBound: sphereRadius,
+    };
+  }
+
+  // Box-Behnken: k >= 3, |x_j| <= 1, no full corners (every non-center run lies on edge midpoints ||x|| = sqrt(2))
+  if (k >= 3 && !hasFullCorner && maxNorm <= Math.SQRT2 + 0.05) {
+    return {
+      kind: 'box_behnken',
+      radius: Math.SQRT2,
+      boxBound: 1.0,
+    };
+  }
+
+  const boxBound = Math.max(maxCoordAbs, 1.0);
+  return {
+    kind: 'cuboidal',
+    radius: boxBound * Math.sqrt(k),
+    boxBound,
+  };
+}
+
+/**
+ * Exact Euclidean projection onto the inferred experimental region:
+ *  - cuboidal: clamp each coordinate to [-boxBound, boxBound]
+ *  - spherical: radial scale onto ||x||_2 <= radius
+ *  - box_behnken: exact KKT projection onto B_2(radius) ∩ [-1, 1]^k via Lagrange bisection
+ */
+function projectToRegion(x: number[], region: ExperimentalRegion): number[] {
+  const k = x.length;
+  if (region.kind === 'cuboidal') {
+    const b = region.boxBound;
+    return x.map((v) => Math.max(-b, Math.min(b, v)));
+  }
+
+  if (region.kind === 'spherical') {
+    let normSq = 0;
+    for (let j = 0; j < k; j++) normSq += x[j] * x[j];
+    const norm = Math.sqrt(normSq);
+    if (norm <= region.radius || norm <= 1e-15) return x.slice();
+    const s = region.radius / norm;
+    return x.map((v) => v * s);
+  }
+
+  // box_behnken: intersection of [-b, b]^k and ||u||_2 <= R
+  const b = region.boxBound;
+  const R = region.radius;
+  const clamped = x.map((v) => Math.max(-b, Math.min(b, v)));
+  let clampedNormSq = 0;
+  for (let j = 0; j < k; j++) clampedNormSq += clamped[j] * clamped[j];
+  if (clampedNormSq <= R * R + 1e-15) return clamped;
+
+  let lo = 0;
+  let hi = 1;
+  // Expand upper bound until ||clamp(x / (1 + hi))||^2 <= R^2
+  while (true) {
+    let nsq = 0;
+    for (let j = 0; j < k; j++) {
+      const u = Math.max(-b, Math.min(b, x[j] / (1 + hi)));
+      nsq += u * u;
+    }
+    if (nsq <= R * R) break;
+    hi *= 2;
+    if (hi > 1e8) break;
+  }
+  for (let iter = 0; iter < 60; iter++) {
+    const mid = 0.5 * (lo + hi);
+    let nsq = 0;
+    for (let j = 0; j < k; j++) {
+      const u = Math.max(-b, Math.min(b, x[j] / (1 + mid)));
+      nsq += u * u;
+    }
+    if (nsq > R * R) lo = mid;
+    else hi = mid;
+  }
+  const lam = 0.5 * (lo + hi);
+  return x.map((v) => Math.max(-b, Math.min(b, v / (1 + lam))));
+}
+
+/**
+ * Multi-start Projected Gradient Ascent with Armijo backtracking line search
+ * using the exact analytical gradient of the fitted RSM quadratic model.
+ */
+function optimizeRsmResponse(params: {
+  k: number;
+  beta: number[];
+  termDefs: TermDef[];
+  goal: OptimizationGoal;
+  targetVal: number;
+  region: ExperimentalRegion;
+}): number[] {
+  const { k, beta, termDefs, goal, targetVal, region } = params;
+
+  // Assemble exact quadratic representation: y(x) = b0 + b^T x + x^T B x
+  const b0 = beta[0];
+  const bVec = new Array<number>(k).fill(0);
+  const BMat: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
+  for (let t = 1; t < termDefs.length; t++) {
+    const td = termDefs[t];
+    if (td.kind === 'linear' && td.i !== undefined) {
+      bVec[td.i] = beta[t];
+    } else if (td.kind === 'square' && td.i !== undefined) {
+      BMat[td.i][td.i] = beta[t];
+    } else if (td.kind === 'interaction' && td.i !== undefined && td.j !== undefined) {
+      BMat[td.i][td.j] = 0.5 * beta[t];
+      BMat[td.j][td.i] = 0.5 * beta[t];
+    }
+  }
+
+  const evalY = (x: number[]): number => {
+    let val = b0;
+    for (let i = 0; i < k; i++) {
+      val += bVec[i] * x[i];
+      for (let j = 0; j < k; j++) {
+        val += x[i] * BMat[i][j] * x[j];
+      }
+    }
+    return val;
+  };
+
+  const gradY = (x: number[]): number[] => {
+    const g = new Array<number>(k);
+    for (let i = 0; i < k; i++) {
+      let s = bVec[i];
+      for (let j = 0; j < k; j++) s += 2 * BMat[i][j] * x[j];
+      g[i] = s;
+    }
+    return g;
+  };
+
+  const evalObj = (x: number[]): number => {
+    const y = evalY(x);
+    if (goal === 'maximize') return y;
+    if (goal === 'minimize') return -y;
+    const diff = y - targetVal;
+    return -0.5 * diff * diff;
+  };
+
+  const gradObj = (x: number[]): number[] => {
+    const gy = gradY(x);
+    if (goal === 'maximize') return gy;
+    if (goal === 'minimize') return gy.map((v) => -v);
+    const diff = evalY(x) - targetVal;
+    return gy.map((v) => -diff * v);
+  };
+
+  // Multi-start initial seeds (all projected into feasible region)
+  const starts: number[][] = [new Array<number>(k).fill(0)];
+
+  // 1. Unconstrained stationary point x* = -0.5 * B^{-1} b (for quadratic / 2FI surfaces)
+  try {
+    const twoB = BMat.map((row) => row.map((v) => 2 * v));
+    const invTwoB = invertMatrix(twoB, 1e-8);
+    const statPt = new Array<number>(k).fill(0);
+    for (let i = 0; i < k; i++) {
+      let s = 0;
+      for (let j = 0; j < k; j++) s -= invTwoB[i][j] * bVec[j];
+      statPt[i] = s;
+    }
+    if (statPt.every(Number.isFinite)) {
+      starts.push(projectToRegion(statPt, region));
+    }
+  } catch {
+    // Singular Hessian (e.g., linear model) — skip stationary seed
+  }
+
+  // 2. Steepest ascent/descent rays along linear gradient bVec
+  const bNorm = Math.sqrt(bVec.reduce((s, v) => s + v * v, 0));
+  if (bNorm > 1e-12) {
+    for (const sign of [1, -1]) {
+      const ray = bVec.map((v) => (sign * region.radius * v) / bNorm);
+      starts.push(projectToRegion(ray, region));
+    }
+  }
+
+  // 3. Deterministic coarse grid seeds inside feasible region (fast: <= 5^4 = 625 points)
+  const gridSteps = k <= 2 ? 9 : k === 3 ? 7 : 5;
+  const gridBound = region.boxBound;
+  const gridCandidates: Array<{ x: number[]; obj: number }> = [];
+  const cur = new Array<number>(k).fill(0);
+  const walk = (dim: number) => {
+    if (dim === k) {
+      const proj = projectToRegion(cur, region);
+      gridCandidates.push({ x: proj, obj: evalObj(proj) });
+      return;
+    }
+    for (let s = 0; s < gridSteps; s++) {
+      cur[dim] = -gridBound + (2 * gridBound * s) / (gridSteps - 1);
+      walk(dim + 1);
+    }
+  };
+  walk(0);
+  gridCandidates.sort((a, b) => b.obj - a.obj);
+  for (let i = 0; i < Math.min(8, gridCandidates.length); i++) {
+    starts.push(gridCandidates[i].x);
+  }
+
+  // Projected Gradient Ascent with Armijo backtracking from each seed
+  let bestX = starts[0].slice();
+  let bestObj = evalObj(bestX);
+
+  for (const seed of starts) {
+    let x = projectToRegion(seed, region);
+    let fVal = evalObj(x);
+
+    for (let iter = 0; iter < 150; iter++) {
+      const g = gradObj(x);
+      const gNorm = Math.sqrt(g.reduce((s, v) => s + v * v, 0));
+      if (gNorm < 1e-12) break;
+
+      // Initial step scaled inversely to gradient norm so linear models reach boundary immediately
+      let step = Math.max(region.radius / gNorm, 1.0);
+      let accepted = false;
+      let nextX = x;
+      let nextF = fVal;
+
+      for (let ls = 0; ls < 40; ls++) {
+        const trial = x.map((v, j) => v + step * g[j]);
+        const proj = projectToRegion(trial, region);
+        let dirDot = 0;
+        let moveSq = 0;
+        for (let j = 0; j < k; j++) {
+          const d = proj[j] - x[j];
+          dirDot += g[j] * d;
+          moveSq += d * d;
+        }
+        if (moveSq < 1e-22) break;
+
+        const trialF = evalObj(proj);
+        if (trialF >= fVal + 1e-4 * Math.max(dirDot, 0)) {
+          nextX = proj;
+          nextF = trialF;
+          accepted = true;
+          break;
+        }
+        step *= 0.5;
+      }
+
+      if (!accepted) break;
+      let stepDistSq = 0;
+      for (let j = 0; j < k; j++) {
+        const d = nextX[j] - x[j];
+        stepDistSq += d * d;
+      }
+      x = nextX;
+      fVal = nextF;
+      if (stepDistSq < 1e-18) break;
+    }
+
+    if (fVal > bestObj) {
+      bestObj = fVal;
+      bestX = x.slice();
+    }
+  }
+
+  return bestX;
+}
+
+/**
+ * Fit QR-conditioned RSM OLS model, compute Lack-of-Fit ANOVA, PRESS Predicted R²,
+ * Main Effects, 2D/3D Response Surface Grid, and Projected Gradient Desirability Optimum.
  */
 export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
+  validateFactors(req.factors);
+  if (!Array.isArray(req.runs) || req.runs.length === 0 || req.runs.length > MAX_DOE_RUNS) {
+    throw new ValidationError(`RSM analysis requires between 4 and ${MAX_DOE_RUNS} runs.`);
+  }
+
   const factors = req.factors;
   const k = factors.length;
-  if (k < 2) {
-    throw new Error('At least 2 factors are required for DOE/RSM analysis');
-  }
   const responseName = req.response_name?.trim() || 'Response (Y)';
   const validRuns = req.runs.filter(
     (r) => r.response !== null && r.response !== undefined && Number.isFinite(Number(r.response))
   );
 
   if (validRuns.length < k + 2) {
-    throw new Error(
+    throw new ValidationError(
       `Need at least ${k + 2} completed runs with numeric responses to fit an RSM model (got ${validRuns.length}).`
     );
   }
@@ -331,46 +710,25 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
 
   const n = validRuns.length;
   const y: number[] = validRuns.map((r) => Number(r.response));
+  const codedVecs: number[][] = validRuns.map((r) => factors.map((f) => r.coded[f.id] ?? 0));
 
   let modelOrder: RSMModelOrder = 'linear';
   let termDefs: TermDef[] = [];
-  let Z: number[][] = [];
-  let ZtZInv: number[][] = [];
-  let Zty: number[] = [];
-  let fitted = false;
+  let olsResult: ReturnType<typeof solveOlsQR> | null = null;
 
   for (const ord of candidateOrders) {
     const defs = buildModelTerms(factors, ord);
     const pCand = defs.length;
     if (n <= pCand) continue;
 
-    const Zcand: number[][] = validRuns.map((r) => defs.map((t) => t.evalRow(r.coded)));
-    const ZtZ: number[][] = Array.from({ length: pCand }, () => new Array<number>(pCand).fill(0));
-    const ZtyCand: number[] = new Array<number>(pCand).fill(0);
-    for (let i = 0; i < n; i++) {
-      for (let a = 0; a < pCand; a++) {
-        ZtyCand[a] += Zcand[i][a] * y[i];
-        for (let b = a; b < pCand; b++) {
-          ZtZ[a][b] += Zcand[i][a] * Zcand[i][b];
-        }
-      }
-    }
-    for (let a = 0; a < pCand; a++) {
-      for (let b = 0; b < a; b++) ZtZ[a][b] = ZtZ[b][a];
-    }
-
+    // Non-intercept design matrix for QR OLS
+    const Xcand: number[][] = codedVecs.map((xv) => defs.slice(1).map((t) => t.evalVec(xv)));
     try {
-      const inv = invertMatrix(ZtZ);
-      const wellConditioned = inv.every(
-        (row, idx) => Number.isFinite(row[idx]) && row[idx] > 0 && row[idx] < 1e5
-      );
-      if (wellConditioned) {
+      const ols = solveOlsQR(Xcand, y, 1e-6);
+      if (ols.conditionNumber < 1e6) {
         modelOrder = ord;
         termDefs = defs;
-        Z = Zcand;
-        ZtZInv = inv;
-        Zty = ZtyCand;
-        fitted = true;
+        olsResult = ols;
         break;
       }
     } catch {
@@ -378,60 +736,36 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     }
   }
 
-  if (!fitted) {
-    throw new Error(
+  if (!olsResult) {
+    throw new ValidationError(
       `Design matrix is singular or has too few runs (${n}) to fit even a linear RSM model.`
     );
   }
 
   const p = termDefs.length;
-  const beta: number[] = Array.from({ length: p }, (_, a) => {
-    let s = 0;
-    for (let b = 0; b < p; b++) s += ZtZInv[a][b] * Zty[b];
-    return s;
-  });
+  const { beta, XtXInv, fitted: predicted, residuals, hatDiag } = olsResult;
 
-  const predictCoded = (coded: Record<string, number>): number => {
-    let yhat = 0;
-    for (let a = 0; a < p; a++) yhat += beta[a] * termDefs[a].evalRow(coded);
-    return yhat;
+  const evalPredictors = (coded: Record<string, number>): number[] => {
+    const xv = factors.map((f) => coded[f.id] ?? 0);
+    return termDefs.slice(1).map((t) => t.evalVec(xv));
   };
 
-  const predictVarianceFactor = (coded: Record<string, number>): number => {
-    const row = termDefs.map((t) => t.evalRow(coded));
-    let q = 0;
-    for (let a = 0; a < p; a++) {
-      let tmp = 0;
-      for (let b = 0; b < p; b++) tmp += ZtZInv[a][b] * row[b];
-      q += row[a] * tmp;
-    }
-    return Math.max(0, q);
-  };
+  const predictCoded = (coded: Record<string, number>): number =>
+    olsResult!.predict(evalPredictors(coded));
+
+  const predictVarianceFactor = (coded: Record<string, number>): number =>
+    olsResult!.predictVarianceFactor(evalPredictors(coded));
 
   const yMean = y.reduce((s, v) => s + v, 0) / n;
-  const predicted: number[] = [];
-  const residuals: number[] = [];
   let sse = 0;
   let sst = 0;
   let press = 0;
 
   for (let i = 0; i < n; i++) {
-    let yhat = 0;
-    for (let a = 0; a < p; a++) yhat += beta[a] * Z[i][a];
-    const res = y[i] - yhat;
-    predicted.push(yhat);
-    residuals.push(res);
+    const res = residuals[i];
     sse += res * res;
     sst += (y[i] - yMean) * (y[i] - yMean);
-
-    // Hat diagonal h_ii = z_i' (Z'Z)^-1 z_i for exact PRESS statistic
-    let hii = 0;
-    for (let a = 0; a < p; a++) {
-      let tmp = 0;
-      for (let b = 0; b < p; b++) tmp += ZtZInv[a][b] * Z[i][b];
-      hii += Z[i][a] * tmp;
-    }
-    const denom = Math.max(1 - hii, 1e-4);
+    const denom = Math.max(1 - hatDiag[i], 1e-4);
     const predErr = res / denom;
     press += predErr * predErr;
   }
@@ -445,9 +779,8 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
   const r2 = sst > 1e-12 ? Math.max(0, Math.min(1, 1 - sse / sst)) : 0;
   const adjR2 = 1 - ((1 - r2) * (n - 1)) / Math.max(1, dfErr);
   const predR2 = sst > 1e-12 ? Math.max(-1, Math.min(1, 1 - press / sst)) : 0;
-  const isPerfectFit = msErr <= 1e-12 && msModel > 1e-12;
-  const fStat = msErr > 1e-12 ? msModel / msErr : isPerfectFit ? 1e6 : 0;
-  const fPval = isPerfectFit ? 0 : fUpperPValue(fStat, dfModel, dfErr);
+  const fStat = msErr > 1e-12 ? msModel / msErr : 0;
+  const fPval = fUpperPValue(fStat, dfModel, dfErr);
   const tCrit = tCritical(0.05, dfErr);
 
   // Pure Error & Lack-of-Fit decomposition from replicated design points
@@ -478,28 +811,18 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     lofP = fUpperPValue(lofF, dfLof, dfPure);
   }
 
-  // Group SS contributions (Type III / partial F approximation for Linear / Square / 2FI)
+  // Only linear and interaction terms have a 2*coef factorial effect; square terms have null effect
   const terms: RSMTermResult[] = termDefs.map((td, idx) => {
     const coef = beta[idx];
-    const se = Math.sqrt(Math.max(0, msErr * ZtZInv[idx][idx]));
-    let tStat: number;
-    let pVal: number;
-    if (se > 1e-12) {
-      tStat = coef / se;
-      pVal = tTwoTailedPValue(tStat, dfErr);
-    } else if (Math.abs(coef) > 1e-12) {
-      tStat = Math.sign(coef) * 1e6;
-      pVal = 0;
-    } else {
-      tStat = 0;
-      pVal = 1;
-    }
+    const se = Math.sqrt(Math.max(0, msErr * XtXInv[idx][idx]));
+    const tStat = se > 1e-12 ? coef / se : 0;
+    const pVal = tTwoTailedPValue(tStat, dfErr);
     return {
       term: td.term,
       label: td.label,
       kind: td.kind,
       coef: roundTo(coef, 4),
-      effect: td.kind === 'intercept' ? null : roundTo(2 * coef, 4),
+      effect: td.kind === 'intercept' || td.kind === 'square' ? null : roundTo(2 * coef, 4),
       std_error: roundTo(se, 4),
       t_stat: roundTo(tStat, 3),
       p_value: roundTo(pVal, 5),
@@ -554,7 +877,6 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     p_value: null,
   });
 
-  // Coded equation string
   const eqParts = [`${responseName} = ${roundTo(beta[0], 3)}`];
   for (let a = 1; a < p; a++) {
     const b = roundTo(beta[a], 3);
@@ -562,7 +884,6 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     eqParts.push(`${sign}${Math.abs(b)}·${termDefs[a].term}`);
   }
 
-  // Main effects across observed coded levels per factor
   const mainEffects: RSMMainEffectPoint[] = factors.map((f) => {
     const buckets = new Map<number, number[]>();
     for (let i = 0; i < n; i++) {
@@ -584,7 +905,7 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     };
   });
 
-  // Derringer-Suich Desirability Optimization within coded region [-bound, +bound]
+  // Experimental region inference & projected gradient optimization
   const goal: OptimizationGoal = req.goal ?? 'maximize';
   const yMinObs = Math.min(...y);
   const yMaxObs = Math.max(...y);
@@ -593,121 +914,24 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
       ? req.target_value
       : 0.5 * (yMinObs + yMaxObs);
 
-  // Determine design coded radius per factor without arbitrary 1.5 clamp
-  const bounds: Record<string, number> = {};
-  let maxDesignAbs = 1.0;
-  for (const f of factors) {
-    let maxAbs = 1.0;
-    for (const r of validRuns) {
-      const a = Math.abs(r.coded[f.id] ?? 0);
-      if (a > maxAbs) maxAbs = a;
-    }
-    bounds[f.id] = maxAbs;
-    if (maxAbs > maxDesignAbs) maxDesignAbs = maxAbs;
-  }
+  const region = inferExperimentalRegion(validRuns, factors);
+  const bestVec = optimizeRsmResponse({
+    k,
+    beta,
+    termDefs,
+    goal,
+    targetVal,
+    region,
+  });
 
-  // Constrain optimization to spherical experimental region ||x|| <= maxDesignAbs when axial points exist
-  const useSphericalRegion = maxDesignAbs > 1.01;
-  const isInsideRegion = (coded: Record<string, number>): boolean => {
-    if (!useSphericalRegion) return true;
-    let normSq = 0;
-    for (const f of factors) {
-      const v = coded[f.id] ?? 0;
-      normSq += v * v;
-    }
-    return normSq <= maxDesignAbs * maxDesignAbs + 1e-9;
-  };
-
-  const evalObjective = (coded: Record<string, number>): number => {
-    const yhat = predictCoded(coded);
-    if (goal === 'maximize') return yhat;
-    if (goal === 'minimize') return -yhat;
-    return -Math.abs(yhat - targetVal);
-  };
-
-  // Coarse grid search + coordinate refinement (deterministic, fast for k <= 4)
-  let bestCoded: Record<string, number> = {};
-  for (const f of factors) bestCoded[f.id] = 0;
-  let bestObj = evalObjective(bestCoded);
-
-  const gridSteps = k <= 2 ? 15 : k === 3 ? 9 : 5;
-  const searchRecursive = (dim: number, current: Record<string, number>) => {
-    if (dim === k) {
-      if (!isInsideRegion(current)) return;
-      const val = evalObjective(current);
-      if (val > bestObj) {
-        bestObj = val;
-        bestCoded = { ...current };
-      }
-      return;
-    }
-    const f = factors[dim];
-    const b = bounds[f.id];
-    for (let s = 0; s < gridSteps; s++) {
-      current[f.id] = -b + (2 * b * s) / (gridSteps - 1);
-      searchRecursive(dim + 1, current);
-    }
-  };
-  searchRecursive(0, {});
-
-  // Fine coordinate-ascent + pairwise diagonal polish around best grid candidate
-  // Pairwise diagonal (±step, ±step) steps allow accurate convergence along rotated interaction ridges.
-  let stepSize = 0.25;
-  for (let iter = 0; iter < 60; iter++) {
-    if (stepSize < 1e-5) break;
-    let improved = false;
-
-    // 1. Axis-aligned coordinate steps
-    for (const f of factors) {
-      const b = bounds[f.id];
-      const baseVal = bestCoded[f.id];
-      for (const delta of [-stepSize, stepSize]) {
-        const candVal = Math.max(-b, Math.min(b, baseVal + delta));
-        const cand = { ...bestCoded, [f.id]: candVal };
-        if (!isInsideRegion(cand)) continue;
-        const obj = evalObjective(cand);
-        if (obj > bestObj + 1e-9) {
-          bestObj = obj;
-          bestCoded = cand;
-          improved = true;
-        }
-      }
-    }
-
-    // 2. Pairwise diagonal steps (±stepSize, ±stepSize) for rotated interaction ridges
-    for (let i = 0; i < k; i++) {
-      const fi = factors[i];
-      const bi = bounds[fi.id];
-      for (let j = i + 1; j < k; j++) {
-        const fj = factors[j];
-        const bj = bounds[fj.id];
-        const baseI = bestCoded[fi.id];
-        const baseJ = bestCoded[fj.id];
-        for (const di of [-stepSize, stepSize]) {
-          for (const dj of [-stepSize, stepSize]) {
-            const candI = Math.max(-bi, Math.min(bi, baseI + di));
-            const candJ = Math.max(-bj, Math.min(bj, baseJ + dj));
-            const cand = { ...bestCoded, [fi.id]: candI, [fj.id]: candJ };
-            if (!isInsideRegion(cand)) continue;
-            const obj = evalObjective(cand);
-            if (obj > bestObj + 1e-9) {
-              bestObj = obj;
-              bestCoded = cand;
-              improved = true;
-            }
-          }
-        }
-      }
-    }
-
-    if (!improved) stepSize *= 0.5;
-  }
-
+  const bestCoded: Record<string, number> = {};
   const optCodedRounded: Record<string, number> = {};
   const optNatural: Record<string, number> = {};
-  for (const f of factors) {
-    optCodedRounded[f.id] = roundTo(bestCoded[f.id], 3);
-    optNatural[f.id] = codedToNatural(bestCoded[f.id], f);
+  for (let j = 0; j < k; j++) {
+    const f = factors[j];
+    bestCoded[f.id] = bestVec[j];
+    optCodedRounded[f.id] = roundTo(bestVec[j], 3);
+    optNatural[f.id] = codedToNatural(bestVec[j], f);
   }
   const optPred = predictCoded(bestCoded);
   const optSeMean = Math.sqrt(Math.max(0, msErr * predictVarianceFactor(bestCoded)));
@@ -726,8 +950,7 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
   };
 
   // Build 2D/3D Response Surface Grid for selected (X, Y) factor pair
-  const xFactor =
-    factors.find((f) => f.id === req.surface_x_factor) ?? factors[0];
+  const xFactor = factors.find((f) => f.id === req.surface_x_factor) ?? factors[0];
   const yFactor =
     factors.find((f) => f.id === req.surface_y_factor && f.id !== xFactor.id) ??
     factors.find((f) => f.id !== xFactor.id) ??
@@ -735,8 +958,8 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
 
   const holdCoded: Record<string, number> = { ...optCodedRounded, ...(req.hold_values ?? {}) };
   const gridN = 25;
-  const xBound = bounds[xFactor.id];
-  const yBound = bounds[yFactor.id];
+  const xBound = region.boxBound;
+  const yBound = region.boxBound;
   const surfX: number[] = [];
   const surfY: number[] = [];
   const surfZ: number[][] = [];
@@ -757,9 +980,8 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     surfZ.push(zRow);
   }
 
-  // Prediction Profiler sensitivity slices around the optimal operating point
   const profilerSlices: RSMProfileSlice[] = factors.map((f) => {
-    const b = bounds[f.id];
+    const b = region.boxBound;
     const xs: number[] = [];
     const ys: number[] = [];
     for (let s = 0; s < 21; s++) {
@@ -777,33 +999,6 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
       opt_natural: optNatural[f.id],
     };
   });
-
-  const requestedOrder: RSMModelOrder = req.model_order ?? 'quadratic';
-  const hasAxial = validRuns.some((r) => r.point_type === 'Axial');
-  const uniqueCornerSet = new Set<string>();
-  for (const r of validRuns) {
-    if (r.point_type === 'Corner') {
-      uniqueCornerSet.add(factors.map((f) => roundTo(r.coded[f.id] ?? 0, 3)).join('|'));
-    }
-  }
-  const uniqueCorners = uniqueCornerSet.size;
-  const isFractionalDesign = !hasAxial && uniqueCorners > 0 && uniqueCorners < (1 << k);
-
-  let aliasingNote: string | undefined;
-  if (isFractionalDesign) {
-    const resLabel =
-      k === 3
-        ? 'Resolution III (main effects aliased with 2-factor interactions, e.g., A = B·C)'
-        : k === 4
-          ? 'Resolution IV (2-factor interactions aliased with each other, e.g., A·B = C·D)'
-          : `fractional design (${uniqueCorners} of ${1 << k} factorial corners)`;
-    aliasingNote =
-      modelOrder !== requestedOrder
-        ? `Fractional/aliased design detected — ${resLabel}. Model automatically stepped down from '${requestedOrder}' to '${modelOrder}' because aliased columns or insufficient runs prevent unconfounded higher-order estimation.`
-        : `Fractional/aliased design detected — ${resLabel}. Interpret estimated effects with confounding structure in mind or augment with fold-over/axial runs.`;
-  } else if (modelOrder !== requestedOrder) {
-    aliasingNote = `Model automatically stepped down from '${requestedOrder}' to '${modelOrder}' because the design (${n} runs) lacks the axial/3-level support or degrees of freedom required to estimate higher-order terms without aliasing.`;
-  }
 
   return {
     response_name: responseName,
@@ -833,6 +1028,5 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     surface_z: surfZ,
     optimization,
     profiler_slices: profilerSlices,
-    ...(aliasingNote ? { aliasing_note: aliasingNote } : {}),
   };
 }

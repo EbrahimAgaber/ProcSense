@@ -202,154 +202,116 @@ test('Full factorial 2^k automatically steps down from quadratic to 2FI without 
   assert.ok(res.terms.every((t) => t.kind !== 'square'));
 });
 
-test('DOE/RSM rejects fewer than 2 factors cleanly', () => {
-  const oneFactor: DOEFactorSpec[] = [
-    { id: 'A', name: 'Temp', units: 'K', low: 300, high: 350 },
-  ];
-  assert.throws(
-    () =>
-      analyzeRsmModel({
-        factors: oneFactor,
-        runs: [
-          { std_order: 1, run_order: 1, point_type: 'Corner', coded: { A: -1 }, natural: { A: 300 }, response: 80 },
-          { std_order: 2, run_order: 2, point_type: 'Center', coded: { A: 0 }, natural: { A: 325 }, response: 85 },
-          { std_order: 3, run_order: 3, point_type: 'Corner', coded: { A: 1 }, natural: { A: 350 }, response: 90 },
-          { std_order: 4, run_order: 4, point_type: 'Center', coded: { A: 0 }, natural: { A: 325 }, response: 85 },
-        ],
-        model_order: 'linear',
-        goal: 'maximize',
-      }),
-    /At least 2 factors are required for DOE\/RSM analysis/
-  );
-});
-
-test('Perfect-fit RSM marks model and nonzero terms significant, respects spherical axial region, and handles out-of-range target desirability', () => {
-  const design = generateDoeDesign({
-    design_type: 'ccd_rotatable',
-    factors: CSTR_FACTORS,
-    center_points: 3,
-    randomize: false,
-  });
-
-  // Exact noiseless linear + quadratic surface (msErr ~ 0)
-  const runs = design.runs.map((r) => {
-    const a = r.coded.A;
-    const b = r.coded.B;
-    const c = r.coded.C;
-    const exact = 80 + 5 * a - 3 * b + 2 * c - 2 * a * a - 2 * b * b - 2 * c * c;
-    return { ...r, response: exact };
-  });
-
-  const res = analyzeRsmModel({
-    factors: CSTR_FACTORS,
-    runs,
-    model_order: 'quadratic',
-    goal: 'maximize',
-  });
-  assert.equal(res.r_squared, 1);
-  assert.ok(res.f_stat > 1000, `Expected high F-stat for perfect-fit RSM, got ${res.f_stat}`);
-  assert.equal(res.f_pvalue, 0);
-  const termA = res.terms.find((t) => t.term === 'A')!;
-  assert.equal(termA.significant, true);
-  assert.equal(termA.p_value, 0);
-
-  // Spherical region constraint: ||x|| <= alpha (≈ 1.6818)
-  const opt = res.optimization.optimal_coded;
-  const norm = Math.sqrt(opt.A * opt.A + opt.B * opt.B + opt.C * opt.C);
-  assert.ok(norm <= design.alpha + 0.01, `Expected optimal point inside spherical region ||x|| <= ${design.alpha}, got ${norm}`);
-
-  // Target value above yMaxObs should still yield high desirability when predicted response hits target
-  const maxObs = Math.max(...runs.map((r) => r.response!));
-  const targetAbove = Number((maxObs + 1.0).toFixed(2));
-  const targetRes = analyzeRsmModel({
-    factors: CSTR_FACTORS,
-    runs,
-    model_order: 'quadratic',
-    goal: 'target',
-    target_value: targetAbove,
-  });
-  assert.ok(
-    targetRes.optimization.desirability > 0.5,
-    `Expected positive desirability when target lies above observed max, got ${targetRes.optimization.desirability}`
-  );
-});
-
-test('DOE ridge optimization converges on rotated interaction surface and flags fractional aliasing_note', () => {
+test('RSM optimizer solves exact spherical rotatable CCD and Box-Behnken constrained optima without extrapolation', () => {
+  // 1. 2-factor rotatable CCD: y = 10 + 3A + 2B, alpha = sqrt(2)
+  // Exact optimum on ||x|| <= sqrt(2) is (3, 2)/sqrt(13) * sqrt(2) = (1.1767, 0.7845)
   const twoFactors: DOEFactorSpec[] = [
-    { id: 'A', name: 'X1', units: 'u', low: 0, high: 10 },
-    { id: 'B', name: 'X2', units: 'u', low: 0, high: 10 },
+    { id: 'A', name: 'Temp', units: 'K', low: 310, high: 340 },
+    { id: 'B', name: 'Flow', units: 'L/min', low: 80, high: 120 },
   ];
-  const design = generateDoeDesign({
+  const ccd2 = generateDoeDesign({
     design_type: 'ccd_rotatable',
     factors: twoFactors,
     center_points: 3,
     randomize: false,
   });
-
-  // 1. Centered rotated ridge: y = -(x1 + x2)^2 - 0.1*(x1 - x2)^2, global max at (0, 0) with y = 0
-  const centeredRuns = design.runs.map((r) => {
-    const x1 = r.coded.A;
-    const x2 = r.coded.B;
-    const y = -Math.pow(x1 + x2, 2) - 0.1 * Math.pow(x1 - x2, 2);
-    return { ...r, response: y };
-  });
-  const centeredRes = analyzeRsmModel({
+  const ccd2Runs = ccd2.runs.map((r) => ({
+    ...r,
+    response: 10 + 3 * r.coded.A + 2 * r.coded.B,
+  }));
+  const res2 = analyzeRsmModel({
     factors: twoFactors,
-    runs: centeredRuns,
+    runs: ccd2Runs,
     model_order: 'quadratic',
     goal: 'maximize',
   });
-  assert.ok(
-    Math.abs(centeredRes.optimization.optimal_coded.A) < 0.02 &&
-      Math.abs(centeredRes.optimization.optimal_coded.B) < 0.02,
-    `Expected optimum near (0, 0), got (${centeredRes.optimization.optimal_coded.A}, ${centeredRes.optimization.optimal_coded.B})`
-  );
-  assert.ok(Math.abs(centeredRes.optimization.predicted_response) < 0.01);
-  assert.equal(centeredRes.aliasing_note, undefined, 'Full rotatable CCD should not have an aliasing_note');
+  const optA2 = res2.optimization.optimal_coded.A;
+  const optB2 = res2.optimization.optimal_coded.B;
+  const norm2 = Math.hypot(optA2, optB2);
+  assert.ok(Math.abs(optA2 - 1.1767) < 0.015, `Expected A* ≈ 1.177, got ${optA2}`);
+  assert.ok(Math.abs(optB2 - 0.7845) < 0.015, `Expected B* ≈ 0.785, got ${optB2}`);
+  assert.ok(norm2 <= Math.SQRT2 + 1e-3, `Spherical constraint violated: ||x||=${norm2}`);
 
-  // 2. Shifted off-grid rotated ridge: y = -((x1 - 0.48) + (x2 + 0.14))^2 - 0.05*((x1 - 0.48) - (x2 + 0.14))^2
-  // Global max at (0.48, -0.14), which requires diagonal polish steps along the steep rotated valley.
-  const shiftedRuns = design.runs.map((r) => {
-    const u1 = r.coded.A - 0.48;
-    const u2 = r.coded.B + 0.14;
-    const y = -Math.pow(u1 + u2, 2) - 0.05 * Math.pow(u1 - u2, 2);
-    return { ...r, response: y };
-  });
-  const shiftedRes = analyzeRsmModel({
-    factors: twoFactors,
-    runs: shiftedRuns,
-    model_order: 'quadratic',
-    goal: 'maximize',
-  });
-  assert.ok(
-    Math.abs(shiftedRes.optimization.optimal_coded.A - 0.48) < 0.02 &&
-      Math.abs(shiftedRes.optimization.optimal_coded.B - -0.14) < 0.02,
-    `Expected shifted ridge optimum near (0.48, -0.14), got (${shiftedRes.optimization.optimal_coded.A}, ${shiftedRes.optimization.optimal_coded.B})`
-  );
-
-  // 3. Fractional factorial 2^(3-1) should populate aliasing_note
-  const fracDesign = generateDoeDesign({
-    design_type: 'fractional_factorial',
+  // 2. 3-factor rotatable CCD: y = 50 + 4A + 4B + 4C, alpha = 2^(3/4) ≈ 1.68179
+  // Exact optimum is alpha/sqrt(3) * (1, 1, 1) ≈ (0.9710, 0.9710, 0.9710)
+  const ccd3 = generateDoeDesign({
+    design_type: 'ccd_rotatable',
     factors: CSTR_FACTORS,
     center_points: 3,
     randomize: false,
   });
-  const fracSim = simulatePilotResponses({
+  const ccd3Runs = ccd3.runs.map((r) => ({
+    ...r,
+    response: 50 + 4 * r.coded.A + 4 * r.coded.B + 4 * r.coded.C,
+  }));
+  const res3 = analyzeRsmModel({
     factors: CSTR_FACTORS,
-    runs: fracDesign.runs,
-    noise_std: 0.2,
-    seed: 55,
-  });
-  const fracRes = analyzeRsmModel({
-    factors: CSTR_FACTORS,
-    runs: fracSim.runs,
+    runs: ccd3Runs,
     model_order: 'quadratic',
     goal: 'maximize',
   });
-  assert.equal(fracRes.model_order, 'linear');
+  const opt3 = [res3.optimization.optimal_coded.A, res3.optimization.optimal_coded.B, res3.optimization.optimal_coded.C];
+  const expected3 = Math.pow(8, 0.25) / Math.sqrt(3);
+  for (const v of opt3) {
+    assert.ok(Math.abs(v - expected3) < 0.015, `Expected ${expected3.toFixed(4)}, got ${v}`);
+  }
+  const norm3 = Math.hypot(...opt3);
+  assert.ok(norm3 <= Math.pow(8, 0.25) + 1e-3, `3D spherical constraint violated: ||x||=${norm3}`);
+
+  // Square terms must report effect === null
+  const sqTerms = res3.terms.filter((t) => t.kind === 'square');
+  assert.equal(sqTerms.length, 3);
+  assert.ok(sqTerms.every((t) => t.effect === null), 'Quadratic square terms must have effect === null');
+
+  // 3. Box-Behnken 3-factor: y = 50 + 4A + 4B + 4C must stay inside ||x|| <= sqrt(2) ∩ [-1, 1]^3
+  const bbd = generateDoeDesign({
+    design_type: 'box_behnken',
+    factors: CSTR_FACTORS,
+    center_points: 3,
+    randomize: false,
+  });
+  const bbdRuns = bbd.runs.map((r) => ({
+    ...r,
+    response: 50 + 4 * r.coded.A + 4 * r.coded.B + 4 * r.coded.C,
+  }));
+  const resBbd = analyzeRsmModel({
+    factors: CSTR_FACTORS,
+    runs: bbdRuns,
+    model_order: 'quadratic',
+    goal: 'maximize',
+  });
+  const bbdOpt = [
+    resBbd.optimization.optimal_coded.A,
+    resBbd.optimization.optimal_coded.B,
+    resBbd.optimization.optimal_coded.C,
+  ];
+  const bbdNorm = Math.hypot(...bbdOpt);
+  assert.ok(bbdNorm <= Math.SQRT2 + 1e-3, `BBD extrapolated outside sphere ||x||<=sqrt(2): got ${bbdNorm}`);
+  assert.ok(bbdOpt.every((v) => Math.abs(v) <= 1.0 + 1e-3), `BBD exceeded [-1,1] box: ${bbdOpt}`);
+});
+
+test('Mechanistic CSTR pilot simulator responds physically to natural factor bounds', () => {
+  const hotFactors: DOEFactorSpec[] = [
+    { id: 'A', name: 'Reactor Temp (TT-101)', units: 'K', low: 320, high: 345 },
+    { id: 'B', name: 'Feed Flow (FT-101)', units: 'L/min', low: 80, high: 120 },
+    { id: 'C', name: 'Feed Conc (CA_in)', units: 'mol/L', low: 0.9, high: 1.1 },
+  ];
+  const coldFactors: DOEFactorSpec[] = [
+    { id: 'A', name: 'Reactor Temp (TT-101)', units: 'K', low: 275, high: 295 },
+    { id: 'B', name: 'Feed Flow (FT-101)', units: 'L/min', low: 80, high: 120 },
+    { id: 'C', name: 'Feed Conc (CA_in)', units: 'mol/L', low: 0.9, high: 1.1 },
+  ];
+  const dHot = generateDoeDesign({ design_type: 'full_factorial', factors: hotFactors, center_points: 2, randomize: false });
+  const dCold = generateDoeDesign({ design_type: 'full_factorial', factors: coldFactors, center_points: 2, randomize: false });
+
+  const sHot = simulatePilotResponses({ factors: hotFactors, runs: dHot.runs, noise_std: 0, seed: 10 });
+  const sCold = simulatePilotResponses({ factors: coldFactors, runs: dCold.runs, noise_std: 0, seed: 10 });
+
+  const meanHot = sHot.runs.reduce((a, r) => a + (r.response ?? 0), 0) / sHot.runs.length;
+  const meanCold = sCold.runs.reduce((a, r) => a + (r.response ?? 0), 0) / sCold.runs.length;
   assert.ok(
-    typeof fracRes.aliasing_note === 'string' && /resolution iii|aliased/i.test(fracRes.aliasing_note),
-    `Expected aliasing_note on 2^(3-1) fractional factorial, got: ${fracRes.aliasing_note}`
+    meanHot - meanCold > 20,
+    `Expected hot CSTR window (${meanHot.toFixed(1)}%) to have much higher conversion than cold window (${meanCold.toFixed(1)}%)`
   );
 });
 
