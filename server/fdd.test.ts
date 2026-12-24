@@ -176,6 +176,16 @@ test('sample CSTR dataset loads and runs PCA + contributions + supervised FDD + 
     assert.ok(stratRes.accuracy > 0.9, `${modelType} stratified accuracy should be > 0.9, got ${stratRes.accuracy}`);
     assert.equal(stratRes.predictions.length, uploadRes.rows);
     assert.ok(stratRes.detection_delays.length > 0, 'Expected fault episode detection delays');
+    const pcm = stratRes.per_class_metrics ?? [];
+    assert.equal(pcm.length, stratRes.classes.length, `${modelType} should return per_class_metrics for every class`);
+    for (const [c, metric] of pcm.entries()) {
+      assert.equal(metric.label, stratRes.classes[c]);
+      assert.ok(metric.precision >= 0 && metric.precision <= 1, `precision out of [0,1]: ${metric.precision}`);
+      assert.ok(metric.recall >= 0 && metric.recall <= 1, `recall out of [0,1]: ${metric.recall}`);
+      assert.ok(metric.f1 >= 0 && metric.f1 <= 1, `f1 out of [0,1]: ${metric.f1}`);
+      const rowSum = stratRes.confusion_matrix[c].reduce((a, b) => a + b, 0);
+      assert.equal(metric.support, rowSum, `support should match confusion matrix row sum for ${metric.label}`);
+    }
 
     const chronoRes = trainSupervisedFdd({
       dataset_id: 'sample_cstr_v1',
@@ -187,6 +197,7 @@ test('sample CSTR dataset loads and runs PCA + contributions + supervised FDD + 
       test_size: 0.3,
     });
     assert.ok(chronoRes.accuracy > 0.6, `${modelType} chronological accuracy should be > 0.6, got ${chronoRes.accuracy}`);
+    assert.equal(chronoRes.per_class_metrics?.length, chronoRes.classes.length);
   }
 
   // 4. Sim-to-Real Noise Stress-Test

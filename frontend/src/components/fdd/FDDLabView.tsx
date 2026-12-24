@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   Brain,
+  Crosshair,
   Database,
+  Download,
   Play,
   ShieldAlert,
   Waves,
@@ -17,6 +19,15 @@ type FddTab = 'pca' | 'supervised' | 'noise';
 
 const LIGHT_INPUT_CLASS =
   'rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 font-mono text-xs text-piw-ink transition-colors focus:border-piw-accent focus:outline-none';
+
+function csvEscape(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
 
 export const FDDLabView: React.FC = () => {
   const dataset = useWorkbenchStore((s) => s.dataset);
@@ -52,6 +63,14 @@ export const FDDLabView: React.FC = () => {
       setReplayIndex(Math.max(0, Math.min(rowIdx, replayRows.length - 1)));
     },
     [replayRows.length, setReplayIndex]
+  );
+
+  const inspectOnPid = useCallback(
+    (rowIdx: number) => {
+      setClampedReplayIndex(rowIdx);
+      useWorkbenchStore.getState().setSplitView(true);
+    },
+    [setClampedReplayIndex]
   );
 
   const allNumericCols = useMemo(
@@ -192,6 +211,62 @@ export const FDDLabView: React.FC = () => {
       if (activeDatasetIdRef.current !== reqDatasetId) return;
       setError(e instanceof Error ? e.message : 'Failed to load PCA contributions for selected sample.');
     }
+  };
+
+  const handleJumpToPeakPCA = async () => {
+    if (!pcaResult || pcaResult.t2_values.length === 0) return;
+    const t2Denom = pcaResult.t2_limit > 0 ? pcaResult.t2_limit : 1;
+    const speDenom = pcaResult.spe_limit > 0 ? pcaResult.spe_limit : 1;
+    let peakIdx = 0;
+    let peakScore = -Infinity;
+    for (let i = 0; i < pcaResult.t2_values.length; i++) {
+      const score = Math.max(
+        (pcaResult.t2_values[i] ?? 0) / t2Denom,
+        (pcaResult.spe_values[i] ?? 0) / speDenom
+      );
+      if (score > peakScore) {
+        peakScore = score;
+        peakIdx = i;
+      }
+    }
+    useWorkbenchStore.getState().setSplitView(true);
+    await handleInspectPCARow(peakIdx);
+  };
+
+  const exportDelaysCsv = () => {
+    if (!supervisedResult || supervisedResult.detection_delays.length === 0) return;
+    const headers = [
+      'Fault Episode',
+      'Onset Row',
+      'ML Detect Row',
+      'ML Delay (steps)',
+      'Plant Alarm Detect Row',
+      'Plant Alarm Delay (steps)',
+      'ML Lead-Time Advantage (steps)',
+    ];
+    const lines = [
+      headers.map(csvEscape).join(','),
+      ...supervisedResult.detection_delays.map((ep) =>
+        [
+          ep.fault_label,
+          ep.episode_start_idx,
+          ep.ml_detect_idx ?? '',
+          ep.ml_delay_steps ?? '',
+          ep.alarm_detect_idx ?? '',
+          ep.alarm_delay_steps ?? '',
+          ep.lead_time_advantage ?? '',
+        ]
+          .map(csvEscape)
+          .join(',')
+      ),
+    ];
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `fdd_detection_delays_${supervisedResult.model_type}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const handleTrainSupervised = async () => {
@@ -499,6 +574,14 @@ export const FDDLabView: React.FC = () => {
                           </strong>
                         </span>
                       )}
+                    <button
+                      type="button"
+                      onClick={() => void handleJumpToPeakPCA()}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-piw-accentBorder bg-piw-accentSoft px-2.5 py-1 font-sans text-[11px] font-semibold text-piw-accent transition-colors hover:bg-piw-accent hover:text-white"
+                    >
+                      <Crosshair className="h-3.5 w-3.5" />
+                      Jump to Peak T²/SPE
+                    </button>
                   </div>
                 )}
               </div>
@@ -864,15 +947,83 @@ export const FDDLabView: React.FC = () => {
                     </div>
                   </div>
 
+                  {/* Per-Class Precision / Recall / F1 / Support */}
+                  {supervisedResult.per_class_metrics &&
+                    supervisedResult.per_class_metrics.length > 0 && (
+                      <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                        <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                          <h3 className="text-[13px] font-semibold text-piw-ink">
+                            Per-Class Classification Metrics
+                          </h3>
+                          <span className="text-[11px] text-piw-inkMuted">
+                            Precision, recall, F1-score, and test support per fault class
+                          </span>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full border-collapse text-left font-mono text-[11px]">
+                            <thead className="border-b border-piw-border text-[10px] font-semibold uppercase tracking-wide text-piw-inkMuted">
+                              <tr>
+                                <th className="py-2 pr-4">Class Label</th>
+                                <th className="py-2 pr-4 text-right">Precision</th>
+                                <th className="py-2 pr-4 text-right">Recall</th>
+                                <th className="py-2 pr-4 text-right">F1-Score</th>
+                                <th className="py-2 text-right">Support</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-piw-border tabular-nums">
+                              {supervisedResult.per_class_metrics.map((m) => (
+                                <tr key={m.label} className="hover:bg-piw-canvas">
+                                  <td className="py-2 pr-4 font-semibold text-piw-ink">
+                                    {m.label}
+                                  </td>
+                                  <td className="py-2 pr-4 text-right text-piw-inkSecondary">
+                                    {(m.precision * 100).toFixed(1)}%
+                                  </td>
+                                  <td className="py-2 pr-4 text-right text-piw-inkSecondary">
+                                    {(m.recall * 100).toFixed(1)}%
+                                  </td>
+                                  <td
+                                    className={`py-2 pr-4 text-right font-semibold ${
+                                      m.f1 >= 0.9
+                                        ? 'text-piw-nominal'
+                                        : m.f1 >= 0.75
+                                          ? 'text-piw-warn'
+                                          : 'text-piw-crit'
+                                    }`}
+                                  >
+                                    {(m.f1 * 100).toFixed(1)}%
+                                  </td>
+                                  <td className="py-2 text-right text-piw-inkMuted">
+                                    {m.support.toLocaleString()}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
                   {/* Detection Delay vs. Traditional Plant Alarms */}
                   <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
-                    <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-                      <h3 className="text-[13px] font-semibold text-piw-ink">
-                        Detection Delay: ML Classifier vs. Traditional DCS Alarms
-                      </h3>
-                      <span className="text-[11px] text-piw-inkMuted">
-                        Click an episode row to jump Live P&amp;ID Replay to fault onset
-                      </span>
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-[13px] font-semibold text-piw-ink">
+                          Detection Delay: ML Classifier vs. Traditional DCS Alarms
+                        </h3>
+                        <span className="text-[11px] text-piw-inkMuted">
+                          Click an episode row or Inspect on P&amp;ID to jump Live Replay to fault onset
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={exportDelaysCsv}
+                        disabled={supervisedResult.detection_delays.length === 0}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-[11px] font-medium text-piw-ink transition-colors hover:bg-piw-subtle disabled:opacity-40"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Export Delays CSV
+                      </button>
                     </div>
                     {supervisedResult.detection_delays.length === 0 ? (
                       <div className="py-4 text-center font-mono text-xs text-piw-inkMuted">
@@ -887,7 +1038,8 @@ export const FDDLabView: React.FC = () => {
                               <th className="py-2 pr-4">Onset Row</th>
                               <th className="py-2 pr-4">ML Delay</th>
                               <th className="py-2 pr-4">Plant Alarm Delay</th>
-                              <th className="py-2">ML Lead-Time Advantage</th>
+                              <th className="py-2 pr-4">ML Lead-Time Advantage</th>
+                              <th className="py-2 text-right">Action</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-piw-border">
@@ -914,7 +1066,7 @@ export const FDDLabView: React.FC = () => {
                                     ? `${ep.alarm_delay_steps} min`
                                     : 'No Alarm'}
                                 </td>
-                                <td className="py-2 tabular-nums">
+                                <td className="py-2 pr-4 tabular-nums">
                                   {ep.lead_time_advantage !== null &&
                                   ep.lead_time_advantage !== undefined ? (
                                     <span
@@ -931,6 +1083,19 @@ export const FDDLabView: React.FC = () => {
                                   ) : (
                                     <span className="text-piw-inkMuted">—</span>
                                   )}
+                                </td>
+                                <td className="py-2 text-right font-sans">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      inspectOnPid(ep.episode_start_idx);
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-md border border-piw-accentBorder bg-piw-accentSoft px-2 py-0.5 text-[11px] font-medium text-piw-accent transition-colors hover:bg-piw-accent hover:text-white"
+                                  >
+                                    <Crosshair className="h-3 w-3" />
+                                    Inspect on P&amp;ID
+                                  </button>
                                 </td>
                               </tr>
                             ))}

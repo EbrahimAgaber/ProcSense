@@ -494,6 +494,37 @@ function computeMacroF1(cm: number[][]): number {
   return f1Sum / k;
 }
 
+function computePerClassMetrics(
+  cm: number[][],
+  classes: string[]
+): Array<{ label: string; precision: number; recall: number; f1: number; support: number }> {
+  const k = classes.length;
+  const metrics: Array<{ label: string; precision: number; recall: number; f1: number; support: number }> = [];
+  for (let c = 0; c < k; c++) {
+    const tp = cm[c][c];
+    let fp = 0;
+    let fn = 0;
+    for (let i = 0; i < k; i++) {
+      if (i !== c) {
+        fp += cm[i][c];
+        fn += cm[c][i];
+      }
+    }
+    const support = tp + fn;
+    const precision = tp + fp > 0 ? tp / (tp + fp) : 0;
+    const recall = support > 0 ? tp / support : 0;
+    const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+    metrics.push({
+      label: classes[c],
+      precision: roundTo(precision, 4),
+      recall: roundTo(recall, 4),
+      f1: roundTo(f1, 4),
+      support,
+    });
+  }
+  return metrics;
+}
+
 function computeFarMdr(
   yTrue: number[],
   yPred: number[],
@@ -697,6 +728,7 @@ export function trainSupervisedFdd(req: SupervisedFDDRequest): SupervisedFDDResp
   const cm = computeConfusionMatrix(yTe, yTePred, classes.length);
   const acc = roundTo(computeAccuracy(yTe, yTePred), 4);
   const mf1 = roundTo(computeMacroF1(cm), 4);
+  const perClassMetrics = computePerClassMetrics(cm, classes);
   const featImp = computeFeatureImportance(model, xTe, yTe, cols);
 
   const predLabels = allPredIdx.map((idx) => classes[idx]);
@@ -727,6 +759,7 @@ export function trainSupervisedFdd(req: SupervisedFDDRequest): SupervisedFDDResp
     predictions: predLabels,
     prediction_confidence: confidences,
     detection_delays: delays,
+    per_class_metrics: perClassMetrics,
   };
 }
 

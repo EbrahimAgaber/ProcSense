@@ -1,16 +1,32 @@
-import React, { useEffect } from 'react';
-import { Columns2 } from 'lucide-react';
+import React, { Suspense, lazy, useEffect } from 'react';
+import { Columns2, Loader2 } from 'lucide-react';
 import { api } from './api/client';
 import { BrandLockup } from './components/common/BrandLogo';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
-import { DOERSMView } from './components/doe/DOERSMView';
-import { FDDLabView } from './components/fdd/FDDLabView';
 import { PIDStudio } from './components/pid/PIDStudio';
 import { LiveReplayBar } from './components/replay/LiveReplayBar';
-import { SPCStatsView } from './components/stats/SPCStatsView';
-import { WorksheetView } from './components/worksheet/WorksheetView';
 import { useWorkbenchStore } from './store/useWorkbenchStore';
 import type { ActiveModule } from './types';
+
+const WorksheetView = lazy(() =>
+  import('./components/worksheet/WorksheetView').then((m) => ({ default: m.WorksheetView }))
+);
+const FDDLabView = lazy(() =>
+  import('./components/fdd/FDDLabView').then((m) => ({ default: m.FDDLabView }))
+);
+const SPCStatsView = lazy(() =>
+  import('./components/stats/SPCStatsView').then((m) => ({ default: m.SPCStatsView }))
+);
+const DOERSMView = lazy(() =>
+  import('./components/doe/DOERSMView').then((m) => ({ default: m.DOERSMView }))
+);
+
+const ModuleLoadingFallback: React.FC<{ label: string }> = ({ label }) => (
+  <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 bg-piw-canvas text-xs text-piw-inkMuted">
+    <Loader2 className="h-5 w-5 animate-spin text-piw-accent" />
+    <span>Loading {label}…</span>
+  </div>
+);
 
 const NAV_ITEMS: Array<{
   id: ActiveModule;
@@ -65,13 +81,29 @@ export const App: React.FC = () => {
       case 'pid':
         return <PIDStudio />;
       case 'worksheet':
-        return <WorksheetView />;
+        return (
+          <Suspense fallback={<ModuleLoadingFallback label="Worksheet" />}>
+            <WorksheetView />
+          </Suspense>
+        );
       case 'fdd':
-        return <FDDLabView />;
+        return (
+          <Suspense fallback={<ModuleLoadingFallback label="FDD Lab" />}>
+            <FDDLabView />
+          </Suspense>
+        );
       case 'stats':
-        return <SPCStatsView />;
+        return (
+          <Suspense fallback={<ModuleLoadingFallback label="SPC & Stats" />}>
+            <SPCStatsView />
+          </Suspense>
+        );
       case 'doe':
-        return <DOERSMView />;
+        return (
+          <Suspense fallback={<ModuleLoadingFallback label="DOE & RSM" />}>
+            <DOERSMView />
+          </Suspense>
+        );
     }
   };
 

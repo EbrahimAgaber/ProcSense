@@ -9,6 +9,7 @@ import {
   invertMatrix,
   normCdf,
   normInv,
+  quantileSorted,
   roundTo,
   tCritical,
   tTwoTailedPValue,
@@ -733,6 +734,30 @@ export function computeCapability(params: {
     qqFitY.push(roundTo(mean + z * stdOverall, 5));
   }
 
+  const isNormal = ad.pValue >= 0.05;
+  let nonNormalCapability: CapabilityResponse['non_normal_capability'];
+  if (!isNormal && n >= 20) {
+    const p0135 = quantileSorted(sorted, 0.00135);
+    const p50 = quantileSorted(sorted, 0.5);
+    const p99865 = quantileSorted(sorted, 0.99865);
+    const span = p99865 - p0135;
+    const nnCp = span > 1e-12 ? roundTo((usl - lsl) / span, 3) : null;
+    const upperSpread = p99865 - p50;
+    const lowerSpread = p50 - p0135;
+    const nnCpk =
+      upperSpread > 1e-12 && lowerSpread > 1e-12
+        ? roundTo(Math.min((usl - p50) / upperSpread, (p50 - lsl) / lowerSpread), 3)
+        : null;
+    nonNormalCapability = {
+      method: 'ISO 22514-2 Percentile (P0.135 / P50 / P99.865)',
+      p0135: roundTo(p0135, 5),
+      p50: roundTo(p50, 5),
+      p99865: roundTo(p99865, 5),
+      cp: nnCp,
+      cpk: nnCpk,
+    };
+  }
+
   return {
     column,
     n,
@@ -758,7 +783,7 @@ export function computeCapability(params: {
     ppm_observed: roundTo(ppmObserved, 1),
     ad_statistic: ad.statistic,
     ad_pvalue: ad.pValue,
-    is_normal: ad.pValue >= 0.05,
+    is_normal: isNormal,
     histogram_values: values.map((v) => roundTo(v, 5)),
     curve_x: curveX,
     curve_within_y: curveWithinY,
@@ -766,6 +791,7 @@ export function computeCapability(params: {
     qq_theoretical: qqTheoretical,
     qq_observed: qqObserved,
     qq_fit_y: qqFitY,
+    ...(nonNormalCapability ? { non_normal_capability: nonNormalCapability } : {}),
   };
 }
 
@@ -979,6 +1005,25 @@ export function computeRegression(params: {
     rowIdxOut.push(rowIndices[i]);
   }
 
+  // Residual diagnostics: Durbin-Watson autocorrelation & standardized residual outliers (|e_i / s| > 3)
+  let sumDiffSq = 0;
+  for (let i = 1; i < n; i++) {
+    const diff = residuals[i] - residuals[i - 1];
+    sumDiffSq += diff * diff;
+  }
+  const durbinWatson = sse > 1e-12 && n >= 2 ? sumDiffSq / sse : 2.0;
+  const autocorrelationFlag: 'positive' | 'negative' | 'none' =
+    durbinWatson < 1.5 ? 'positive' : durbinWatson > 2.5 ? 'negative' : 'none';
+
+  const outlierIndices: number[] = [];
+  if (rmse > 1e-12) {
+    for (let i = 0; i < n; i++) {
+      if (Math.abs(residuals[i] / rmse) > 3) {
+        outlierIndices.push(rowIndices[i]);
+      }
+    }
+  }
+
   return {
     response_column: responseName,
     predictor_columns: predictorNames,
@@ -998,6 +1043,12 @@ export function computeRegression(params: {
     row_indices: rowIdxOut,
     correlation_labels: corrLabels,
     correlation_matrix: correlationMatrix,
+    diagnostics: {
+      durbin_watson: roundTo(durbinWatson, 4),
+      autocorrelation_flag: autocorrelationFlag,
+      outlier_count: outlierIndices.length,
+      outlier_indices: outlierIndices.slice(0, 50),
+    },
   };
 }
 

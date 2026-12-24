@@ -273,3 +273,83 @@ test('Perfect-fit RSM marks model and nonzero terms significant, respects spheri
     `Expected positive desirability when target lies above observed max, got ${targetRes.optimization.desirability}`
   );
 });
+
+test('DOE ridge optimization converges on rotated interaction surface and flags fractional aliasing_note', () => {
+  const twoFactors: DOEFactorSpec[] = [
+    { id: 'A', name: 'X1', units: 'u', low: 0, high: 10 },
+    { id: 'B', name: 'X2', units: 'u', low: 0, high: 10 },
+  ];
+  const design = generateDoeDesign({
+    design_type: 'ccd_rotatable',
+    factors: twoFactors,
+    center_points: 3,
+    randomize: false,
+  });
+
+  // 1. Centered rotated ridge: y = -(x1 + x2)^2 - 0.1*(x1 - x2)^2, global max at (0, 0) with y = 0
+  const centeredRuns = design.runs.map((r) => {
+    const x1 = r.coded.A;
+    const x2 = r.coded.B;
+    const y = -Math.pow(x1 + x2, 2) - 0.1 * Math.pow(x1 - x2, 2);
+    return { ...r, response: y };
+  });
+  const centeredRes = analyzeRsmModel({
+    factors: twoFactors,
+    runs: centeredRuns,
+    model_order: 'quadratic',
+    goal: 'maximize',
+  });
+  assert.ok(
+    Math.abs(centeredRes.optimization.optimal_coded.A) < 0.02 &&
+      Math.abs(centeredRes.optimization.optimal_coded.B) < 0.02,
+    `Expected optimum near (0, 0), got (${centeredRes.optimization.optimal_coded.A}, ${centeredRes.optimization.optimal_coded.B})`
+  );
+  assert.ok(Math.abs(centeredRes.optimization.predicted_response) < 0.01);
+  assert.equal(centeredRes.aliasing_note, undefined, 'Full rotatable CCD should not have an aliasing_note');
+
+  // 2. Shifted off-grid rotated ridge: y = -((x1 - 0.48) + (x2 + 0.14))^2 - 0.05*((x1 - 0.48) - (x2 + 0.14))^2
+  // Global max at (0.48, -0.14), which requires diagonal polish steps along the steep rotated valley.
+  const shiftedRuns = design.runs.map((r) => {
+    const u1 = r.coded.A - 0.48;
+    const u2 = r.coded.B + 0.14;
+    const y = -Math.pow(u1 + u2, 2) - 0.05 * Math.pow(u1 - u2, 2);
+    return { ...r, response: y };
+  });
+  const shiftedRes = analyzeRsmModel({
+    factors: twoFactors,
+    runs: shiftedRuns,
+    model_order: 'quadratic',
+    goal: 'maximize',
+  });
+  assert.ok(
+    Math.abs(shiftedRes.optimization.optimal_coded.A - 0.48) < 0.02 &&
+      Math.abs(shiftedRes.optimization.optimal_coded.B - -0.14) < 0.02,
+    `Expected shifted ridge optimum near (0.48, -0.14), got (${shiftedRes.optimization.optimal_coded.A}, ${shiftedRes.optimization.optimal_coded.B})`
+  );
+
+  // 3. Fractional factorial 2^(3-1) should populate aliasing_note
+  const fracDesign = generateDoeDesign({
+    design_type: 'fractional_factorial',
+    factors: CSTR_FACTORS,
+    center_points: 3,
+    randomize: false,
+  });
+  const fracSim = simulatePilotResponses({
+    factors: CSTR_FACTORS,
+    runs: fracDesign.runs,
+    noise_std: 0.2,
+    seed: 55,
+  });
+  const fracRes = analyzeRsmModel({
+    factors: CSTR_FACTORS,
+    runs: fracSim.runs,
+    model_order: 'quadratic',
+    goal: 'maximize',
+  });
+  assert.equal(fracRes.model_order, 'linear');
+  assert.ok(
+    typeof fracRes.aliasing_note === 'string' && /resolution iii|aliased/i.test(fracRes.aliasing_note),
+    `Expected aliasing_note on 2^(3-1) fractional factorial, got: ${fracRes.aliasing_note}`
+  );
+});
+

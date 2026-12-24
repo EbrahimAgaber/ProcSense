@@ -135,6 +135,13 @@ export interface SupervisedFDDResponse {
   predictions: string[];
   prediction_confidence: number[];
   detection_delays: EpisodeDetectionDelay[];
+  per_class_metrics?: Array<{
+    label: string;
+    precision: number;
+    recall: number;
+    f1: number;
+    support: number;
+  }>;
 }
 
 export interface InstrumentNoiseConfig {
@@ -310,6 +317,14 @@ export interface CapabilityResponse {
   qq_theoretical: number[];
   qq_observed: number[];
   qq_fit_y: number[];
+  non_normal_capability?: {
+    method: string;
+    p0135: number;
+    p50: number;
+    p99865: number;
+    cp: number | null;
+    cpk: number | null;
+  };
 }
 
 export interface RegressionRequest {
@@ -359,6 +374,12 @@ export interface RegressionResponse {
   row_indices: number[];
   correlation_labels: string[];
   correlation_matrix: number[][];
+  diagnostics?: {
+    durbin_watson: number;
+    autocorrelation_flag: 'positive' | 'negative' | 'none';
+    outlier_count: number;
+    outlier_indices: number[];
+  };
 }
 
 // --- Phase 4: DOE & Response Surface Methodology (RSM) ---
@@ -492,6 +513,7 @@ export interface RSMAnalyzeResponse {
   surface_z: number[][];
   optimization: RSMOptimizationResult;
   profiler_slices: RSMProfileSlice[];
+  aliasing_note?: string;
 }
 
 

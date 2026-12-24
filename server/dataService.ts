@@ -435,3 +435,38 @@ export function cleanTable(
 
   return { columns: [...table.columns], rows };
 }
+
+function escapeCsvField(value: CellValue | undefined): string {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function serializeTableToCsv(table: TabularDataset): string {
+  if (table.columns.length === 0) return '';
+  const lines: string[] = [];
+  lines.push(table.columns.map((col) => escapeCsvField(col)).join(','));
+  for (const row of table.rows) {
+    lines.push(table.columns.map((col) => escapeCsvField(row[col])).join(','));
+  }
+  return lines.join('\r\n');
+}
+
+export async function serializeTableToXlsxBuffer(table: TabularDataset): Promise<Buffer> {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('Dataset');
+
+  if (table.columns.length > 0) {
+    sheet.addRow(table.columns);
+    for (const row of table.rows) {
+      sheet.addRow(table.columns.map((col) => row[col] ?? null));
+    }
+  }
+
+  const raw = await workbook.xlsx.writeBuffer();
+  return Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+}
+

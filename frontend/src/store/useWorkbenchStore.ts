@@ -48,6 +48,46 @@ export interface LiveNodeOverlay {
   faultReason?: string;
 }
 
+export interface PIDHistorySnapshot {
+  nodes: PIDNode[];
+  edges: PIDEdge[];
+  tagRegistry: Record<string, TagSpec>;
+}
+
+const MAX_HISTORY = 40;
+let lastTagSpecHistoryAt = 0;
+let lastTagSpecHistoryKey = '';
+
+function cloneSnapshot(
+  state: Pick<WorkbenchState, 'nodes' | 'edges' | 'tagRegistry'>
+): PIDHistorySnapshot {
+  const tagRegistry: Record<string, TagSpec> = {};
+  for (const [k, v] of Object.entries(state.tagRegistry)) {
+    tagRegistry[k] = { ...v };
+  }
+  return {
+    nodes: state.nodes.map((n) => ({
+      ...n,
+      position: { ...n.position },
+      data: { ...n.data },
+    })),
+    edges: state.edges.map((e) => ({
+      ...e,
+      style: e.style ? { ...e.style } : undefined,
+      data: e.data ? { ...e.data } : undefined,
+    })),
+    tagRegistry,
+  };
+}
+
+function appendHistory(
+  stack: PIDHistorySnapshot[],
+  snapshot: PIDHistorySnapshot
+): PIDHistorySnapshot[] {
+  const next = [...stack, snapshot];
+  return next.length > MAX_HISTORY ? next.slice(next.length - MAX_HISTORY) : next;
+}
+
 interface WorkbenchState {
   // Navigation & UI
   activeModule: ActiveModule;
@@ -62,6 +102,10 @@ interface WorkbenchState {
   edges: PIDEdge[];
   tagRegistry: Record<string, TagSpec>;
   faultNodeMap: Record<string, string[]>;
+
+  // In-memory (non-persisted) P&ID Undo/Redo History
+  historyPast: PIDHistorySnapshot[];
+  historyFuture: PIDHistorySnapshot[];
 
   // Runtime Data & Replay
   dataset: DatasetInfo | null;
@@ -95,6 +139,10 @@ interface WorkbenchState {
   setEdgeDrawMode: (m: EdgeStreamType) => void;
   setSelectedNodeId: (id: string | null) => void;
   setReplayBarOpen: (open: boolean) => void;
+
+  pushHistory: () => void;
+  undo: () => void;
+  redo: () => void;
 
   onNodesChange: (changes: NodeChange<PIDNode>[]) => void;
   onEdgesChange: (changes: EdgeChange<PIDEdge>[]) => void;
@@ -181,6 +229,9 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       tagRegistry: DEFAULT_TAG_REGISTRY,
       faultNodeMap: DEFAULT_FAULT_NODE_MAP,
 
+      historyPast: [],
+      historyFuture: [],
+
       dataset: null,
       replayRows: [],
       replayIndex: 0,
@@ -214,6 +265,58 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       setSelectedNodeId: (selectedNodeId) => set({ selectedNodeId }),
       setReplayBarOpen: (replayBarOpen) => set({ replayBarOpen }),
 
+      pushHistory: () =>
+        set((state) => ({
+          historyPast: appendHistory(state.historyPast, cloneSnapshot(state)),
+          historyFuture: [],
+        })),
+
+      undo: () =>
+        set((state) => {
+          if (state.historyPast.length === 0) return state;
+          const previous = state.historyPast[state.historyPast.length - 1];
+          const nextPast = state.historyPast.slice(0, -1);
+          const nextFuture = appendHistory(state.historyFuture, cloneSnapshot(state));
+          const restoredNodeIds = new Set(previous.nodes.map((n) => n.id));
+          const nextSelectedNodeId =
+            state.selectedNodeId && restoredNodeIds.has(state.selectedNodeId)
+              ? state.selectedNodeId
+              : null;
+          lastTagSpecHistoryAt = 0;
+          lastTagSpecHistoryKey = '';
+          return {
+            nodes: previous.nodes,
+            edges: previous.edges,
+            tagRegistry: previous.tagRegistry,
+            selectedNodeId: nextSelectedNodeId,
+            historyPast: nextPast,
+            historyFuture: nextFuture,
+          };
+        }),
+
+      redo: () =>
+        set((state) => {
+          if (state.historyFuture.length === 0) return state;
+          const next = state.historyFuture[state.historyFuture.length - 1];
+          const nextFuture = state.historyFuture.slice(0, -1);
+          const nextPast = appendHistory(state.historyPast, cloneSnapshot(state));
+          const restoredNodeIds = new Set(next.nodes.map((n) => n.id));
+          const nextSelectedNodeId =
+            state.selectedNodeId && restoredNodeIds.has(state.selectedNodeId)
+              ? state.selectedNodeId
+              : null;
+          lastTagSpecHistoryAt = 0;
+          lastTagSpecHistoryKey = '';
+          return {
+            nodes: next.nodes,
+            edges: next.edges,
+            tagRegistry: next.tagRegistry,
+            selectedNodeId: nextSelectedNodeId,
+            historyPast: nextPast,
+            historyFuture: nextFuture,
+          };
+        }),
+
       onNodesChange: (changes) =>
         set((state) => {
           const nextNodes = applyNodeChanges(changes, state.nodes);
@@ -225,6 +328,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           if (removedIds.size === 0) {
             return { nodes: nextNodes };
           }
+          const historyPast = appendHistory(state.historyPast, cloneSnapshot(state));
           const nextRegistry = { ...state.tagRegistry };
           for (const [k, v] of Object.entries(nextRegistry)) {
             if (removedIds.has(v.nodeId)) delete nextRegistry[k];
@@ -240,13 +344,24 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             tagRegistry: nextRegistry,
             faultNodeMap: nextFaultNodeMap,
             selectedNodeId: nextSelectedNodeId,
+            historyPast,
+            historyFuture: [],
           };
         }),
 
       onEdgesChange: (changes) =>
-        set((state) => ({
-          edges: applyEdgeChanges(changes, state.edges),
-        })),
+        set((state) => {
+          const hasRemove = changes.some((c) => c.type === 'remove');
+          const nextEdges = applyEdgeChanges(changes, state.edges);
+          if (!hasRemove) {
+            return { edges: nextEdges };
+          }
+          return {
+            edges: nextEdges,
+            historyPast: appendHistory(state.historyPast, cloneSnapshot(state)),
+            historyFuture: [],
+          };
+        }),
 
       onConnect: (connection) =>
         set((state) => {
@@ -264,11 +379,16 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             },
             data: { streamType: state.edgeDrawMode },
           };
-          return { edges: addEdge(newEdge, state.edges) };
+          return {
+            edges: addEdge(newEdge, state.edges),
+            historyPast: appendHistory(state.historyPast, cloneSnapshot(state)),
+            historyFuture: [],
+          };
         }),
 
       addNode: (kind, position) =>
         set((state) => {
+          const historyPast = appendHistory(state.historyPast, cloneSnapshot(state));
           const existingNodeIds = new Set(state.nodes.map((n) => n.id));
           const prefix = KIND_PREFIX[kind];
           let num = 101;
@@ -305,12 +425,15 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             nodes: [...state.nodes, newNode],
             tagRegistry: { ...state.tagRegistry, [tagId]: newSpec },
             selectedNodeId: nodeId,
+            historyPast,
+            historyFuture: [],
           };
         }),
 
       deleteSelectedNode: () =>
         set((state) => {
           if (!state.selectedNodeId) return state;
+          const historyPast = appendHistory(state.historyPast, cloneSnapshot(state));
           const targetId = state.selectedNodeId;
           const nextRegistry = { ...state.tagRegistry };
           for (const [k, v] of Object.entries(nextRegistry)) {
@@ -326,6 +449,8 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             tagRegistry: nextRegistry,
             faultNodeMap: nextFaultNodeMap,
             selectedNodeId: null,
+            historyPast,
+            historyFuture: [],
           };
         }),
 
@@ -333,6 +458,23 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         set((state) => {
           const existing = state.tagRegistry[oldTagId];
           if (!existing) return state;
+          const now = Date.now();
+          const isStructural =
+            'instrumentClass' in updated || 'mappedColumn' in updated;
+          const fieldKey = `${existing.nodeId}:${Object.keys(updated).sort().join(',')}`;
+          const shouldRecordHistory =
+            isStructural ||
+            fieldKey !== lastTagSpecHistoryKey ||
+            now - lastTagSpecHistoryAt > 800;
+          const historyUpdate = shouldRecordHistory
+            ? {
+                historyPast: appendHistory(state.historyPast, cloneSnapshot(state)),
+                historyFuture: [] as PIDHistorySnapshot[],
+              }
+            : {};
+          lastTagSpecHistoryAt = now;
+          lastTagSpecHistoryKey = fieldKey;
+
           const requestedTagId = (updated.tagId ?? oldTagId).trim() || oldTagId;
           const hasCollision =
             requestedTagId !== oldTagId &&
@@ -364,7 +506,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
                 }
               : n
           );
-          return { tagRegistry: nextRegistry, nodes: nextNodes };
+          return { tagRegistry: nextRegistry, nodes: nextNodes, ...historyUpdate };
         }),
 
       mapColumnToTag: (tagId, column) =>
@@ -404,22 +546,26 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         })),
 
       resetToDefaultCstr: () =>
-        set({
+        set((state) => ({
           nodes: DEFAULT_CSTR_NODES,
           edges: DEFAULT_CSTR_EDGES,
           tagRegistry: DEFAULT_TAG_REGISTRY,
           faultNodeMap: DEFAULT_FAULT_NODE_MAP,
           selectedNodeId: null,
-        }),
+          historyPast: appendHistory(state.historyPast, cloneSnapshot(state)),
+          historyFuture: [],
+        })),
 
       importFlowsheetJson: (payload) =>
-        set({
+        set((state) => ({
           nodes: payload.nodes,
           edges: payload.edges,
           tagRegistry: payload.tagRegistry,
           faultNodeMap: payload.faultNodeMap ?? get().faultNodeMap,
           selectedNodeId: null,
-        }),
+          historyPast: appendHistory(state.historyPast, cloneSnapshot(state)),
+          historyFuture: [],
+        })),
 
       setDataset: (dataset, rows = []) =>
         set({

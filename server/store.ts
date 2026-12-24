@@ -77,7 +77,10 @@ class BoundedTtlMap<V> {
   }
 
   delete(key: string): boolean {
-    return this.map.delete(key);
+    const item = this.map.get(key);
+    if (!item) return false;
+    this.map.delete(key);
+    return item.expiresAt > Date.now();
   }
 
   deleteWhere(predicate: (value: V, key: string) => boolean): number {
@@ -91,6 +94,11 @@ class BoundedTtlMap<V> {
     return removed;
   }
 
+  values(): V[] {
+    this.pruneExpired();
+    return Array.from(this.map.values(), (item) => item.value);
+  }
+
   size(): number {
     this.pruneExpired();
     return this.map.size;
@@ -101,6 +109,13 @@ export interface StoreStats {
   datasets: number;
   pca_models: number;
   supervised_models: number;
+}
+
+export interface DatasetSummary {
+  dataset_id: string;
+  filename: string;
+  rows: number;
+  cols: number;
 }
 
 export class SessionStore {
@@ -127,6 +142,15 @@ export class SessionStore {
       throw new NotFoundError(`Dataset '${datasetId}' not found in session store.`);
     }
     return entry;
+  }
+
+  listDatasets(): DatasetSummary[] {
+    return this.datasets.values().map((entry) => ({
+      dataset_id: entry.datasetId,
+      filename: entry.filename,
+      rows: entry.table.rows.length,
+      cols: entry.table.columns.length,
+    }));
   }
 
   deleteDataset(datasetId: string): boolean {

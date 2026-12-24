@@ -6,6 +6,8 @@ import {
   cleanTable,
   parseCsvBuffer,
   parseUploadedFile,
+  serializeTableToCsv,
+  serializeTableToXlsxBuffer,
   tableToRecords,
 } from './dataService.ts';
 import {
@@ -50,6 +52,16 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
+function sanitizeExportFilename(filename: string, fallbackId: string, ext: 'csv' | 'xlsx'): string {
+  const withoutExt = filename.replace(/\.(csv|xlsx|xls|txt)$/i, '');
+  const cleaned = withoutExt
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^[_.-]+|[_.-]+$/g, '')
+    .slice(0, 100);
+  const base = cleaned || fallbackId.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'dataset';
+  return `${base}.${ext}`;
+}
+
 function handleRouteError(res: Response, err: unknown): void {
   if (err instanceof NotFoundError) {
     res.status(404).json({ detail: err.message });
@@ -87,6 +99,10 @@ export function createApiRouter(): Router {
   });
 
   // --- Data endpoints ---
+  router.get('/data', (_req: Request, res: Response) => {
+    res.json({ datasets: store.listDatasets() });
+  });
+
   router.post('/data/upload', upload.single('file'), async (req: Request, res: Response) => {
     const file = req.file;
     if (!file || !file.originalname) {
@@ -122,6 +138,48 @@ export function createApiRouter(): Router {
     }
   });
 
+  router.get('/data/:datasetId/export', async (req: Request, res: Response) => {
+    const datasetId = String(req.params.datasetId);
+    const rawFormat = req.query.format;
+    let format: 'csv' | 'xlsx';
+
+    if (rawFormat === undefined || rawFormat === '') {
+      format = 'csv';
+    } else if (typeof rawFormat === 'string') {
+      const normalized = rawFormat.trim().toLowerCase();
+      if (normalized === 'csv' || normalized === 'xlsx') {
+        format = normalized;
+      } else {
+        res.status(400).json({ detail: `Invalid export format '${rawFormat}'. Expected 'csv' or 'xlsx'.` });
+        return;
+      }
+    } else {
+      res.status(400).json({ detail: "Invalid export format. Expected 'csv' or 'xlsx'." });
+      return;
+    }
+
+    try {
+      const entry = store.getDataset(datasetId);
+      const outFilename = sanitizeExportFilename(entry.filename, entry.datasetId, format);
+      if (format === 'csv') {
+        const csv = serializeTableToCsv(entry.table);
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${outFilename}"`);
+        res.send(csv);
+        return;
+      }
+      const buffer = await serializeTableToXlsxBuffer(entry.table);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${outFilename}"`);
+      res.send(buffer);
+    } catch (err) {
+      handleRouteError(res, err);
+    }
+  });
+
   router.get('/data/:datasetId/rows', (req: Request, res: Response) => {
     const datasetId = String(req.params.datasetId);
     const offsetRaw = Number(req.query.offset ?? 0);
@@ -142,6 +200,16 @@ export function createApiRouter(): Router {
     } catch (err) {
       handleRouteError(res, err);
     }
+  });
+
+  router.delete('/data/:datasetId', (req: Request, res: Response) => {
+    const datasetId = String(req.params.datasetId);
+    const deleted = store.deleteDataset(datasetId);
+    if (!deleted) {
+      res.status(404).json({ detail: `Dataset '${datasetId}' not found in session store.` });
+      return;
+    }
+    res.json({ deleted: true, dataset_id: datasetId });
   });
 
   router.post('/data/clean', (req: Request, res: Response) => {

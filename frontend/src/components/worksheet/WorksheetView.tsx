@@ -13,11 +13,14 @@ import {
   ArrowUp,
   ArrowUpDown,
   Database,
+  Download,
   FileSpreadsheet,
   Link2,
+  Search,
   Sparkles,
   Upload,
   Wand2,
+  X,
 } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
@@ -25,6 +28,8 @@ import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 export const WorksheetView: React.FC = () => {
   const dataset = useWorkbenchStore((s) => s.dataset);
   const replayRows = useWorkbenchStore((s) => s.replayRows);
+  const replayIndex = useWorkbenchStore((s) => s.replayIndex);
+  const setReplayIndex = useWorkbenchStore((s) => s.setReplayIndex);
   const setDataset = useWorkbenchStore((s) => s.setDataset);
   const tagRegistry = useWorkbenchStore((s) => s.tagRegistry);
   const mapColumnToTag = useWorkbenchStore((s) => s.mapColumnToTag);
@@ -33,12 +38,14 @@ export const WorksheetView: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sorting, setSorting] = useState<SortingState>([]);
+  const [columnFilter, setColumnFilter] = useState('');
   const [cleanStrategy, setCleanStrategy] = useState<'ffill' | 'mean' | 'median' | 'drop'>('ffill');
   const [showMapper, setShowMapper] = useState(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setSorting([]);
+    setColumnFilter('');
   }, [dataset?.dataset_id]);
 
   const loadFullRowsAndSet = async (info: Awaited<ReturnType<typeof api.loadSampleCstr>>) => {
@@ -102,9 +109,20 @@ export const WorksheetView: React.FC = () => {
     return map;
   }, [tagRegistry]);
 
-  const columns = useMemo<ColumnDef<Record<string, unknown>>[]>(() => {
+  const filteredDatasetColumns = useMemo(() => {
     if (!dataset) return [];
-    return dataset.columns.map((col) => ({
+    const q = columnFilter.trim().toLowerCase();
+    if (!q) return dataset.columns;
+    return dataset.columns.filter((col) => {
+      if (col.name.toLowerCase().includes(q)) return true;
+      const mappedTags = colToTags[col.name];
+      if (mappedTags && mappedTags.some((t) => t.toLowerCase().includes(q))) return true;
+      return false;
+    });
+  }, [dataset, columnFilter, colToTags]);
+
+  const columns = useMemo<ColumnDef<Record<string, unknown>>[]>(() => {
+    return filteredDatasetColumns.map((col) => ({
       id: col.name,
       accessorFn: (row) => row[col.name],
       meta: { isNumeric: col.is_numeric },
@@ -157,7 +175,7 @@ export const WorksheetView: React.FC = () => {
         return <span className="font-mono text-piw-inkSecondary">{s}</span>;
       },
     }));
-  }, [dataset, colToTags]);
+  }, [filteredDatasetColumns, colToTags]);
 
   const table = useReactTable({
     data: replayRows,
@@ -180,6 +198,9 @@ export const WorksheetView: React.FC = () => {
 
   const pageCount = table.getPageCount();
   const isTruncated = Boolean(dataset && dataset.rows > replayRows.length);
+  const exportBaseUrl = dataset
+    ? `/api/data/${encodeURIComponent(dataset.dataset_id)}/export`
+    : '';
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-piw-canvas text-xs text-piw-ink">
@@ -222,6 +243,48 @@ export const WorksheetView: React.FC = () => {
 
           {dataset && (
             <>
+              <div className="relative flex items-center">
+                <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-piw-inkMuted" />
+                <input
+                  type="text"
+                  aria-label="Filter columns"
+                  placeholder="Filter columns…"
+                  value={columnFilter}
+                  onChange={(e) => setColumnFilter(e.target.value)}
+                  className="w-36 rounded-md border border-piw-borderStrong bg-piw-surface py-1 pl-7 pr-6 text-[11px] text-piw-ink placeholder:text-piw-inkMuted focus:border-piw-accent focus:outline-none"
+                />
+                {columnFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setColumnFilter('')}
+                    aria-label="Clear column filter"
+                    className="absolute right-1.5 rounded p-0.5 text-piw-inkMuted hover:text-piw-ink"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+
+              <a
+                href={`${exportBaseUrl}?format=csv`}
+                download
+                className="flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 text-[11px] font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink"
+                title="Export dataset as CSV"
+              >
+                <Download className="h-3.5 w-3.5 text-piw-inkMuted" />
+                Export CSV
+              </a>
+
+              <a
+                href={`${exportBaseUrl}?format=xlsx`}
+                download
+                className="flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 text-[11px] font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink"
+                title="Export dataset as Excel (.xlsx)"
+              >
+                <Download className="h-3.5 w-3.5 text-piw-inkMuted" />
+                Export XLSX
+              </a>
+
               <div className="flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-1.5 py-0.5">
                 <select
                   aria-label="Missing value cleaning strategy"
@@ -350,38 +413,84 @@ export const WorksheetView: React.FC = () => {
                   ))}
                 </thead>
                 <tbody>
-                  {table.getRowModel().rows.map((row) => (
-                    <tr
-                      key={row.id}
-                      className="border-b border-piw-border transition-colors hover:bg-piw-accentSoft/40"
-                    >
-                      <td className="border-r border-piw-border bg-piw-canvas/70 px-2.5 py-1.5 text-right font-mono tabular-nums text-[10px] text-piw-inkMuted">
-                        {row.index}
+                  {filteredDatasetColumns.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={1}
+                        className="px-4 py-8 text-center text-xs text-piw-inkMuted"
+                      >
+                        No columns match &ldquo;{columnFilter}&rdquo;.
                       </td>
-                      {row.getVisibleCells().map((cell) => (
-                        <td
-                          key={cell.id}
-                          className="whitespace-nowrap border-r border-piw-border/70 px-3 py-1.5 text-piw-ink"
-                        >
-                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                        </td>
-                      ))}
                     </tr>
-                  ))}
+                  ) : (
+                    table.getRowModel().rows.map((row) => {
+                      const isActiveReplay = row.index === replayIndex;
+                      return (
+                        <tr
+                          key={row.id}
+                          onClick={() => setReplayIndex(row.index)}
+                          title="Click row to jump Live Replay to this sample"
+                          className={`cursor-pointer border-b border-piw-border transition-colors ${
+                            isActiveReplay
+                              ? 'bg-piw-accentSoft/75 hover:bg-piw-accentSoft'
+                              : 'hover:bg-piw-accentSoft/40'
+                          }`}
+                        >
+                          <td
+                            className={`border-r border-piw-border px-2.5 py-1.5 text-right font-mono tabular-nums text-[10px] ${
+                              isActiveReplay
+                                ? 'bg-piw-accent font-semibold text-white'
+                                : 'bg-piw-canvas/70 text-piw-inkMuted'
+                            }`}
+                          >
+                            {row.index}
+                          </td>
+                          {row.getVisibleCells().map((cell) => (
+                            <td
+                              key={cell.id}
+                              className="whitespace-nowrap border-r border-piw-border/70 px-3 py-1.5 text-piw-ink"
+                            >
+                              {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                            </td>
+                          ))}
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
 
             {/* Pagination Footer */}
-            <div className="flex items-center justify-between border-t border-piw-border bg-piw-canvas px-4 py-2 text-[11px] text-piw-inkSecondary">
-              <div className="font-mono tabular-nums">
-                Page{' '}
-                <span className="font-semibold text-piw-ink">
-                  {pageCount === 0 ? 0 : table.getState().pagination.pageIndex + 1}
-                </span>{' '}
-                of{' '}
-                <span className="font-semibold text-piw-ink">{pageCount}</span> ·{' '}
-                {replayRows.length.toLocaleString()} rows loaded
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-piw-border bg-piw-canvas px-4 py-2 text-[11px] text-piw-inkSecondary">
+              <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
+                <span>
+                  Page{' '}
+                  <span className="font-semibold text-piw-ink">
+                    {pageCount === 0 ? 0 : table.getState().pagination.pageIndex + 1}
+                  </span>{' '}
+                  of{' '}
+                  <span className="font-semibold text-piw-ink">{pageCount}</span> ·{' '}
+                  {replayRows.length.toLocaleString()} rows loaded
+                  {columnFilter.trim() && (
+                    <> · {filteredDatasetColumns.length}/{dataset.cols} cols shown</>
+                  )}
+                </span>
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-piw-inkMuted">
+                  <span>Rows/page</span>
+                  <select
+                    aria-label="Rows per page"
+                    value={table.getState().pagination.pageSize}
+                    onChange={(e) => table.setPageSize(Number(e.target.value))}
+                    className="rounded border border-piw-borderStrong bg-piw-surface px-1.5 py-0.5 font-mono text-[11px] text-piw-ink focus:border-piw-accent focus:outline-none"
+                  >
+                    {[25, 50, 100, 250].map((size) => (
+                      <option key={size} value={size}>
+                        {size}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
               <div className="flex items-center gap-1.5">
                 <button

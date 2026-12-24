@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   BackgroundVariant,
@@ -15,8 +15,10 @@ import {
   Download,
   FileJson,
   Moon,
+  Redo2,
   RotateCcw,
   Sun,
+  Undo2,
   Upload,
   X,
 } from 'lucide-react';
@@ -125,11 +127,57 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
   const setSelectedNodeId = useWorkbenchStore((s) => s.setSelectedNodeId);
   const resetToDefaultCstr = useWorkbenchStore((s) => s.resetToDefaultCstr);
   const importFlowsheetJson = useWorkbenchStore((s) => s.importFlowsheetJson);
+  const historyPast = useWorkbenchStore((s) => s.historyPast);
+  const historyFuture = useWorkbenchStore((s) => s.historyFuture);
+  const undo = useWorkbenchStore((s) => s.undo);
+  const redo = useWorkbenchStore((s) => s.redo);
+  const isPlaying = useWorkbenchStore((s) => s.isPlaying);
 
   const [bannerError, setBannerError] = useState<string | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { screenToFlowPosition } = useReactFlow();
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+
+      const key = e.key.toLowerCase();
+      if (key === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          useWorkbenchStore.getState().redo();
+        } else {
+          useWorkbenchStore.getState().undo();
+        }
+      } else if (e.ctrlKey && key === 'y') {
+        e.preventDefault();
+        useWorkbenchStore.getState().redo();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  const displayEdges = useMemo(
+    () =>
+      edges.map((e) => ({
+        ...e,
+        animated: isPlaying && e.data?.streamType !== 'signal',
+      })),
+    [edges, isPlaying]
+  );
 
   const onDragOver = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -238,7 +286,7 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
 
   const isBlueprint = canvasTheme === 'blueprint';
   const toolbarBtn =
-    'inline-flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-[11px] font-medium text-piw-inkSecondary transition-colors hover:bg-piw-subtle hover:text-piw-ink whitespace-nowrap shrink-0';
+    'inline-flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-[11px] font-medium text-piw-inkSecondary transition-colors hover:bg-piw-subtle hover:text-piw-ink disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0';
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-piw-canvas">
@@ -256,6 +304,27 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              onClick={undo}
+              disabled={historyPast.length === 0}
+              className={toolbarBtn}
+              title="Undo (Ctrl/Cmd+Z)"
+              aria-label="Undo"
+            >
+              <Undo2 className="h-3.5 w-3.5 text-piw-inkMuted" />
+              {!compact && 'Undo'}
+            </button>
+            <button
+              onClick={redo}
+              disabled={historyFuture.length === 0}
+              className={toolbarBtn}
+              title="Redo (Ctrl/Cmd+Shift+Z or Ctrl+Y)"
+              aria-label="Redo"
+            >
+              <Redo2 className="h-3.5 w-3.5 text-piw-inkMuted" />
+              {!compact && 'Redo'}
+            </button>
+
             <button
               onClick={() => setCanvasTheme(isBlueprint ? 'dark' : 'blueprint')}
               className={toolbarBtn}
@@ -331,7 +400,7 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
         >
           <ReactFlow
             nodes={nodes}
-            edges={edges}
+            edges={displayEdges}
             nodeTypes={PID_NODE_TYPES}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}

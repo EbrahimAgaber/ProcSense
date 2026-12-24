@@ -650,10 +650,14 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
   };
   searchRecursive(0, {});
 
-  // Fine coordinate-ascent polish around best grid candidate
+  // Fine coordinate-ascent + pairwise diagonal polish around best grid candidate
+  // Pairwise diagonal (±step, ±step) steps allow accurate convergence along rotated interaction ridges.
   let stepSize = 0.25;
-  for (let iter = 0; iter < 18; iter++) {
+  for (let iter = 0; iter < 60; iter++) {
+    if (stepSize < 1e-5) break;
     let improved = false;
+
+    // 1. Axis-aligned coordinate steps
     for (const f of factors) {
       const b = bounds[f.id];
       const baseVal = bestCoded[f.id];
@@ -669,6 +673,33 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
         }
       }
     }
+
+    // 2. Pairwise diagonal steps (±stepSize, ±stepSize) for rotated interaction ridges
+    for (let i = 0; i < k; i++) {
+      const fi = factors[i];
+      const bi = bounds[fi.id];
+      for (let j = i + 1; j < k; j++) {
+        const fj = factors[j];
+        const bj = bounds[fj.id];
+        const baseI = bestCoded[fi.id];
+        const baseJ = bestCoded[fj.id];
+        for (const di of [-stepSize, stepSize]) {
+          for (const dj of [-stepSize, stepSize]) {
+            const candI = Math.max(-bi, Math.min(bi, baseI + di));
+            const candJ = Math.max(-bj, Math.min(bj, baseJ + dj));
+            const cand = { ...bestCoded, [fi.id]: candI, [fj.id]: candJ };
+            if (!isInsideRegion(cand)) continue;
+            const obj = evalObjective(cand);
+            if (obj > bestObj + 1e-9) {
+              bestObj = obj;
+              bestCoded = cand;
+              improved = true;
+            }
+          }
+        }
+      }
+    }
+
     if (!improved) stepSize *= 0.5;
   }
 
@@ -747,6 +778,33 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     };
   });
 
+  const requestedOrder: RSMModelOrder = req.model_order ?? 'quadratic';
+  const hasAxial = validRuns.some((r) => r.point_type === 'Axial');
+  const uniqueCornerSet = new Set<string>();
+  for (const r of validRuns) {
+    if (r.point_type === 'Corner') {
+      uniqueCornerSet.add(factors.map((f) => roundTo(r.coded[f.id] ?? 0, 3)).join('|'));
+    }
+  }
+  const uniqueCorners = uniqueCornerSet.size;
+  const isFractionalDesign = !hasAxial && uniqueCorners > 0 && uniqueCorners < (1 << k);
+
+  let aliasingNote: string | undefined;
+  if (isFractionalDesign) {
+    const resLabel =
+      k === 3
+        ? 'Resolution III (main effects aliased with 2-factor interactions, e.g., A = B·C)'
+        : k === 4
+          ? 'Resolution IV (2-factor interactions aliased with each other, e.g., A·B = C·D)'
+          : `fractional design (${uniqueCorners} of ${1 << k} factorial corners)`;
+    aliasingNote =
+      modelOrder !== requestedOrder
+        ? `Fractional/aliased design detected — ${resLabel}. Model automatically stepped down from '${requestedOrder}' to '${modelOrder}' because aliased columns or insufficient runs prevent unconfounded higher-order estimation.`
+        : `Fractional/aliased design detected — ${resLabel}. Interpret estimated effects with confounding structure in mind or augment with fold-over/axial runs.`;
+  } else if (modelOrder !== requestedOrder) {
+    aliasingNote = `Model automatically stepped down from '${requestedOrder}' to '${modelOrder}' because the design (${n} runs) lacks the axial/3-level support or degrees of freedom required to estimate higher-order terms without aliasing.`;
+  }
+
   return {
     response_name: responseName,
     model_order: modelOrder,
@@ -775,5 +833,6 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     surface_z: surfZ,
     optimization,
     profiler_slices: profilerSlices,
+    ...(aliasingNote ? { aliasing_note: aliasingNote } : {}),
   };
 }

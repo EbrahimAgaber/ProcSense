@@ -331,3 +331,97 @@ test('Perfect-fit regression reports significant F/t p-values and rejects consta
     /constant/i
   );
 });
+
+test('Non-normal capability fallback populates ISO 22514-2 percentile indices on skewed and bimodal data', () => {
+  const rng = new SeededRandom(314);
+  const skewed = Array.from({ length: 300 }, () => 10 + -Math.log(Math.max(1e-6, rng.next())) * 2.5);
+  const capSkew = computeCapability({
+    column: 'SKEWED_TAG',
+    values: skewed,
+    lsl: 8,
+    usl: 25,
+  });
+
+  assert.equal(capSkew.is_normal, false);
+  assert.ok(capSkew.non_normal_capability, 'Expected non_normal_capability on skewed non-normal series');
+  assert.equal(
+    capSkew.non_normal_capability!.method,
+    'ISO 22514-2 Percentile (P0.135 / P50 / P99.865)'
+  );
+  assert.ok(capSkew.non_normal_capability!.p0135 < capSkew.non_normal_capability!.p50);
+  assert.ok(capSkew.non_normal_capability!.p50 < capSkew.non_normal_capability!.p99865);
+  assert.ok(
+    capSkew.non_normal_capability!.cp !== null && capSkew.non_normal_capability!.cp > 0,
+    `Expected positive non-normal Cp, got ${capSkew.non_normal_capability!.cp}`
+  );
+  assert.ok(
+    capSkew.non_normal_capability!.cpk !== null && Number.isFinite(capSkew.non_normal_capability!.cpk),
+    `Expected finite non-normal Cpk, got ${capSkew.non_normal_capability!.cpk}`
+  );
+
+  // Normal series should not populate non_normal_capability
+  const normal = Array.from({ length: 300 }, () => 50 + rng.normal(0, 1));
+  const capNorm = computeCapability({
+    column: 'NORMAL_TAG',
+    values: normal,
+    lsl: 44,
+    usl: 56,
+  });
+  assert.equal(capNorm.is_normal, true);
+  assert.equal(capNorm.non_normal_capability, undefined);
+});
+
+test('Regression diagnostics detect positive autocorrelation (Durbin-Watson) and standardized residual outliers', () => {
+  const rng = new SeededRandom(271);
+  const n = 120;
+  const X: number[][] = [];
+  const yAr1: number[] = [];
+  const yOutliers: number[] = [];
+  const rowIndices: number[] = [];
+
+  // AR(1) positively autocorrelated errors: e_t = 0.85 * e_{t-1} + u_t
+  let e = 0;
+  for (let i = 0; i < n; i++) {
+    const x1 = rng.normal(0, 5);
+    e = 0.85 * e + rng.normal(0, 0.5);
+    const yBase = 10 + 2.0 * x1;
+    X.push([x1]);
+    yAr1.push(yBase + e);
+    // Independent noise + two clear >3-sigma outliers at original row indices 1040 and 1095
+    let yOut = yBase + rng.normal(0, 0.5);
+    if (i === 40) yOut += 15;
+    if (i === 95) yOut -= 16;
+    yOutliers.push(yOut);
+    rowIndices.push(1000 + i);
+  }
+
+  const regAr1 = computeRegression({
+    responseName: 'Y_AR1',
+    predictorNames: ['X1'],
+    y: yAr1,
+    X,
+    rowIndices,
+  });
+  assert.ok(regAr1.diagnostics, 'Expected diagnostics block on RegressionResponse');
+  assert.ok(
+    regAr1.diagnostics!.durbin_watson < 1.5,
+    `Expected DW < 1.5 for AR(1) residuals, got ${regAr1.diagnostics!.durbin_watson}`
+  );
+  assert.equal(regAr1.diagnostics!.autocorrelation_flag, 'positive');
+
+  const regOut = computeRegression({
+    responseName: 'Y_OUTLIERS',
+    predictorNames: ['X1'],
+    y: yOutliers,
+    X,
+    rowIndices,
+  });
+  assert.ok(regOut.diagnostics, 'Expected diagnostics block on RegressionResponse');
+  assert.ok(
+    regOut.diagnostics!.outlier_count >= 2,
+    `Expected at least 2 outliers, got ${regOut.diagnostics!.outlier_count}`
+  );
+  assert.ok(regOut.diagnostics!.outlier_indices.includes(1040), 'Expected original row index 1040 in outlier_indices');
+  assert.ok(regOut.diagnostics!.outlier_indices.includes(1095), 'Expected original row index 1095 in outlier_indices');
+});
+

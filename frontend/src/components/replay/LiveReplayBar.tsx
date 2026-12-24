@@ -45,6 +45,42 @@ export const LiveReplayBar: React.FC = () => {
   }, [isPlaying, playbackSpeed, replayRows.length, setIsPlaying, setReplayIndex]);
 
   useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const state = useWorkbenchStore.getState();
+      if (state.replayRows.length === 0) return;
+
+      if (e.code === 'Space' || e.key === ' ') {
+        e.preventDefault();
+        if (!state.isPlaying && state.replayIndex >= state.replayRows.length - 1) {
+          state.setReplayIndex(0);
+        }
+        state.setIsPlaying(!state.isPlaying);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        state.setReplayIndex(Math.max(0, state.replayIndex - 1));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        state.setReplayIndex(Math.min(state.replayRows.length - 1, state.replayIndex + 1));
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  useEffect(() => {
     if (!pcaResult || isPlaying) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {

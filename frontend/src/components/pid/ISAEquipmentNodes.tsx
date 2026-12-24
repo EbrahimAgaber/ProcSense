@@ -121,9 +121,67 @@ const PortHandles: React.FC = () => (
   </>
 );
 
+function useVesselLevelPct(nodeId: string): number | undefined {
+  const replayRows = useWorkbenchStore((s) => s.replayRows);
+  const replayIndex = useWorkbenchStore((s) => s.replayIndex);
+  const tagRegistry = useWorkbenchStore((s) => s.tagRegistry);
+  const edges = useWorkbenchStore((s) => s.edges);
+
+  return useMemo(() => {
+    const row = replayRows[replayIndex];
+    if (!row) return undefined;
+
+    const readNumeric = (col: string | undefined): number | undefined => {
+      if (!col) return undefined;
+      const raw = row[col];
+      if (raw === undefined || raw === null) return undefined;
+      const num = Number(raw);
+      if (Number.isNaN(num)) return undefined;
+      return Math.max(0, Math.min(100, num));
+    };
+
+    const isLevelSpec = (spec: (typeof tagRegistry)[string]) =>
+      spec.instrumentClass === 'LT' || spec.tagId.toUpperCase().startsWith('LT');
+
+    // 1. Check if the vessel node itself has a mapped level tag
+    for (const spec of Object.values(tagRegistry)) {
+      if (spec.nodeId === nodeId && isLevelSpec(spec)) {
+        const v = readNumeric(spec.mappedColumn);
+        if (v !== undefined) return v;
+      }
+    }
+
+    // 2. Check directly connected LT sensor nodes
+    const connectedIds = new Set<string>();
+    for (const e of edges) {
+      if (e.source === nodeId) connectedIds.add(e.target);
+      if (e.target === nodeId) connectedIds.add(e.source);
+    }
+    for (const spec of Object.values(tagRegistry)) {
+      if (connectedIds.has(spec.nodeId) && isLevelSpec(spec)) {
+        const v = readNumeric(spec.mappedColumn);
+        if (v !== undefined) return v;
+      }
+    }
+
+    // 3. Fallback: any mapped LT tag in the registry
+    for (const spec of Object.values(tagRegistry)) {
+      if (isLevelSpec(spec)) {
+        const v = readNumeric(spec.mappedColumn);
+        if (v !== undefined) return v;
+      }
+    }
+
+    return undefined;
+  }, [replayRows, replayIndex, tagRegistry, edges, nodeId]);
+}
+
 export const CSTRNode: React.FC<NodeProps<PIDNode>> = ({ id, data, selected }) => {
   const { overlay, isBlueprint } = useNodeLiveStatus(id);
   const { ring, stroke, fill, pulseClass } = getStatusClasses(overlay, isBlueprint, Boolean(selected));
+  const levelPct = useVesselLevelPct(id);
+  const fillFraction = (levelPct ?? 55) / 100;
+  const clipId = `cstr-liquid-clip-${id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
 
   return (
     <div
@@ -134,6 +192,11 @@ export const CSTRNode: React.FC<NodeProps<PIDNode>> = ({ id, data, selected }) =
       <AlarmBadge overlay={overlay} />
       <PortHandles />
       <svg width="88" height="96" viewBox="0 0 88 96">
+        <defs>
+          <clipPath id={clipId}>
+            <path d="M 20 26 Q 20 16 44 16 Q 68 16 68 26 L 68 68 Q 68 78 44 78 Q 20 78 20 68 Z" />
+          </clipPath>
+        </defs>
         <path
           d="M 10 38 L 10 74 Q 10 88 44 88 Q 78 88 78 74 L 78 38"
           fill="none"
@@ -147,10 +210,20 @@ export const CSTRNode: React.FC<NodeProps<PIDNode>> = ({ id, data, selected }) =
           stroke={stroke}
           strokeWidth="2.2"
         />
-        <path
-          d="M 20 44 Q 32 40 44 44 Q 56 48 68 44 L 68 68 Q 68 78 44 78 Q 20 78 20 68 Z"
-          fill={isBlueprint ? 'rgba(29, 78, 216, 0.11)' : 'rgba(56, 189, 248, 0.18)'}
-        />
+        <g clipPath={`url(#${clipId})`}>
+          <rect
+            x="18"
+            y="16"
+            width="52"
+            height="62"
+            fill={isBlueprint ? 'rgba(14, 116, 144, 0.22)' : 'rgba(56, 189, 248, 0.28)'}
+            style={{
+              transform: `scaleY(${fillFraction})`,
+              transformOrigin: '18px 78px',
+              transition: 'transform 300ms ease-out',
+            }}
+          />
+        </g>
         <rect x="38" y="2" width="12" height="10" rx="2" fill={stroke} />
         <line x1="44" y1="12" x2="44" y2="62" stroke={stroke} strokeWidth="2" />
         <ellipse cx="35" cy="62" rx="9" ry="3.5" fill="none" stroke={stroke} strokeWidth="1.9" />
@@ -158,7 +231,9 @@ export const CSTRNode: React.FC<NodeProps<PIDNode>> = ({ id, data, selected }) =
       </svg>
       <div className="mt-0.5 text-center leading-tight">
         <div className="font-mono text-xs font-semibold">{data.tagId}</div>
-        <div className={`text-[10px] ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>{data.label}</div>
+        <div className={`text-[10px] ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>
+          {levelPct !== undefined ? `${data.label} · ${levelPct.toFixed(0)}%` : data.label}
+        </div>
       </div>
     </div>
   );
@@ -248,6 +323,9 @@ export const PumpNode: React.FC<NodeProps<PIDNode>> = ({ id, data, selected }) =
 export const TankNode: React.FC<NodeProps<PIDNode>> = ({ id, data, selected }) => {
   const { overlay, isBlueprint } = useNodeLiveStatus(id);
   const { ring, stroke, fill, pulseClass } = getStatusClasses(overlay, isBlueprint, Boolean(selected));
+  const levelPct = useVesselLevelPct(id);
+  const fillFraction = (levelPct ?? 54) / 100;
+  const clipId = `tank-liquid-clip-${id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
 
   return (
     <div
@@ -258,19 +336,32 @@ export const TankNode: React.FC<NodeProps<PIDNode>> = ({ id, data, selected }) =
       <AlarmBadge overlay={overlay} />
       <PortHandles />
       <svg width="68" height="72" viewBox="0 0 68 72">
+        <defs>
+          <clipPath id={clipId}>
+            <rect x="12" y="12" width="44" height="48" rx="4" />
+          </clipPath>
+        </defs>
         <rect x="10" y="10" width="48" height="52" rx="6" fill={fill} stroke={stroke} strokeWidth="2.2" />
-        <rect
-          x="12"
-          y="34"
-          width="44"
-          height="26"
-          rx="4"
-          fill={isBlueprint ? 'rgba(29, 78, 216, 0.12)' : 'rgba(56, 189, 248, 0.2)'}
-        />
+        <g clipPath={`url(#${clipId})`}>
+          <rect
+            x="12"
+            y="12"
+            width="44"
+            height="48"
+            fill={isBlueprint ? 'rgba(14, 116, 144, 0.22)' : 'rgba(56, 189, 248, 0.28)'}
+            style={{
+              transform: `scaleY(${fillFraction})`,
+              transformOrigin: '12px 60px',
+              transition: 'transform 300ms ease-out',
+            }}
+          />
+        </g>
       </svg>
       <div className="mt-0.5 text-center leading-tight">
         <div className="font-mono text-xs font-semibold">{data.tagId}</div>
-        <div className={`text-[10px] ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>{data.label}</div>
+        <div className={`text-[10px] ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>
+          {levelPct !== undefined ? `${data.label} · ${levelPct.toFixed(0)}%` : data.label}
+        </div>
       </div>
     </div>
   );

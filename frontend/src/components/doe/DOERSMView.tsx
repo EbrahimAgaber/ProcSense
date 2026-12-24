@@ -1,14 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
+  CheckCircle2,
   Download,
   FlaskConical,
   Layers,
   Play,
   Plus,
+  Sliders,
   Sparkles,
   Table2,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
@@ -70,6 +74,13 @@ function codedToNaturalVal(coded: number, f: DOEFactorSpec): number {
   return center + coded * halfSpan;
 }
 
+function naturalToCodedVal(natural: number, f: DOEFactorSpec): number {
+  const center = 0.5 * (f.low + f.high);
+  const halfSpan = 0.5 * (f.high - f.low);
+  if (halfSpan === 0) return 0;
+  return Number(((natural - center) / halfSpan).toFixed(4));
+}
+
 function csvEscape(value: string | number | null | undefined): string {
   if (value === null || value === undefined) return '';
   const str = String(value);
@@ -79,8 +90,55 @@ function csvEscape(value: string | number | null | undefined): string {
   return str;
 }
 
+function parseCsvLines(text: string): string[][] {
+  const cleaned = text.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (cleaned[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field.trim());
+      field = '';
+    } else if (ch === '\r') {
+      if (cleaned[i + 1] === '\n') i += 1;
+      row.push(field.trim());
+      if (row.some((cell) => cell !== '')) rows.push(row);
+      row = [];
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field.trim());
+      if (row.some((cell) => cell !== '')) rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  row.push(field.trim());
+  if (row.some((cell) => cell !== '')) rows.push(row);
+  return rows;
+}
+
 export const DOERSMView: React.FC = () => {
   const splitView = useWorkbenchStore((s) => s.splitView);
+  const tagRegistry = useWorkbenchStore((s) => s.tagRegistry);
+  const updateTagSpec = useWorkbenchStore((s) => s.updateTagSpec);
 
   const designType = useWorkbenchStore((s) => s.doeDesignType);
   const setDesignType = useWorkbenchStore((s) => s.setDoeDesignType);
@@ -108,6 +166,9 @@ export const DOERSMView: React.FC = () => {
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [setpointNotice, setSetpointNotice] = useState<string | null>(null);
+  const csvInputRef = useRef<HTMLInputElement | null>(null);
   const autoBootedRef = useRef(false);
   const holdValuesRef = useRef<Record<string, number>>(holdValues);
   holdValuesRef.current = holdValues;
@@ -461,6 +522,214 @@ export const DOERSMView: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
+  const handleImportRunSheetCsv = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    setImportNotice(null);
+    try {
+      const text = await file.text();
+      const rows = parseCsvLines(text);
+      if (rows.length < 2) {
+        throw new Error('CSV must include a header row and at least one run row.');
+      }
+      const headers = rows[0];
+      const lowerHeaders = headers.map((h) => h.toLowerCase());
+
+      const stdCol = lowerHeaders.findIndex((h) => h === 'stdorder' || h === 'std' || h === 'std_order');
+      const runCol = lowerHeaders.findIndex((h) => h === 'runorder' || h === 'run' || h === 'run_order');
+      const typeCol = lowerHeaders.findIndex((h) => h === 'pointtype' || h === 'point_type' || h === 'type');
+
+      const usedCols = new Set<number>([stdCol, runCol, typeCol].filter((i) => i >= 0));
+      const factorCols: Record<string, number> = {};
+      const missingFactors: string[] = [];
+
+      for (const f of factors) {
+        const fid = f.id.toLowerCase();
+        const fname = f.name.toLowerCase();
+        const baseName = f.name.split('(')[0].trim().toLowerCase();
+        const exportedHeader = `${f.id}_${f.name}${f.units ? ` (${f.units})` : ''}`.toLowerCase();
+
+        const colIdx = lowerHeaders.findIndex((h, idx) => {
+          if (usedCols.has(idx)) return false;
+          return (
+            h === exportedHeader ||
+            h === fid ||
+            h === fname ||
+            h.startsWith(`${fid}_`) ||
+            h.startsWith(`${fid}:`) ||
+            (baseName.length >= 2 && h.includes(baseName))
+          );
+        });
+
+        if (colIdx < 0) {
+          missingFactors.push(`${f.id} (${f.name})`);
+        } else {
+          factorCols[f.id] = colIdx;
+          usedCols.add(colIdx);
+        }
+      }
+
+      if (missingFactors.length > 0) {
+        throw new Error(
+          `CSV is missing columns matching current factors: ${missingFactors.join(', ')}.`
+        );
+      }
+
+      const respLower = responseName.trim().toLowerCase();
+      let respCol = lowerHeaders.findIndex(
+        (h, idx) =>
+          !usedCols.has(idx) &&
+          (h === respLower ||
+            (respLower.length > 0 && h.includes(respLower)) ||
+            h === 'response' ||
+            h === 'y')
+      );
+      if (respCol < 0) {
+        const remaining = headers.map((_, idx) => idx).filter((idx) => !usedCols.has(idx));
+        if (remaining.length === 1) {
+          respCol = remaining[0];
+        }
+      }
+
+      const parsedRuns: DOERunRow[] = [];
+      for (let rIdx = 1; rIdx < rows.length; rIdx++) {
+        const cells = rows[rIdx];
+        const natural: Record<string, number> = {};
+        const coded: Record<string, number> = {};
+
+        for (const f of factors) {
+          const rawVal = cells[factorCols[f.id]] ?? '';
+          const numVal = Number(rawVal);
+          if (rawVal === '' || !Number.isFinite(numVal)) {
+            throw new Error(`Row ${rIdx + 1}: invalid numeric value "${rawVal}" for factor ${f.id}.`);
+          }
+          natural[f.id] = numVal;
+          coded[f.id] = naturalToCodedVal(numVal, f);
+        }
+
+        let responseVal: number | null = null;
+        if (respCol >= 0) {
+          const rawResp = (cells[respCol] ?? '').trim();
+          if (rawResp !== '') {
+            const parsedResp = Number(rawResp);
+            if (!Number.isFinite(parsedResp)) {
+              throw new Error(`Row ${rIdx + 1}: invalid response value "${rawResp}".`);
+            }
+            responseVal = parsedResp;
+          }
+        }
+
+        const parsedStd = stdCol >= 0 ? Number(cells[stdCol]) : NaN;
+        const parsedRun = runCol >= 0 ? Number(cells[runCol]) : NaN;
+        const rawType = typeCol >= 0 ? (cells[typeCol] ?? '').toLowerCase() : '';
+        let pointType: 'Corner' | 'Axial' | 'Center';
+        if (rawType.includes('center')) {
+          pointType = 'Center';
+        } else if (rawType.includes('axial') || rawType.includes('star')) {
+          pointType = 'Axial';
+        } else if (rawType.includes('corner') || rawType.includes('fact')) {
+          pointType = 'Corner';
+        } else {
+          const codedVals = Object.values(coded);
+          if (codedVals.every((v) => Math.abs(v) < 1e-3)) {
+            pointType = 'Center';
+          } else if (codedVals.some((v) => Math.abs(v) > 1.05)) {
+            pointType = 'Axial';
+          } else {
+            pointType = 'Corner';
+          }
+        }
+
+        parsedRuns.push({
+          std_order: Number.isFinite(parsedStd) && parsedStd > 0 ? Math.round(parsedStd) : rIdx,
+          run_order: Number.isFinite(parsedRun) && parsedRun > 0 ? Math.round(parsedRun) : rIdx,
+          point_type: pointType,
+          coded,
+          natural,
+          response: responseVal,
+        });
+      }
+
+      if (parsedRuns.length === 0) {
+        throw new Error('No valid experimental runs found in CSV.');
+      }
+
+      setRuns(parsedRuns);
+      setRsmResult(null);
+      setImportNotice(`Imported ${parsedRuns.length} runs from ${file.name}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to parse CSV run sheet.');
+    }
+  };
+
+  const handleApplyOptimalSetpointsToPid = () => {
+    if (!rsmResult) return;
+    const allSpecs = Object.values(tagRegistry);
+    const updatedTagIds: string[] = [];
+
+    for (const f of factors) {
+      const optNat = rsmResult.optimization.optimal_natural[f.id];
+      if (optNat === undefined || !Number.isFinite(optNat)) continue;
+
+      const fIdLower = f.id.toLowerCase();
+      const fNameLower = f.name.toLowerCase();
+      const parenMatch = f.name.match(/\(([^)]+)\)/);
+      const parenToken = parenMatch ? parenMatch[1].trim().toLowerCase() : '';
+      const baseName = f.name.split('(')[0].trim().toLowerCase();
+
+      const matched = allSpecs.find((spec) => {
+        const tagLower = spec.tagId.toLowerCase();
+        const colLower = (spec.mappedColumn ?? '').toLowerCase();
+        const descLower = spec.description.toLowerCase();
+        if (
+          tagLower === fIdLower ||
+          (parenToken && tagLower === parenToken) ||
+          fNameLower.includes(tagLower)
+        ) {
+          return true;
+        }
+        if (
+          colLower &&
+          (colLower === fIdLower || (parenToken && colLower === parenToken) || fNameLower.includes(colLower))
+        ) {
+          return true;
+        }
+        if (baseName.length >= 3 && (descLower.includes(baseName) || baseName.includes(descLower))) {
+          return true;
+        }
+        return false;
+      });
+
+      if (matched) {
+        const halfBand =
+          matched.normalMin !== undefined &&
+          matched.normalMax !== undefined &&
+          matched.normalMax > matched.normalMin
+            ? (matched.normalMax - matched.normalMin) / 2
+            : Math.max(Math.abs(f.high - f.low) * 0.1, 0.5);
+        updateTagSpec(matched.tagId, {
+          normalMin: Number((optNat - halfBand).toFixed(3)),
+          normalMax: Number((optNat + halfBand).toFixed(3)),
+        });
+        updatedTagIds.push(matched.tagId);
+      }
+    }
+
+    if (updatedTagIds.length > 0) {
+      setSetpointNotice(
+        `Updated normal operating targets for ${updatedTagIds.length} P&ID tag${
+          updatedTagIds.length === 1 ? '' : 's'
+        }: ${updatedTagIds.join(', ')}.`
+      );
+    } else {
+      setSetpointNotice(
+        'No matching P&ID tags found. Include tag IDs (e.g. TT-101) in factor names to link setpoints.'
+      );
+    }
+  };
+
   const holdFactors = useMemo(
     () => factors.filter((f) => f.id !== surfaceX && f.id !== surfaceY),
     [factors, surfaceX, surfaceY]
@@ -741,11 +1010,27 @@ export const DOERSMView: React.FC = () => {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="font-mono text-[11px] tabular-nums text-piw-inkSecondary">
                     {populatedCount}/{runs.length} runs recorded
                   </span>
+                  <input
+                    ref={csvInputRef}
+                    type="file"
+                    accept=".csv"
+                    onChange={(e) => void handleImportRunSheetCsv(e)}
+                    className="hidden"
+                  />
                   <button
+                    type="button"
+                    onClick={() => csvInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-xs font-medium text-piw-ink transition-colors hover:bg-piw-subtle whitespace-nowrap"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Import CSV
+                  </button>
+                  <button
+                    type="button"
                     onClick={exportRunSheetCsv}
                     disabled={runs.length === 0}
                     className="inline-flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-xs font-medium text-piw-ink transition-colors hover:bg-piw-subtle disabled:opacity-40 whitespace-nowrap"
@@ -755,6 +1040,13 @@ export const DOERSMView: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {importNotice && (
+                <div className="mb-3 flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] font-medium text-piw-nominal">
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>{importNotice}</span>
+                </div>
+              )}
 
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-left text-xs">
@@ -966,6 +1258,17 @@ export const DOERSMView: React.FC = () => {
                     )}
                   </div>
                 </div>
+
+                {/* Aliasing / Confounding Info Callout */}
+                {rsmResult.aliasing_note && (
+                  <div className="flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50/80 px-4 py-3 text-xs text-amber-900 shadow-card">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                    <div>
+                      <div className="font-semibold text-amber-950">Design Aliasing &amp; Resolution Note</div>
+                      <p className="mt-0.5 leading-relaxed text-amber-900/90">{rsmResult.aliasing_note}</p>
+                    </div>
+                  </div>
+                )}
 
                 {/* Fitted Coded Equation */}
                 <div className="rounded-lg border border-piw-border bg-piw-surface p-4 shadow-card">
@@ -1435,9 +1738,25 @@ export const DOERSMView: React.FC = () => {
                   </div>
 
                   <div className={`p-4 ${splitView ? '' : 'lg:col-span-7'}`}>
-                    <div className="mb-2 text-[11px] font-semibold text-piw-inkSecondary">
-                      Recommended Process Setpoints
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-[11px] font-semibold text-piw-inkSecondary">
+                        Recommended Process Setpoints
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleApplyOptimalSetpointsToPid}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-piw-accentBorder bg-piw-accentSoft px-2.5 py-1 text-[11px] font-semibold text-piw-accent transition-colors hover:bg-piw-accent hover:text-white whitespace-nowrap"
+                      >
+                        <Sliders className="h-3.5 w-3.5" />
+                        Apply Optimal Setpoints to P&amp;ID
+                      </button>
                     </div>
+                    {setpointNotice && (
+                      <div className="mb-2.5 flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-piw-nominal">
+                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>{setpointNotice}</span>
+                      </div>
+                    )}
                     <div className="overflow-x-auto">
                       <table className="w-full border-collapse text-left text-xs">
                         <thead>

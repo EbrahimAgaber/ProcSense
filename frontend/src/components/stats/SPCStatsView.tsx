@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
+  Crosshair,
   Database,
+  Download,
   Play,
   SlidersHorizontal,
   TrendingUp,
@@ -16,6 +19,15 @@ type StatsTab = 'spc' | 'capability' | 'regression';
 
 const LIGHT_INPUT_CLASS =
   'rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 font-mono text-xs text-piw-ink transition-colors focus:border-piw-accent focus:outline-none';
+
+function csvEscape(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
 
 function formatPValue(p: number | null | undefined): string {
   if (p === null || p === undefined || !Number.isFinite(p)) return '—';
@@ -82,6 +94,32 @@ export const SPCStatsView: React.FC = () => {
     },
     [replayRows.length, setReplayIndex]
   );
+
+  const inspectOnPid = useCallback(
+    (rowIdx: number) => {
+      setClampedReplayIndex(rowIdx);
+      useWorkbenchStore.getState().setSplitView(true);
+    },
+    [setClampedReplayIndex]
+  );
+
+  const exportViolationsCsv = () => {
+    if (!spcResult || spcResult.violations.length === 0) return;
+    const headers = ['Row Index', 'Timestamp', 'Value', 'Rule Triggered', 'Severity', 'Diagnostic Note'];
+    const lines = [
+      headers.map(csvEscape).join(','),
+      ...spcResult.violations.map((v) =>
+        [v.row_index, v.timestamp, v.value, v.rule, v.severity, v.description].map(csvEscape).join(',')
+      ),
+    ];
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `spc_violations_${spcResult.column}_${spcResult.chart_type}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const numericCols = useMemo(
     () =>
@@ -794,13 +832,24 @@ export const SPCStatsView: React.FC = () => {
 
                   {/* Western Electric / Rule Violations Table */}
                   <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
-                    <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-                      <h3 className="text-[13px] font-semibold text-piw-ink">
-                        Out-of-Control Rule Violations ({spcResult.violations.length})
-                      </h3>
-                      <span className="text-[11px] text-piw-inkMuted">
-                        Click any violation row to jump Live P&amp;ID Replay to that exact event
-                      </span>
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-[13px] font-semibold text-piw-ink">
+                          Out-of-Control Rule Violations ({spcResult.violations.length})
+                        </h3>
+                        <span className="text-[11px] text-piw-inkMuted">
+                          Click any violation row or Inspect on P&amp;ID to jump Live Replay to that exact event
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={exportViolationsCsv}
+                        disabled={spcResult.violations.length === 0}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-[11px] font-medium text-piw-ink transition-colors hover:bg-piw-subtle disabled:opacity-40"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Export Violations CSV
+                      </button>
                     </div>
                     {spcResult.violations.length === 0 ? (
                       <div className="py-4 text-center font-mono text-xs text-piw-nominal">
@@ -815,7 +864,8 @@ export const SPCStatsView: React.FC = () => {
                               <th className="py-2 pr-4">Timestamp</th>
                               <th className="py-2 pr-4">Value</th>
                               <th className="py-2 pr-4">Rule Triggered</th>
-                              <th className="py-2">Diagnostic Note</th>
+                              <th className="py-2 pr-4">Diagnostic Note</th>
+                              <th className="py-2 text-right">Action</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-piw-border">
@@ -842,8 +892,21 @@ export const SPCStatsView: React.FC = () => {
                                   {v.severity === 'crit' ? '✖ ' : '▲ '}
                                   {v.rule}
                                 </td>
-                                <td className="py-1.5 font-sans text-piw-inkSecondary">
+                                <td className="py-1.5 pr-4 font-sans text-piw-inkSecondary">
                                   {v.description}
+                                </td>
+                                <td className="py-1.5 text-right font-sans">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      inspectOnPid(v.row_index);
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-md border border-piw-accentBorder bg-piw-accentSoft px-2 py-0.5 text-[11px] font-medium text-piw-accent transition-colors hover:bg-piw-accent hover:text-white whitespace-nowrap"
+                                  >
+                                    <Crosshair className="h-3 w-3" />
+                                    Inspect on P&amp;ID
+                                  </button>
                                 </td>
                               </tr>
                             ))}
@@ -1211,6 +1274,91 @@ export const SPCStatsView: React.FC = () => {
                     </div>
                   </div>
 
+                  {/* Non-Normal Percentile Capability Card */}
+                  {capabilityResult.non_normal_capability && (
+                    <div
+                      className={`rounded-xl border p-4 shadow-xs ${
+                        capabilityResult.is_normal
+                          ? 'border-piw-border bg-piw-surface'
+                          : 'border-amber-300 bg-amber-50/70'
+                      }`}
+                    >
+                      <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex items-start gap-2">
+                          {!capabilityResult.is_normal && (
+                            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                          )}
+                          <div>
+                            <h3 className="text-[13px] font-semibold text-piw-ink">
+                              Non-Normal Percentile Capability ({capabilityResult.non_normal_capability.method})
+                            </h3>
+                            <p className="text-[11px] text-piw-inkSecondary">
+                              {capabilityResult.is_normal
+                                ? `Anderson-Darling normality check passed (A² = ${capabilityResult.ad_statistic.toFixed(3)}, ${formatPLabel(capabilityResult.ad_pvalue)}). Non-parametric percentile indices shown for reference.`
+                                : `Anderson-Darling test rejects normality (A² = ${capabilityResult.ad_statistic.toFixed(3)}, ${formatPLabel(capabilityResult.ad_pvalue)}). Prefer percentile-based Cp/Cpk over normal-assumption indices.`}
+                            </p>
+                          </div>
+                        </div>
+                        <span
+                          className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                            capabilityResult.is_normal
+                              ? 'bg-emerald-50 text-piw-nominal'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {capabilityResult.is_normal ? '● Normal' : '▲ Non-Normal Distribution'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3 font-mono tabular-nums sm:grid-cols-5">
+                        <div className="rounded-lg border border-piw-border bg-piw-surface px-3 py-2">
+                          <div className="font-sans text-[10px] text-piw-inkMuted">P0.135 (Lower Tail)</div>
+                          <div className="mt-0.5 text-sm font-semibold text-piw-ink">
+                            {capabilityResult.non_normal_capability.p0135.toFixed(4)}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-piw-border bg-piw-surface px-3 py-2">
+                          <div className="font-sans text-[10px] text-piw-inkMuted">P50 (Median)</div>
+                          <div className="mt-0.5 text-sm font-semibold text-piw-ink">
+                            {capabilityResult.non_normal_capability.p50.toFixed(4)}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-piw-border bg-piw-surface px-3 py-2">
+                          <div className="font-sans text-[10px] text-piw-inkMuted">P99.865 (Upper Tail)</div>
+                          <div className="mt-0.5 text-sm font-semibold text-piw-ink">
+                            {capabilityResult.non_normal_capability.p99865.toFixed(4)}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-piw-border bg-piw-surface px-3 py-2">
+                          <div className="font-sans text-[10px] text-piw-inkMuted">Non-Parametric Cp</div>
+                          <div className="mt-0.5 text-sm font-bold text-piw-accent">
+                            {capabilityResult.non_normal_capability.cp !== null
+                              ? capabilityResult.non_normal_capability.cp.toFixed(3)
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-piw-border bg-piw-surface px-3 py-2">
+                          <div className="font-sans text-[10px] text-piw-inkMuted">Non-Parametric Cpk</div>
+                          <div
+                            className={`mt-0.5 text-sm font-bold ${
+                              capabilityResult.non_normal_capability.cpk === null
+                                ? 'text-piw-inkMuted'
+                                : capabilityResult.non_normal_capability.cpk >= 1.33
+                                  ? 'text-piw-nominal'
+                                  : capabilityResult.non_normal_capability.cpk >= 1.0
+                                    ? 'text-piw-warn'
+                                    : 'text-piw-crit'
+                            }`}
+                          >
+                            {capabilityResult.non_normal_capability.cpk !== null
+                              ? capabilityResult.non_normal_capability.cpk.toFixed(3)
+                              : '—'}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Detailed Minitab Capability Breakdown */}
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                     <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
@@ -1407,6 +1555,66 @@ export const SPCStatsView: React.FC = () => {
                       {regressionResult.equation}
                     </div>
                   </div>
+
+                  {/* OLS Residual Diagnostics: Durbin-Watson & Outliers */}
+                  {regressionResult.diagnostics && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-piw-border bg-piw-surface px-4 py-3 shadow-xs">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="text-[11px] font-semibold text-piw-inkSecondary">
+                          Residual Diagnostics:
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] font-semibold tabular-nums ${
+                            regressionResult.diagnostics.autocorrelation_flag === 'none'
+                              ? 'border-emerald-200 bg-emerald-50 text-piw-nominal'
+                              : 'border-amber-200 bg-amber-50 text-amber-800'
+                          }`}
+                        >
+                          Durbin-Watson = {regressionResult.diagnostics.durbin_watson.toFixed(3)} ·{' '}
+                          {regressionResult.diagnostics.autocorrelation_flag === 'positive'
+                            ? 'Positive Autocorrelation'
+                            : regressionResult.diagnostics.autocorrelation_flag === 'negative'
+                              ? 'Negative Autocorrelation'
+                              : 'No Autocorrelation'}
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] font-semibold tabular-nums ${
+                            regressionResult.diagnostics.outlier_count === 0
+                              ? 'border-emerald-200 bg-emerald-50 text-piw-nominal'
+                              : 'border-red-200 bg-piw-critSoft text-piw-crit'
+                          }`}
+                        >
+                          {regressionResult.diagnostics.outlier_count === 0
+                            ? '● 0 Outliers (|z| > 3)'
+                            : `▲ ${regressionResult.diagnostics.outlier_count} Outlier${
+                                regressionResult.diagnostics.outlier_count === 1 ? '' : 's'
+                              } (|z| > 3)`}
+                        </span>
+                      </div>
+
+                      {regressionResult.diagnostics.outlier_indices.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-piw-inkMuted">Jump to outlier:</span>
+                          {regressionResult.diagnostics.outlier_indices.slice(0, 6).map((rowIdx) => (
+                            <button
+                              key={rowIdx}
+                              type="button"
+                              onClick={() => inspectOnPid(rowIdx)}
+                              title={`Inspect row #${rowIdx} on P&ID`}
+                              className="inline-flex items-center gap-1 rounded-md border border-piw-accentBorder bg-piw-accentSoft px-2 py-0.5 font-mono text-[11px] font-medium text-piw-accent transition-colors hover:bg-piw-accent hover:text-white"
+                            >
+                              <Crosshair className="h-3 w-3" />#{rowIdx}
+                            </button>
+                          ))}
+                          {regressionResult.diagnostics.outlier_indices.length > 6 && (
+                            <span className="font-mono text-[10px] text-piw-inkMuted">
+                              +{regressionResult.diagnostics.outlier_indices.length - 6} more
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {/* Actual vs Fitted + Residuals vs Fitted */}
                   {(() => {
