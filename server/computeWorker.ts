@@ -98,6 +98,9 @@ function getSafeWorkerExecArgv(entryPath: string): string[] {
       safe.push(arg);
     }
   }
+  if (entryPath.endsWith('.ts') && !safe.some((a) => a.includes('tsx'))) {
+    safe.push('--import', 'tsx');
+  }
   return safe;
 }
 
