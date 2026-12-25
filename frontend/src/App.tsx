@@ -1,16 +1,17 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
-import { Columns2, Compass, FileText, FolderOpen, Loader2, X } from 'lucide-react';
+import { Loader2, X } from 'lucide-react';
 import { api } from './api/client';
 import { AuditReportModal } from './components/common/AuditReportModal';
 import { AuditTourBar } from './components/common/AuditTourBar';
-import { BrandLockup } from './components/common/BrandLogo';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { ProjectLibraryModal } from './components/common/ProjectLibraryModal';
 import { QuickStartModal } from './components/common/QuickStartModal';
 import { PIDStudio } from './components/pid/PIDStudio';
 import { LiveReplayBar } from './components/replay/LiveReplayBar';
+import { WorkbenchRibbon } from './components/ribbon/WorkbenchRibbon';
 import { useWorkbenchStore } from './store/useWorkbenchStore';
 import type { ActiveModule } from './types';
+import { FONT_STACK_MAP } from './utils/appearance';
 
 const WorksheetView = lazy(() =>
   import('./components/worksheet/WorksheetView').then((m) => ({ default: m.WorksheetView }))
@@ -49,9 +50,13 @@ export const App: React.FC = () => {
   const activeModule = useWorkbenchStore((s) => s.activeModule);
   const setActiveModule = useWorkbenchStore((s) => s.setActiveModule);
   const splitView = useWorkbenchStore((s) => s.splitView);
-  const setSplitView = useWorkbenchStore((s) => s.setSplitView);
   const setDataset = useWorkbenchStore((s) => s.setDataset);
   const autoMapColumns = useWorkbenchStore((s) => s.autoMapColumns);
+  const fontFamily = useWorkbenchStore((s) => s.appearance.fontFamily);
+  const fontSize = useWorkbenchStore((s) => s.appearance.fontSize);
+  const density = useWorkbenchStore((s) => s.appearance.density);
+
+  const isDesktop = typeof window !== 'undefined' && Boolean(window.procsenseDesktop?.isDesktop);
 
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [projectLibraryOpen, setProjectLibraryOpen] = useState(false);
@@ -59,6 +64,9 @@ export const App: React.FC = () => {
   const [tourActive, setTourActive] = useState(false);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [showWelcomeStrip, setShowWelcomeStrip] = useState<boolean>(() => {
+    if (typeof window !== 'undefined' && window.procsenseDesktop?.isDesktop) {
+      return false;
+    }
     try {
       return window.localStorage.getItem(QUICKSTART_DISMISSED_KEY) !== '1';
     } catch {
@@ -106,6 +114,139 @@ export const App: React.FC = () => {
     };
   }, [setDataset, autoMapColumns]);
 
+  // Electron native menu IPC subscription
+  useEffect(() => {
+    const unsubscribe = window.procsenseDesktop?.onMenuAction((action) => {
+      switch (action) {
+        case 'nav:pid':
+          setActiveModule('pid');
+          break;
+        case 'nav:worksheet':
+          setActiveModule('worksheet');
+          break;
+        case 'nav:fdd':
+          setActiveModule('fdd');
+          break;
+        case 'nav:stats':
+          setActiveModule('stats');
+          break;
+        case 'nav:doe':
+          setActiveModule('doe');
+          break;
+        case 'file:open-project':
+        case 'file:save-project':
+          setProjectLibraryOpen(true);
+          break;
+        case 'file:export-report':
+          setReportModalOpen(true);
+          break;
+        default:
+          break;
+      }
+    });
+    return () => {
+      unsubscribe?.();
+    };
+  }, [setActiveModule]);
+
+  // Synchronize Ribbon Appearance CSS variables onto documentElement
+  useEffect(() => {
+    const root = document.documentElement;
+    root.style.setProperty('--procsense-font-family', FONT_STACK_MAP[fontFamily] ?? FONT_STACK_MAP.jakarta);
+    root.style.setProperty('--procsense-font-size', `${fontSize}px`);
+    root.style.setProperty('--procsense-ui-scale', (fontSize / 12).toFixed(3));
+    root.dataset.density = density;
+  }, [fontFamily, fontSize, density]);
+
+  // Global desktop keyboard shortcuts (Ctrl+1..5, Ctrl+O, Ctrl+S, Ctrl+F1, Ctrl+Z/Y, Space replay toggle)
+  useEffect(() => {
+    const moduleOrder: ActiveModule[] = ['pid', 'worksheet', 'fdd', 'stats', 'doe'];
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName ?? '';
+      const isTextInput =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.key === 'F1') {
+          e.preventDefault();
+          const st = useWorkbenchStore.getState();
+          st.setAppearance({ ribbonCollapsed: !st.appearance.ribbonCollapsed });
+          return;
+        }
+
+        const key = e.key.toLowerCase();
+        if (!isTextInput && key === 'z') {
+          e.preventDefault();
+          if (e.shiftKey) {
+            useWorkbenchStore.getState().redo();
+          } else {
+            useWorkbenchStore.getState().undo();
+          }
+          return;
+        }
+        if (!isTextInput && e.ctrlKey && !e.shiftKey && key === 'y') {
+          e.preventDefault();
+          useWorkbenchStore.getState().redo();
+          return;
+        }
+
+        if (!e.shiftKey) {
+          if (key >= '1' && key <= '5') {
+            e.preventDefault();
+            setActiveModule(moduleOrder[Number(key) - 1]);
+            return;
+          }
+          if (key === 'o') {
+            e.preventDefault();
+            setProjectLibraryOpen(true);
+            return;
+          }
+          if (key === 's') {
+            e.preventDefault();
+            setProjectLibraryOpen(true);
+            return;
+          }
+        }
+      }
+
+      if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.code === 'Space' || e.key === ' ') &&
+        !isTextInput &&
+        tag !== 'BUTTON' &&
+        tag !== 'A'
+      ) {
+        const st = useWorkbenchStore.getState();
+        if (st.replayRows.length > 0) {
+          e.preventDefault();
+          st.setIsPlaying(!st.isPlaying);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [setActiveModule]);
+
+  // Unsaved-changes beforeunload guard when a dataset is loaded or P&ID has edits
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      const st = useWorkbenchStore.getState();
+      if (st.dataset !== null || st.historyPast.length > 0) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, []);
+
   const activeModuleLabel = NAV_ITEMS.find((n) => n.id === activeModule)?.label ?? 'Module';
 
   const renderPrimaryPane = () => {
@@ -139,94 +280,18 @@ export const App: React.FC = () => {
     }
   };
 
-  const splitDisabled = activeModule === 'pid';
-
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-piw-canvas text-piw-ink">
-      {/* Three-Zone Top Navigation Bar */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-piw-border bg-piw-surface px-5">
-        {/* Zone 1: Brand Lockup */}
-        <BrandLockup />
+      {/* EdrawMax-Style 3-Band Engineering Command Ribbon */}
+      <WorkbenchRibbon
+        onOpenProjects={() => setProjectLibraryOpen(true)}
+        onOpenAuditReport={() => setReportModalOpen(true)}
+        onOpenQuickStart={() => setQuickStartOpen(true)}
+        onNotify={handleNotify}
+      />
 
-        {/* Zone 2: Clean Single-Line Text Navigation */}
-        <nav aria-label="Primary modules" className="flex h-full items-center gap-6 overflow-x-auto">
-          {NAV_ITEMS.map(({ id, label }) => {
-            const active = activeModule === id;
-            return (
-              <button
-                key={id}
-                onClick={() => setActiveModule(id)}
-                aria-current={active ? 'page' : undefined}
-                className={`relative flex h-full items-center text-[13px] transition-colors whitespace-nowrap shrink-0 ${
-                  active
-                    ? 'font-semibold text-piw-ink'
-                    : 'font-medium text-piw-inkMuted hover:text-piw-ink'
-                }`}
-              >
-                {label}
-                {active && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute inset-x-0 bottom-0 h-[2px] bg-piw-accent"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Zone 3: Quick Start, Saved Project Library, Branded Report & Split P&ID */}
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => setQuickStartOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-piw-accentBorder bg-piw-accentSoft px-2.5 py-1.5 text-xs font-semibold text-piw-accent transition-colors hover:bg-blue-100 whitespace-nowrap shrink-0"
-            title="Switch benchmark scenarios or start the 60-second consultancy audit tour"
-          >
-            <Compass className="h-3.5 w-3.5" />
-            Quick Start
-          </button>
-          <button
-            type="button"
-            onClick={() => setProjectLibraryOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 text-xs font-medium text-piw-ink transition-colors hover:bg-piw-subtle whitespace-nowrap shrink-0"
-            title="Open air-gapped saved project library (.procsense.json)"
-          >
-            <FolderOpen className="h-3.5 w-3.5" />
-            Projects
-          </button>
-          <button
-            type="button"
-            onClick={() => setReportModalOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 text-xs font-medium text-piw-ink transition-colors hover:bg-piw-subtle whitespace-nowrap shrink-0"
-            title="Export branded client-deliverable HTML / PDF diagnostic audit report"
-          >
-            <FileText className="h-3.5 w-3.5" />
-            Audit Report
-          </button>
-          <button
-            onClick={() => setSplitView(!splitView)}
-            disabled={splitDisabled}
-            aria-pressed={splitView && !splitDisabled}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-45 ${
-              splitView && !splitDisabled
-                ? 'border-piw-accentBorder bg-piw-accentSoft text-piw-accent'
-                : 'border-piw-borderStrong bg-piw-surface text-piw-ink hover:bg-piw-subtle'
-            }`}
-            title={
-              splitDisabled
-                ? 'Switch to Worksheet, FDD Lab, SPC & Stats, or DOE & RSM to dock P&ID side-by-side'
-                : 'Dock P&ID canvas side-by-side with the active module'
-            }
-          >
-            <Columns2 className="h-3.5 w-3.5" />
-            Split P&amp;ID
-          </button>
-        </div>
-      </header>
-
-      {/* Non-intrusive Quick-Start & 60-Second Tour Strip */}
-      {showWelcomeStrip && !banner && !tourActive && (
+      {/* Non-intrusive Quick-Start & 60-Second Tour Strip (hidden in Desktop Electron app) */}
+      {!isDesktop && showWelcomeStrip && !banner && !tourActive && (
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-blue-200/80 bg-blue-50/70 px-5 py-1.5 text-[11.5px] text-slate-700">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-semibold text-piw-accent">Consultancy Evaluator?</span>

@@ -29,6 +29,14 @@ export const dataCleanSchema = z.object({
   columns: z.array(z.string().min(1).max(128)).max(250).nullable().optional(),
 });
 
+export const downsampleRequestSchema = z.object({
+  columns: z
+    .array(z.string().trim().min(1).max(128))
+    .min(1, 'At least one column is required for downsampling.')
+    .max(100),
+  target_points: z.number().int().min(4).max(50_000).optional().default(2000),
+});
+
 export const pcaRequestSchema = z.object({
   dataset_id: z.string().trim().min(1).max(100),
   feature_columns: z.array(z.string().min(1).max(128)).min(2, 'PCA requires at least 2 feature columns.').max(100),
@@ -37,10 +45,17 @@ export const pcaRequestSchema = z.object({
   n_components: z.number().int('n_components must be an integer.').min(1).max(100).nullable().optional(),
   variance_threshold: finiteNumber.min(0.1).max(0.9999).optional().default(0.9),
   confidence: finiteNumber.gt(0.5).lt(0.99999).optional().default(0.99),
-  baseline_rows: z.number().int('baseline_rows must be an integer.').min(5).max(250000).nullable().optional(),
-  baseline_start_row: z.number().int('baseline_start_row must be an integer.').min(0).max(250000).nullable().optional(),
-  baseline_end_row: z.number().int('baseline_end_row must be an integer.').min(0).max(250000).nullable().optional(),
+  baseline_rows: z.number().int('baseline_rows must be an integer.').min(5).max(2_000_000).nullable().optional(),
+  baseline_start_row: z.number().int('baseline_start_row must be an integer.').min(0).max(2_000_000).nullable().optional(),
+  baseline_end_row: z.number().int('baseline_end_row must be an integer.').min(0).max(2_000_000).nullable().optional(),
   lag_order: z.number().int('lag_order must be an integer between 0 and 5.').min(0).max(5).optional().default(0),
+  alarm_persistence_steps: z
+    .number()
+    .int('alarm_persistence_steps must be an integer between 1 and 20.')
+    .min(1)
+    .max(20)
+    .optional()
+    .default(1),
 });
 
 export const plsRequestSchema = z.object({
@@ -118,11 +133,13 @@ export const spcRequestSchema = z.object({
   ewma_L: finiteNumber.min(1.5).max(5.0).optional().default(3.0),
   cusum_k: finiteNumber.gt(0).max(3.0).optional().default(0.5),
   cusum_h: finiteNumber.gt(0).max(15.0).optional().default(5.0),
+  cusum_reset_after_signal: z.boolean().optional().default(false),
+  cusum_fir: z.boolean().optional().default(false),
   label_column: z.string().max(128).nullable().optional(),
   normal_label: z.string().max(128).nullable().optional(),
   use_normal_baseline: z.boolean().optional().default(true),
-  baseline_start_row: z.number().int().min(0).max(250000).nullable().optional(),
-  baseline_end_row: z.number().int().min(0).max(250000).nullable().optional(),
+  baseline_start_row: z.number().int().min(0).max(2_000_000).nullable().optional(),
+  baseline_end_row: z.number().int().min(0).max(2_000_000).nullable().optional(),
 });
 
 export const capabilityRequestSchema = z.object({

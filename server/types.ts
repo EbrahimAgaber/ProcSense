@@ -102,6 +102,7 @@ export interface PCAContributionResponse {
   top_sensor: string;
   is_alarmed: boolean;
   root_cause_sensor: string | null;
+  method?: 'rbc' | 'cdc';
 }
 
 export interface TagAlarmLimit {
@@ -278,6 +279,12 @@ export interface PLSResponse {
   is_val: boolean[];
   t2_values: number[];
   t2_limit: number;
+  spe_values?: number[];
+  spe_limit?: number;
+  dmodx_values?: number[];
+  dmodx_limit?: number;
+  cv_q2?: number;
+  rmsecv?: number;
   extrapolation_rate_val: number;
   equation_summary: string;
   warning: string | null;

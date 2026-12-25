@@ -45,6 +45,20 @@ const SUBGROUP_CONSTANTS: Record<number, { A2: number; D3: number; D4: number; d
 
 const D2_INDIVIDUALS = 1.128;
 const D4_INDIVIDUALS = 3.267;
+const ONE_SIDED_SPEC_SENTINEL = 1e17;
+
+function quantileLinear(sorted: number[], p: number): number {
+  const n = sorted.length;
+  if (n === 0) return Number.NaN;
+  if (n === 1) return sorted[0];
+  const clamped = Math.max(0, Math.min(1, p));
+  const pos = clamped * (n - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(n - 1, Math.ceil(pos));
+  if (lo === hi) return sorted[lo];
+  const frac = pos - lo;
+  return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
 
 function parseNumeric(v: CellValue): number {
   if (typeof v === 'number') return Number.isFinite(v) ? v : Number.NaN;
@@ -83,7 +97,31 @@ function calcMeanMovingRange(arr: number[]): number {
 }
 
 /**
- * Evaluate Western Electric / Nelson rules 1-4 on a univariate control series.
+ * Compute mean moving range using only adjacent observations from contiguous
+ * segments (same baseline mask and consecutive row indices), preventing
+ * artificial spikes stitched across excluded fault gaps.
+ */
+function calcMeanMovingRangeContiguous(
+  values: number[],
+  rowIndices?: number[],
+  mask?: boolean[]
+): number {
+  if (values.length <= 1) return 0;
+  let sum = 0;
+  let count = 0;
+  for (let i = 1; i < values.length; i++) {
+    if (mask && (!mask[i] || !mask[i - 1])) continue;
+    if (rowIndices && rowIndices[i] !== rowIndices[i - 1] + 1) continue;
+    sum += Math.abs(values[i] - values[i - 1]);
+    count++;
+  }
+  if (count > 0) return sum / count;
+  const fallback = mask ? values.filter((_, i) => mask[i]) : values;
+  return calcMeanMovingRange(fallback);
+}
+
+/**
+ * Evaluate Western Electric / Nelson rules 1-8 on a univariate control series.
  */
 export function evaluateControlRules(
   values: number[],
@@ -100,11 +138,16 @@ export function evaluateControlRules(
   const lcl3 = cl - 3 * safeSigma;
   const ucl2 = cl + 2 * safeSigma;
   const lcl2 = cl - 2 * safeSigma;
+  const ucl1 = cl + safeSigma;
+  const lcl1 = cl - safeSigma;
 
   let aboveRun = 0;
   let belowRun = 0;
   let incRun = 1;
   let decRun = 1;
+  let within1Run = 0;
+  let altRun = 1;
+  let outside1Run = 0;
 
   for (let i = 0; i < n; i++) {
     const v = values[i];
@@ -125,7 +168,7 @@ export function evaluateControlRules(
       });
     }
 
-    // Rule 2: 9 consecutive points on same side of center line
+    // Rule 2: 9 or more consecutive points on same side of center line
     if (v > cl) {
       aboveRun += 1;
       belowRun = 0;
@@ -136,7 +179,7 @@ export function evaluateControlRules(
       aboveRun = 0;
       belowRun = 0;
     }
-    if (aboveRun === 9 || belowRun === 9) {
+    if (aboveRun >= 9 || belowRun >= 9) {
       oocMask[i] = true;
       violations.push({
         index: i,
@@ -145,14 +188,14 @@ export function evaluateControlRules(
         value: roundTo(v, 4),
         rule: 'Rule 2 (Run)',
         description:
-          aboveRun === 9
-            ? '9 consecutive points above centerline (mean shift)'
-            : '9 consecutive points below centerline (mean shift)',
+          aboveRun >= 9
+            ? `${aboveRun} consecutive points above centerline (mean shift)`
+            : `${belowRun} consecutive points below centerline (mean shift)`,
         severity: 'warn',
       });
     }
 
-    // Rule 3: 6 consecutive points steadily increasing or decreasing
+    // Rule 3: 6 or more consecutive points steadily increasing or decreasing
     if (i > 0) {
       if (v > values[i - 1]) {
         incRun += 1;
@@ -164,7 +207,7 @@ export function evaluateControlRules(
         incRun = 1;
         decRun = 1;
       }
-      if (incRun === 6 || decRun === 6) {
+      if (incRun >= 6 || decRun >= 6) {
         oocMask[i] = true;
         violations.push({
           index: i,
@@ -173,17 +216,17 @@ export function evaluateControlRules(
           value: roundTo(v, 4),
           rule: 'Rule 3 (Trend)',
           description:
-            incRun === 6
-              ? '6 consecutive points steadily increasing (drift)'
-              : '6 consecutive points steadily decreasing (drift)',
+            incRun >= 6
+              ? `${incRun} consecutive points steadily increasing (drift)`
+              : `${decRun} consecutive points steadily decreasing (drift)`,
           severity: 'warn',
         });
       }
     }
 
-    // Rule 4: 2 of 3 consecutive points beyond 2-sigma on same side (and not already Rule 1).
+    // Rule 4: 2 of 3 consecutive points beyond 2-sigma on same side (not suppressed by Rule 1).
     // Checking from i >= 1 ensures early-series violations at indices [0, 1] are not missed.
-    if (i >= 1 && !(v > ucl3 || v < lcl3)) {
+    if (i >= 1) {
       const start = Math.max(0, i - 2);
       let hi2 = 0;
       let lo2 = 0;
@@ -207,9 +250,155 @@ export function evaluateControlRules(
         });
       }
     }
+
+    // Rule 5: 4 of 5 consecutive points beyond 1-sigma on same side
+    if (i >= 4) {
+      let hi1 = 0;
+      let lo1 = 0;
+      for (let j = i - 4; j <= i; j++) {
+        if (values[j] > ucl1) hi1++;
+        else if (values[j] < lcl1) lo1++;
+      }
+      if ((hi1 >= 4 && v > ucl1) || (lo1 >= 4 && v < lcl1)) {
+        oocMask[i] = true;
+        violations.push({
+          index: i,
+          row_index: rowIdx,
+          timestamp: ts,
+          value: roundTo(v, 4),
+          rule: 'Rule 5 (4/5 > 1σ)',
+          description:
+            hi1 >= 4
+              ? '4 of 5 consecutive points above +1σ'
+              : '4 of 5 consecutive points below -1σ',
+          severity: 'warn',
+        });
+      }
+    }
+
+    // Rule 6: 15 or more consecutive points within ±1-sigma (stratification / stuck sensor)
+    if (Math.abs(v - cl) < safeSigma) {
+      within1Run += 1;
+    } else {
+      within1Run = 0;
+    }
+    if (within1Run >= 15) {
+      oocMask[i] = true;
+      violations.push({
+        index: i,
+        row_index: rowIdx,
+        timestamp: ts,
+        value: roundTo(v, 4),
+        rule: 'Rule 6 (15 < 1σ)',
+        description: `${within1Run} consecutive points within ±1σ (stratification / stuck sensor)`,
+        severity: 'warn',
+      });
+    }
+
+    // Rule 7: 14 or more consecutive points alternating up and down (PID hunting / oscillation)
+    if (i === 1) {
+      altRun = v !== values[0] ? 2 : 1;
+    } else if (i >= 2) {
+      const d1 = v - values[i - 1];
+      const d0 = values[i - 1] - values[i - 2];
+      if ((d1 > 0 && d0 < 0) || (d1 < 0 && d0 > 0)) {
+        altRun = altRun >= 2 ? altRun + 1 : 3;
+      } else if (d1 !== 0) {
+        altRun = 2;
+      } else {
+        altRun = 1;
+      }
+    }
+    if (altRun >= 14) {
+      oocMask[i] = true;
+      violations.push({
+        index: i,
+        row_index: rowIdx,
+        timestamp: ts,
+        value: roundTo(v, 4),
+        rule: 'Rule 7 (14 Alt)',
+        description: `${altRun} consecutive points alternating up and down (oscillation / PID hunting)`,
+        severity: 'warn',
+      });
+    }
+
+    // Rule 8: 8 or more consecutive points beyond ±1-sigma on either side (mixture / bimodal)
+    if (Math.abs(v - cl) > safeSigma) {
+      outside1Run += 1;
+    } else {
+      outside1Run = 0;
+    }
+    if (outside1Run >= 8) {
+      oocMask[i] = true;
+      violations.push({
+        index: i,
+        row_index: rowIdx,
+        timestamp: ts,
+        value: roundTo(v, 4),
+        rule: 'Rule 8 (8 > 1σ)',
+        description: `${outside1Run} consecutive points outside ±1σ (mixture / bimodal)`,
+        severity: 'warn',
+      });
+    }
   }
 
   return { oocMask, violations };
+}
+
+export type SPCResponseWithAcf = SPCResponse & {
+  acf1?: number;
+  autocorrelation_warning?: string;
+};
+
+export type CapabilityResponseWithAcf = CapabilityResponse & {
+  acf1?: number;
+  autocorrelation_warning?: string;
+};
+
+/**
+ * Compute lag-1 sample autocorrelation ACF(1) strictly across contiguous adjacent
+ * baseline observations (never bridging gaps across non-contiguous segments).
+ */
+export function computeLag1Autocorrelation(
+  values: number[],
+  rowIndices?: number[],
+  baselineMask?: boolean[]
+): number {
+  const n = values.length;
+  if (n < 4) return 0;
+
+  const baseVals: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (!baselineMask || baselineMask[i]) baseVals.push(values[i]);
+  }
+  if (baseVals.length < 4) return 0;
+
+  const mean = calcMean(baseVals);
+  let denom = 0;
+  for (let i = 0; i < baseVals.length; i++) {
+    const d = baseVals[i] - mean;
+    denom += d * d;
+  }
+  if (denom <= 1e-18) return 0;
+
+  let num = 0;
+  let pairCount = 0;
+  for (let i = 1; i < n; i++) {
+    if (baselineMask && (!baselineMask[i] || !baselineMask[i - 1])) continue;
+    if (rowIndices && rowIndices[i] !== rowIndices[i - 1] + 1) continue;
+    num += (values[i] - mean) * (values[i - 1] - mean);
+    pairCount++;
+  }
+  if (pairCount < 2) return 0;
+
+  return roundTo(Math.max(-1, Math.min(1, num / denom)), 4);
+}
+
+function buildAutocorrelationWarning(acf1: number): string | undefined {
+  if (Math.abs(acf1) > 0.35) {
+    return `Significant lag-1 autocorrelation detected (ACF(1) = ${acf1.toFixed(3)}). In continuous processes, i.i.d. moving-range estimation (MR/d2) underestimates true variance and inflates false-alarm rates; consider ARIMA-residual SPC or rational subgrouping.`;
+  }
+  return undefined;
 }
 
 /**
@@ -227,7 +416,9 @@ export function computeSpcChart(params: {
   ewmaL?: number;
   cusumK?: number;
   cusumH?: number;
-}): SPCResponse {
+  cusum_reset_after_signal?: boolean;
+  cusum_fir?: boolean;
+}): SPCResponseWithAcf {
   const {
     column,
     values,
@@ -240,22 +431,38 @@ export function computeSpcChart(params: {
     ewmaL = 3.0,
     cusumK = 0.5,
     cusumH = 5.0,
+    cusum_reset_after_signal = false,
+    cusum_fir = false,
   } = params;
 
   if (values.length < 4) {
     throw new ValidationError(`Column '${column}' requires at least 4 valid numeric samples for SPC.`);
   }
 
-  const baselineVals =
-    baselineMask && baselineMask.some(Boolean)
-      ? values.filter((_, i) => baselineMask[i])
-      : values;
-  const effectiveBaseline = baselineVals.length >= 4 ? baselineVals : values;
+  const hasBaselineMask = Boolean(baselineMask && baselineMask.some(Boolean));
+  const baselineVals = hasBaselineMask
+    ? values.filter((_, i) => baselineMask![i])
+    : values;
+  const useMaskedBaseline = hasBaselineMask && baselineVals.length >= 4;
+  const effectiveBaseline = useMaskedBaseline ? baselineVals : values;
 
   const mean = calcMean(effectiveBaseline);
   const sigmaOverall = calcSampleStd(effectiveBaseline, mean);
-  const mrBarBaseline = calcMeanMovingRange(effectiveBaseline);
+  const mrBarBaseline = calcMeanMovingRangeContiguous(
+    values,
+    rowIndices,
+    useMaskedBaseline ? baselineMask : undefined
+  );
   const sigmaWithin = Math.max(mrBarBaseline / D2_INDIVIDUALS, 1e-9);
+  const acf1 = computeLag1Autocorrelation(
+    values,
+    rowIndices,
+    useMaskedBaseline ? baselineMask : undefined
+  );
+  const autocorrelationWarning = buildAutocorrelationWarning(acf1);
+  const acfMeta: { acf1: number; autocorrelation_warning?: string } = autocorrelationWarning
+    ? { acf1, autocorrelation_warning: autocorrelationWarning }
+    : { acf1 };
 
   if (chartType === 'imr') {
     const ucl = mean + 3 * sigmaWithin;
@@ -316,6 +523,7 @@ export function computeSpcChart(params: {
         ooc_mask: mrOoc,
       },
       violations: violations.slice(0, 200),
+      ...acfMeta,
     };
   }
 
@@ -409,6 +617,7 @@ export function computeSpcChart(params: {
         ooc_mask: rOoc,
       },
       violations: violations.slice(0, 200),
+      ...acfMeta,
     };
   }
 
@@ -472,26 +681,30 @@ export function computeSpcChart(params: {
       },
       secondary_chart: null,
       violations: violations.slice(0, 200),
+      ...acfMeta,
     };
   }
 
-  // Tabular two-sided CUSUM
+  // Tabular two-sided CUSUM (with optional FIR head-start ±H/2 and post-signal reset)
   const kParam = Math.max(0.1, Math.min(2.0, cusumK));
   const hParam = Math.max(1.5, Math.min(10.0, cusumH));
   const K = kParam * sigmaWithin;
   const H = hParam * sigmaWithin;
+  const firHeadStart = cusum_fir ? 0.5 * H : 0;
 
   const cPlus: number[] = [];
   const cMinus: number[] = [];
   const oocMask: boolean[] = [];
   const violations: SPCViolation[] = [];
 
-  let cp = 0;
-  let cm = 0;
+  let cp = firHeadStart;
+  let cm = firHeadStart;
   for (let i = 0; i < values.length; i++) {
     cp = Math.max(0, values[i] - (mean + K) + cp);
     cm = Math.max(0, mean - K - values[i] + cm);
-    const isOoc = cp > H || cm > H;
+    const upperOoc = cp > H;
+    const lowerOoc = cm > H;
+    const isOoc = upperOoc || lowerOoc;
     cPlus.push(roundTo(cp, 5));
     cMinus.push(roundTo(-cm, 5));
     oocMask.push(isOoc);
@@ -500,11 +713,15 @@ export function computeSpcChart(params: {
         index: i,
         row_index: rowIndices[i],
         timestamp: timestamps[i],
-        value: roundTo(cp > H ? cp : -cm, 4),
+        value: roundTo(upperOoc ? cp : -cm, 4),
         rule: `CUSUM (h=${hParam}σ)`,
-        description: cp > H ? 'Upper CUSUM (C+) exceeded +H' : 'Lower CUSUM (C-) exceeded -H',
+        description: upperOoc ? 'Upper CUSUM (C+) exceeded +H' : 'Lower CUSUM (C-) exceeded -H',
         severity: 'crit',
       });
+      if (cusum_reset_after_signal) {
+        if (upperOoc) cp = firHeadStart;
+        if (lowerOoc) cm = firHeadStart;
+      }
     }
   }
 
@@ -534,6 +751,7 @@ export function computeSpcChart(params: {
     },
     secondary_chart: null,
     violations: violations.slice(0, 200),
+    ...acfMeta,
   };
 }
 
@@ -579,61 +797,90 @@ export function andersonDarlingNormality(values: number[]): {
 }
 
 /**
- * Pure Process Capability (Cp, Cpk, Pp, Ppk, Cpm, PPM, Normality, Q-Q plot).
+ * Pure Process Capability (Cp, Cpk, Pp, Ppk, Cpm, PPM, Normality, Q-Q plot,
+ * One-Sided Specs, and ISO 22514-2 Non-Normal Percentile Capability).
  */
 export function computeCapability(params: {
   column: string;
   values: number[];
-  lsl: number;
-  usl: number;
+  lsl?: number | null;
+  usl?: number | null;
   target?: number | null;
-}): CapabilityResponse {
-  const { column, values, lsl, usl } = params;
+  rowIndices?: number[];
+}): CapabilityResponseWithAcf {
+  const { column, values, rowIndices } = params;
   if (values.length < 5) {
     throw new ValidationError(`Column '${column}' requires at least 5 numeric observations for capability.`);
   }
-  if (!Number.isFinite(lsl) || !Number.isFinite(usl) || usl <= lsl) {
+
+  const rawLsl = params.lsl;
+  const rawUsl = params.usl;
+  const hasLsl =
+    rawLsl !== null &&
+    rawLsl !== undefined &&
+    Number.isFinite(rawLsl) &&
+    rawLsl > -ONE_SIDED_SPEC_SENTINEL;
+  const hasUsl =
+    rawUsl !== null &&
+    rawUsl !== undefined &&
+    Number.isFinite(rawUsl) &&
+    rawUsl < ONE_SIDED_SPEC_SENTINEL;
+
+  if (!hasLsl && !hasUsl) {
+    throw new ValidationError('Provide at least one finite specification limit (LSL or USL).');
+  }
+  const lsl = hasLsl ? (rawLsl as number) : Number.NaN;
+  const usl = hasUsl ? (rawUsl as number) : Number.NaN;
+  if (hasLsl && hasUsl && usl <= lsl) {
     throw new ValidationError('USL must be strictly greater than LSL.');
   }
 
-  const target =
-    params.target !== undefined && params.target !== null && Number.isFinite(params.target)
-      ? params.target
-      : 0.5 * (lsl + usl);
+  const hasExplicitTarget =
+    params.target !== undefined && params.target !== null && Number.isFinite(params.target);
+  const target = hasExplicitTarget
+    ? (params.target as number)
+    : hasLsl && hasUsl
+      ? 0.5 * (lsl + usl)
+      : Number.NaN;
 
   const n = values.length;
   const mean = calcMean(values);
   const stdOverall = Math.max(calcSampleStd(values, mean), 1e-12);
-  const mrBar = calcMeanMovingRange(values);
+  const mrBar = calcMeanMovingRangeContiguous(values, rowIndices);
   const stdWithin = Math.max(mrBar / D2_INDIVIDUALS, 1e-12);
 
-  const cp = (usl - lsl) / (6 * stdWithin);
-  const cpu = (usl - mean) / (3 * stdWithin);
-  const cpl = (mean - lsl) / (3 * stdWithin);
-  const cpk = Math.min(cpu, cpl);
+  const cpu = hasUsl ? (usl - mean) / (3 * stdWithin) : Number.NaN;
+  const cpl = hasLsl ? (mean - lsl) / (3 * stdWithin) : Number.NaN;
+  const cp = hasLsl && hasUsl ? (usl - lsl) / (6 * stdWithin) : Number.NaN;
+  const cpk = hasLsl && hasUsl ? Math.min(cpu, cpl) : hasUsl ? cpu : cpl;
 
-  const pp = (usl - lsl) / (6 * stdOverall);
-  const ppu = (usl - mean) / (3 * stdOverall);
-  const ppl = (mean - lsl) / (3 * stdOverall);
-  const ppk = Math.min(ppu, ppl);
+  const ppu = hasUsl ? (usl - mean) / (3 * stdOverall) : Number.NaN;
+  const ppl = hasLsl ? (mean - lsl) / (3 * stdOverall) : Number.NaN;
+  const pp = hasLsl && hasUsl ? (usl - lsl) / (6 * stdOverall) : Number.NaN;
+  const ppk = hasLsl && hasUsl ? Math.min(ppu, ppl) : hasUsl ? ppu : ppl;
 
-  const tau = Math.sqrt(stdOverall * stdOverall + (mean - target) * (mean - target));
-  const cpm = (usl - lsl) / (6 * Math.max(tau, 1e-12));
+  const tau = Number.isFinite(target)
+    ? Math.sqrt(stdOverall * stdOverall + (mean - target) * (mean - target))
+    : Number.NaN;
+  const cpm =
+    hasLsl && hasUsl && Number.isFinite(tau)
+      ? (usl - lsl) / (6 * Math.max(tau, 1e-12))
+      : Number.NaN;
   const sigmaLevel = 3 * cpk;
 
-  const pBelow = normCdf((lsl - mean) / stdOverall);
-  const pAbove = 1 - normCdf((usl - mean) / stdOverall);
+  const pBelow = hasLsl ? normCdf((lsl - mean) / stdOverall) : 0;
+  const pAbove = hasUsl ? 1 - normCdf((usl - mean) / stdOverall) : 0;
   const ppmBelow = pBelow * 1e6;
   const ppmAbove = pAbove * 1e6;
-  const obsOut = values.filter((v) => v < lsl || v > usl).length;
+  const obsOut = values.filter((v) => (hasLsl && v < lsl) || (hasUsl && v > usl)).length;
   const ppmObserved = (obsOut / n) * 1e6;
 
   const ad = andersonDarlingNormality(values);
 
   const minVal = Math.min(...values);
   const maxVal = Math.max(...values);
-  const loX = Math.min(minVal, lsl) - 0.5 * stdOverall;
-  const hiX = Math.max(maxVal, usl) + 0.5 * stdOverall;
+  const loX = (hasLsl ? Math.min(minVal, lsl) : minVal) - 0.5 * stdOverall;
+  const hiX = (hasUsl ? Math.max(maxVal, usl) : maxVal) + 0.5 * stdOverall;
   const nCurve = 90;
   const curveX: number[] = [];
   const curveWithinY: number[] = [];
@@ -664,6 +911,36 @@ export function computeCapability(params: {
     qqFitY.push(roundTo(mean + z * stdOverall, 5));
   }
 
+  // ISO 22514-2 / Clements non-normal empirical percentile capability
+  const p0135 = quantileLinear(sorted, 0.00135);
+  const p50 = quantileLinear(sorted, 0.5);
+  const p99865 = quantileLinear(sorted, 0.99865);
+  const spanPct = p99865 - p0135;
+  const upperTail = p99865 - p50;
+  const lowerTail = p50 - p0135;
+  const nnCp =
+    hasLsl && hasUsl && spanPct > 1e-12 ? roundTo((usl - lsl) / spanPct, 3) : null;
+  const nnCpu = hasUsl && upperTail > 1e-12 ? (usl - p50) / upperTail : null;
+  const nnCpl = hasLsl && lowerTail > 1e-12 ? (p50 - lsl) / lowerTail : null;
+  const nnCpk =
+    hasLsl && hasUsl
+      ? nnCpu !== null && nnCpl !== null
+        ? roundTo(Math.min(nnCpu, nnCpl), 3)
+        : null
+      : hasUsl
+        ? nnCpu !== null
+          ? roundTo(nnCpu, 3)
+          : null
+        : nnCpl !== null
+          ? roundTo(nnCpl, 3)
+          : null;
+
+  const optRound = (val: number, digits: number): number =>
+    Number.isFinite(val) ? roundTo(val, digits) : (null as unknown as number);
+
+  const acf1 = computeLag1Autocorrelation(values, rowIndices);
+  const autocorrelationWarning = buildAutocorrelationWarning(acf1);
+
   return {
     column,
     n,
@@ -672,16 +949,16 @@ export function computeCapability(params: {
     std_within: roundTo(stdWithin, 5),
     min: roundTo(minVal, 5),
     max: roundTo(maxVal, 5),
-    lsl: roundTo(lsl, 5),
-    usl: roundTo(usl, 5),
-    target: roundTo(target, 5),
-    cp: roundTo(cp, 3),
+    lsl: optRound(lsl, 5),
+    usl: optRound(usl, 5),
+    target: optRound(target, 5),
+    cp: optRound(cp, 3),
     cpk: roundTo(cpk, 3),
-    cpl: roundTo(cpl, 3),
-    cpu: roundTo(cpu, 3),
-    pp: roundTo(pp, 3),
+    cpl: optRound(cpl, 3),
+    cpu: optRound(cpu, 3),
+    pp: optRound(pp, 3),
     ppk: roundTo(ppk, 3),
-    cpm: roundTo(cpm, 3),
+    cpm: optRound(cpm, 3),
     sigma_level: roundTo(sigmaLevel, 2),
     ppm_below_lsl_expected: roundTo(ppmBelow, 1),
     ppm_above_usl_expected: roundTo(ppmAbove, 1),
@@ -697,6 +974,16 @@ export function computeCapability(params: {
     qq_theoretical: qqTheoretical,
     qq_observed: qqObserved,
     qq_fit_y: qqFitY,
+    non_normal_capability: {
+      method: 'ISO 22514-2 Percentile',
+      p0135: roundTo(p0135, 5),
+      p50: roundTo(p50, 5),
+      p99865: roundTo(p99865, 5),
+      cp: nnCp,
+      cpk: nnCpk,
+    },
+    acf1,
+    ...(autocorrelationWarning ? { autocorrelation_warning: autocorrelationWarning } : {}),
   };
 }
 
@@ -867,6 +1154,25 @@ export function computeRegression(params: {
     rowIdxOut.push(rowIndices[i]);
   }
 
+  // Residual diagnostics: Durbin-Watson autocorrelation & standardized |z| > 3 outliers
+  let dwNum = 0;
+  for (let i = 1; i < n; i++) {
+    const diff = residuals[i] - residuals[i - 1];
+    dwNum += diff * diff;
+  }
+  const durbinWatson = sse > 1e-30 ? dwNum / sse : 2.0;
+  const autocorrelationFlag: 'positive' | 'negative' | 'none' =
+    durbinWatson < 1.5 ? 'positive' : durbinWatson > 2.5 ? 'negative' : 'none';
+
+  const outlierIndices: number[] = [];
+  if (rmse > 1e-12) {
+    for (let i = 0; i < n; i++) {
+      if (Math.abs(residuals[i] / rmse) > 3.0) {
+        outlierIndices.push(rowIndices[i]);
+      }
+    }
+  }
+
   return {
     response_column: responseName,
     predictor_columns: predictorNames,
@@ -886,6 +1192,12 @@ export function computeRegression(params: {
     row_indices: rowIdxOut,
     correlation_labels: corrLabels,
     correlation_matrix: correlationMatrix,
+    diagnostics: {
+      durbin_watson: roundTo(durbinWatson, 4),
+      autocorrelation_flag: autocorrelationFlag,
+      outlier_count: outlierIndices.length,
+      outlier_indices: outlierIndices,
+    },
   };
 }
 
@@ -900,7 +1212,10 @@ function findTimestampColumn(columns: string[]): string | null {
   );
 }
 
-export function runSpcAnalysis(req: SPCRequest, sessionId?: string): SPCResponse {
+export function runSpcAnalysis(
+  req: SPCRequest & { cusum_reset_after_signal?: boolean; cusum_fir?: boolean },
+  sessionId?: string
+): SPCResponseWithAcf {
   const entry = store.getDataset(req.dataset_id, sessionId);
   const { columns, rows } = entry.table;
   if (!columns.includes(req.column)) {
@@ -954,10 +1269,15 @@ export function runSpcAnalysis(req: SPCRequest, sessionId?: string): SPCResponse
     ewmaL: req.ewma_L ?? 3.0,
     cusumK: req.cusum_k ?? 0.5,
     cusumH: req.cusum_h ?? 5.0,
+    cusum_reset_after_signal: req.cusum_reset_after_signal ?? false,
+    cusum_fir: req.cusum_fir ?? false,
   });
 }
 
-export function runCapabilityAnalysis(req: CapabilityRequest, sessionId?: string): CapabilityResponse {
+export function runCapabilityAnalysis(
+  req: CapabilityRequest,
+  sessionId?: string
+): CapabilityResponseWithAcf {
   const entry = store.getDataset(req.dataset_id, sessionId);
   const { columns, rows } = entry.table;
   if (!columns.includes(req.column)) {
@@ -968,20 +1288,25 @@ export function runCapabilityAnalysis(req: CapabilityRequest, sessionId?: string
   const normalOnly = req.normal_only ?? false;
 
   const values: number[] = [];
+  const rowIndices: number[] = [];
   for (let i = 0; i < rows.length; i++) {
     if (normalOnly && labelCol && String(rows[i][labelCol] ?? '') !== normalLabel) {
       continue;
     }
     const v = parseNumeric(rows[i][req.column]);
-    if (!Number.isNaN(v)) values.push(v);
+    if (!Number.isNaN(v)) {
+      values.push(v);
+      rowIndices.push(i);
+    }
   }
 
   return computeCapability({
     column: req.column,
     values,
-    lsl: Number(req.lsl),
-    usl: Number(req.usl),
+    lsl: req.lsl === null || req.lsl === undefined ? null : Number(req.lsl),
+    usl: req.usl === null || req.usl === undefined ? null : Number(req.usl),
     target: req.target,
+    rowIndices,
   });
 }
 

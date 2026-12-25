@@ -35,6 +35,7 @@ const ALARM_BADGE_STYLES: Record<string, string> = {
   hi: 'bg-amber-50 text-amber-800 border-amber-200',
   lolo: 'bg-red-50 text-red-700 border-red-200',
   hihi: 'bg-red-50 text-red-700 border-red-200',
+  bad_quality: 'bg-violet-50 text-violet-900 border-violet-400 border-dashed',
 };
 
 const ALARM_DOT_STYLES: Record<string, string> = {
@@ -43,6 +44,7 @@ const ALARM_DOT_STYLES: Record<string, string> = {
   hi: 'bg-amber-500',
   lolo: 'bg-red-600',
   hihi: 'bg-red-600',
+  bad_quality: 'bg-violet-600',
 };
 
 export const TagInspector: React.FC = () => {
@@ -54,10 +56,13 @@ export const TagInspector: React.FC = () => {
   const replayIndex = useWorkbenchStore((s) => s.replayIndex);
   const setReplayIndex = useWorkbenchStore((s) => s.setReplayIndex);
   const updateTagSpec = useWorkbenchStore((s) => s.updateTagSpec);
+  const updateNodeFailSafe = useWorkbenchStore((s) => s.updateNodeFailSafe);
   const deleteSelectedNode = useWorkbenchStore((s) => s.deleteSelectedNode);
   const faultNodeMap = useWorkbenchStore((s) => s.faultNodeMap);
   const setFaultNodeMap = useWorkbenchStore((s) => s.setFaultNodeMap);
-  const nodeCount = useWorkbenchStore((s) => s.nodes.length);
+  const nodes = useWorkbenchStore((s) => s.nodes);
+  const nodeCount = nodes.length;
+  const selectedNode = nodes.find((n) => n.id === selectedNodeId);
   const setActiveModule = useWorkbenchStore((s) => s.setActiveModule);
   const setFocusedSpcColumn = useWorkbenchStore((s) => s.setFocusedSpcColumn);
   const setSpcResult = useWorkbenchStore((s) => s.setSpcResult);
@@ -194,19 +199,19 @@ export const TagInspector: React.FC = () => {
         aria-label="Tag Inspector"
         className="flex h-full w-[304px] shrink-0 flex-col border-l border-piw-border bg-piw-surface p-4 text-xs"
       >
-        <div className="mb-1.5 flex items-center justify-between">
-          <div className="text-[13px] font-semibold text-piw-ink">Tag Inspector</div>
-          <span className="rounded-full bg-piw-subtle px-2 py-0.5 font-mono text-[10px] font-medium text-piw-inkSecondary">
-            {Object.keys(tagRegistry).length} tags
+        <div className="mb-1 flex items-center justify-between">
+          <div className="text-[13px] font-semibold text-slate-900">Flowsheet Tags</div>
+          <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-medium text-slate-600">
+            {Object.keys(tagRegistry).length}
           </span>
         </div>
-        <p className="mb-3.5 text-[11.5px] leading-relaxed text-piw-inkMuted">
-          Click any vessel, valve, sensor, or PID controller on the P&amp;ID canvas to open its live trend sparkline, inline SPC capability drawer, and alarm limits.
+        <p className="mb-3 text-[11px] leading-relaxed text-slate-500">
+          Click any equipment or sensor on the canvas to view its live chart, normal range, and alarm settings.
         </p>
 
-        <div className="mb-1.5 flex items-center justify-between border-t border-piw-border pt-3 text-[10px] font-semibold uppercase tracking-wide text-piw-inkMuted">
-          <span>ISA-5.1 Tag</span>
-          <span>Live PV / Column</span>
+        <div className="mb-1 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+          <span>Tag</span>
+          <span>Live Reading</span>
         </div>
 
         <div className="flex-1 divide-y divide-piw-border overflow-y-auto pr-0.5">
@@ -216,7 +221,7 @@ export const TagInspector: React.FC = () => {
               raw !== undefined && raw !== null && raw !== '' && Number.isFinite(Number(raw))
                 ? Number(raw)
                 : undefined;
-            const alarm = evaluateAlarm(num, spec);
+            const alarm = spec.mappedColumn ? evaluateAlarm(num, spec) : 'normal';
             return (
               <button
                 key={spec.tagId}
@@ -262,7 +267,121 @@ export const TagInspector: React.FC = () => {
   }
 
   // --- Selected Tag State ---
-  const liveAlarm = evaluateAlarm(trendStats?.currentVal, selectedEntry);
+  const liveAlarm = selectedEntry.mappedColumn
+    ? evaluateAlarm(trendStats?.currentVal, selectedEntry)
+    : 'normal';
+  const showFaceplate =
+    selectedEntry.kind === 'controller' ||
+    selectedEntry.kind === 'sensor' ||
+    selectedEntry.kind === 'valve';
+
+  const renderIsa101Faceplate = () => {
+    if (!showFaceplate) return null;
+    const isOpTag = selectedEntry.kind === 'controller' || selectedEntry.kind === 'valve';
+    const scaleMin =
+      selectedEntry.lolo ??
+      selectedEntry.lo ??
+      selectedEntry.normalMin ??
+      (isOpTag ? 0 : trendStats?.min ?? 0);
+    const scaleMax =
+      selectedEntry.hihi ??
+      selectedEntry.hi ??
+      selectedEntry.normalMax ??
+      (isOpTag ? 100 : trendStats?.max ?? 100);
+    const span = Math.max(scaleMax - scaleMin, 1e-6);
+    const toPct = (v: number) => Math.max(0, Math.min(100, ((v - scaleMin) / span) * 100));
+    const curVal = trendStats?.currentVal;
+    const curPct = curVal !== undefined ? toPct(curVal) : null;
+    const normLoPct =
+      selectedEntry.lo !== undefined
+        ? toPct(selectedEntry.lo)
+        : selectedEntry.normalMin !== undefined
+          ? toPct(selectedEntry.normalMin)
+          : 15;
+    const normHiPct =
+      selectedEntry.hi !== undefined
+        ? toPct(selectedEntry.hi)
+        : selectedEntry.normalMax !== undefined
+          ? toPct(selectedEntry.normalMax)
+          : 85;
+
+    return (
+      <div className="mb-2.5 rounded-lg bg-slate-50 px-2.5 py-2">
+        <div className="mb-1 flex items-center justify-between text-[10px]">
+          <span className="font-medium text-slate-500">
+            {isOpTag ? 'Valve / Control Output' : 'Operating Range'}
+            {selectedEntry.kind === 'valve' && selectedNode?.data.failSafe
+              ? ` · ${selectedNode.data.failSafe}`
+              : ''}
+          </span>
+          <span className="font-mono tabular-nums text-slate-500">
+            {scaleMin.toFixed(1)} – {scaleMax.toFixed(1)} {selectedEntry.units}
+          </span>
+        </div>
+
+        {liveAlarm === 'bad_quality' && (
+          <div
+            role="alert"
+            className="mb-1.5 rounded border border-dashed border-violet-400 bg-violet-50 px-2 py-1 text-[10px] font-semibold text-violet-900"
+          >
+            Bad signal quality — missing sensor reading
+          </div>
+        )}
+
+        {/* Calm ISA-101 range gauge */}
+        <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-slate-200/80">
+          {/* Normal operating band */}
+          <div
+            className="absolute inset-y-0 bg-emerald-500/30"
+            style={{
+              left: `${Math.min(normLoPct, normHiPct)}%`,
+              width: `${Math.max(2, Math.abs(normHiPct - normLoPct))}%`,
+            }}
+          />
+          {selectedEntry.lo !== undefined && (
+            <div
+              className="absolute inset-y-0 w-[1.5px] bg-amber-500"
+              style={{ left: `${toPct(selectedEntry.lo)}%` }}
+              title={`Lo: ${selectedEntry.lo}`}
+            />
+          )}
+          {selectedEntry.hi !== undefined && (
+            <div
+              className="absolute inset-y-0 w-[1.5px] bg-amber-500"
+              style={{ left: `${toPct(selectedEntry.hi)}%` }}
+              title={`Hi: ${selectedEntry.hi}`}
+            />
+          )}
+          {selectedEntry.lolo !== undefined && (
+            <div
+              className="absolute inset-y-0 w-[2px] bg-red-600"
+              style={{ left: `${toPct(selectedEntry.lolo)}%` }}
+              title={`LoLo: ${selectedEntry.lolo}`}
+            />
+          )}
+          {selectedEntry.hihi !== undefined && (
+            <div
+              className="absolute inset-y-0 w-[2px] bg-red-600"
+              style={{ left: `${toPct(selectedEntry.hihi)}%` }}
+              title={`HiHi: ${selectedEntry.hihi}`}
+            />
+          )}
+          {curPct !== null && (
+            <div
+              className={`absolute top-0 bottom-0 w-2 -translate-x-1/2 rounded-full ring-2 ring-white ${
+                liveAlarm === 'hihi' || liveAlarm === 'lolo'
+                  ? 'bg-red-600'
+                  : liveAlarm === 'hi' || liveAlarm === 'lo'
+                    ? 'bg-amber-600'
+                    : 'bg-slate-900'
+              }`}
+              style={{ left: `${curPct}%` }}
+            />
+          )}
+        </div>
+      </div>
+    );
+  };
 
   const parseOptNum = (val: string): number | undefined => {
     if (val.trim() === '') return undefined;
@@ -454,74 +573,80 @@ export const TagInspector: React.FC = () => {
   return (
     <aside
       aria-label="Tag Inspector"
-      className="flex h-full w-[304px] shrink-0 flex-col border-l border-piw-border bg-piw-surface p-4 text-xs"
+      className="flex h-full w-[296px] shrink-0 flex-col border-l border-slate-200/80 bg-white px-3.5 py-3 text-xs"
     >
-      {/* Header */}
-      <div className="mb-2.5 flex items-start justify-between border-b border-piw-border pb-2.5">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="font-mono text-[13px] font-bold text-piw-ink">{selectedEntry.tagId}</span>
+      {/* Compact High-Craft Header */}
+      <div className="mb-2.5 flex items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="font-mono text-[13.5px] font-bold text-slate-900">{selectedEntry.tagId}</span>
             {selectedEntry.mappedColumn && (
               <span
-                className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase ${ALARM_BADGE_STYLES[liveAlarm]}`}
+                className={`rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase leading-none ${ALARM_BADGE_STYLES[liveAlarm]}`}
               >
-                {liveAlarm}
+                {liveAlarm.replace('_', ' ')}
               </span>
             )}
           </div>
-          <div className="truncate text-[11px] text-piw-inkMuted">{selectedEntry.description}</div>
+          <div className="mt-0.5 truncate text-[11px] text-slate-500">{selectedEntry.description}</div>
+        </div>
+
+        <div className="flex items-start gap-1 shrink-0">
           {trendStats?.currentVal !== undefined && (
-            <div className="mt-1 font-mono text-[15px] font-bold tabular-nums text-piw-ink">
-              {trendStats.currentVal.toFixed(Math.abs(trendStats.currentVal) < 10 ? 3 : 2)}{' '}
-              <span className="text-[11px] font-normal text-piw-inkMuted">{selectedEntry.units}</span>
+            <div className="pr-1 text-right font-mono tabular-nums leading-tight">
+              <div className="text-[14px] font-bold text-slate-900">
+                {trendStats.currentVal.toFixed(Math.abs(trendStats.currentVal) < 10 ? 3 : 2)}
+              </div>
+              <div className="text-[9.5px] text-slate-400">{selectedEntry.units}</div>
             </div>
           )}
-        </div>
-        <div className="flex items-center gap-0.5 shrink-0">
           <button
             onClick={deleteSelectedNode}
             aria-label={`Delete ${selectedEntry.tagId}`}
-            title="Delete selected node"
-            className="rounded-md p-1.5 text-piw-inkMuted transition-colors hover:bg-piw-critSoft hover:text-piw-crit"
+            title="Delete selected symbol"
+            className="rounded-md p-1 text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600"
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>
           <button
             onClick={() => setSelectedNodeId(null)}
-            aria-label="Close tag inspector"
+            aria-label="Close inspector"
             title="Back to tag list"
-            className="rounded-md p-1.5 text-piw-inkMuted transition-colors hover:bg-piw-subtle hover:text-piw-ink"
+            className="rounded-md p-1 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
           >
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
 
-      {/* Drawer Sub-Tabs */}
-      <div className="mb-3 grid grid-cols-2 gap-1 rounded-lg bg-piw-canvas p-1 border border-piw-border">
+      {/* Sleek Operating Range Gauge */}
+      {renderIsa101Faceplate()}
+
+      {/* Clean Segmented Tabs */}
+      <div className="mb-2.5 grid grid-cols-2 gap-0.5 rounded-lg bg-slate-100 p-0.5">
         <button
           type="button"
           onClick={() => setDrawerTab('trend')}
-          className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1.5 text-[11px] font-semibold transition-colors ${
+          className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1 text-[11px] font-semibold transition-colors ${
             drawerTab === 'trend'
-              ? 'bg-piw-surface text-piw-accent shadow-xs'
-              : 'text-piw-inkMuted hover:text-piw-ink'
+              ? 'bg-white text-piw-accent shadow-xs'
+              : 'text-slate-500 hover:text-slate-800'
           }`}
         >
           <TrendingUp className="h-3 w-3" />
-          Trend &amp; SPC
+          Live Trend
         </button>
         <button
           type="button"
           onClick={() => setDrawerTab('config')}
-          className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1.5 text-[11px] font-semibold transition-colors ${
+          className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1 text-[11px] font-semibold transition-colors ${
             drawerTab === 'config'
-              ? 'bg-piw-surface text-piw-accent shadow-xs'
-              : 'text-piw-inkMuted hover:text-piw-ink'
+              ? 'bg-white text-piw-accent shadow-xs'
+              : 'text-slate-500 hover:text-slate-800'
           }`}
         >
           <SlidersHorizontal className="h-3 w-3" />
-          Config &amp; Alarms
+          Settings
         </button>
       </div>
 
@@ -817,6 +942,7 @@ export const TagInspector: React.FC = () => {
                     ['hi', 'Hi (Warn)'],
                     ['normalMin', 'Normal Min'],
                     ['normalMax', 'Normal Max'],
+                    ['deadband', 'Alarm Deadband'],
                   ] as const
                 ).map(([field, label]) => (
                   <div key={field}>
@@ -835,6 +961,29 @@ export const TagInspector: React.FC = () => {
                     />
                   </div>
                 ))}
+                {selectedEntry.kind === 'valve' && (
+                  <div>
+                    <label htmlFor="valve-failsafe-select" className="mb-0.5 block text-[10px] text-piw-inkMuted">
+                      Valve Fail-Safe
+                    </label>
+                    <select
+                      id="valve-failsafe-select"
+                      value={selectedNode?.data.failSafe ?? ''}
+                      onChange={(e) =>
+                        updateNodeFailSafe(
+                          selectedEntry.nodeId,
+                          (e.target.value || undefined) as 'FC' | 'FO' | 'FL' | undefined
+                        )
+                      }
+                      className="w-full rounded-md border border-piw-borderStrong bg-piw-surface px-2 py-1 font-mono text-[11px] text-piw-ink focus:border-piw-accent focus:outline-none"
+                    >
+                      <option value="">None</option>
+                      <option value="FC">FC (Fail Close)</option>
+                      <option value="FO">FO (Fail Open)</option>
+                      <option value="FL">FL (Fail Last)</option>
+                    </select>
+                  </div>
+                )}
               </div>
               {alarmWarnings.length > 0 && (
                 <div

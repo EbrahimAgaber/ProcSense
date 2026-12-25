@@ -1,5 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import Plotly from 'plotly.js-dist-min';
+import { useWorkbenchStore } from '../../store/useWorkbenchStore';
+import { FONT_STACK_MAP } from '../../utils/appearance';
 
 interface PlotlyChartProps {
   data: Record<string, unknown>[];
@@ -26,6 +28,11 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
   height = 300,
   onPointClick,
 }) => {
+  const fontFamily = useWorkbenchStore((s) => s.appearance.fontFamily);
+  const fontSize = useWorkbenchStore((s) => s.appearance.fontSize);
+  const textColor = useWorkbenchStore((s) => s.appearance.textColor);
+  const numberDecimals = useWorkbenchStore((s) => s.appearance.numberDecimals);
+
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onClickRef = useRef(onPointClick);
   onClickRef.current = onPointClick;
@@ -58,30 +65,47 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
     const layoutMargin = (layout.margin as Record<string, unknown> | undefined) ?? {};
     const layoutLegend = (layout.legend as Record<string, unknown> | undefined) ?? undefined;
 
+    const fontStack = FONT_STACK_MAP[fontFamily] ?? FONT_STACK_MAP.jakarta;
+    const baseSize = Math.max(9, fontSize - 1);
+    const tickSize = Math.max(9, fontSize - 2);
+    const resolvedTextColor =
+      textColor.toUpperCase() === '#FFFFFF' ? '#334155' : textColor;
+
+    const axisStyle = {
+      ...DEFAULT_AXIS_STYLE,
+      tickfont: { color: resolvedTextColor, family: fontStack, size: tickSize },
+      titlefont: { color: resolvedTextColor, family: fontStack, size: baseSize },
+    };
+
+    const yHoverFormat =
+      layoutYAxis.hoverformat !== undefined || layoutYAxis.tickformat !== undefined
+        ? {}
+        : { hoverformat: `.${numberDecimals}f` };
+
     const mergedLayout: Record<string, unknown> = {
       paper_bgcolor: '#FFFFFF',
       plot_bgcolor: '#FAFBFD',
       uirevision: 'keep',
       font: {
-        color: '#334155',
-        family: '"Plus Jakarta Sans", system-ui, -apple-system, sans-serif',
-        size: 11,
+        color: resolvedTextColor,
+        family: fontStack,
+        size: baseSize,
       },
       hoverlabel: {
         bgcolor: '#0F172A',
         bordercolor: '#0F172A',
-        font: { color: '#F8FAFC', family: '"IBM Plex Mono", ui-monospace, monospace', size: 11 },
+        font: { color: '#F8FAFC', family: FONT_STACK_MAP.mono, size: baseSize },
       },
       height,
       ...layout,
       margin: { t: 28, r: 18, b: 44, l: 54, ...layoutMargin },
-      xaxis: { ...DEFAULT_AXIS_STYLE, ...layoutXAxis },
-      yaxis: { ...DEFAULT_AXIS_STYLE, ...layoutYAxis },
+      xaxis: { ...axisStyle, ...layoutXAxis },
+      yaxis: { ...axisStyle, ...yHoverFormat, ...layoutYAxis },
     };
 
     if (layoutLegend) {
       mergedLayout.legend = {
-        font: { color: '#475569', size: 11 },
+        font: { color: resolvedTextColor, family: fontStack, size: baseSize },
         bgcolor: 'rgba(255, 255, 255, 0.85)',
         ...layoutLegend,
       };
@@ -103,8 +127,21 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
       }
     };
 
+    // Automatically upgrade large scatter traces (> 5,000 points) to WebGL scattergl for 60fps rendering
+    const optimizedData = data.map((trace) => {
+      const traceType = trace.type;
+      if (traceType === undefined || traceType === 'scatter') {
+        const xLen = Array.isArray(trace.x) ? trace.x.length : 0;
+        const yLen = Array.isArray(trace.y) ? trace.y.length : 0;
+        if (Math.max(xLen, yLen) > 5000) {
+          return { ...trace, type: 'scattergl' };
+        }
+      }
+      return trace;
+    });
+
     // Await Plotly.react so plotly_click listeners attach reliably after initial plot creation
-    Promise.resolve(Plotly.react(el, data, mergedLayout, mergedConfig))
+    Promise.resolve(Plotly.react(el, optimizedData, mergedLayout, mergedConfig))
       .then(() => {
         if (cancelled) return;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -123,7 +160,7 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [data, layout, config, height]);
+  }, [data, layout, config, height, fontFamily, fontSize, textColor, numberDecimals]);
 
   return <div ref={containerRef} className={`w-full ${className}`} style={{ minHeight: height }} />;
 };

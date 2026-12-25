@@ -10,7 +10,7 @@
  */
 
 import { ValidationError } from './errors.ts';
-import { fInv, invertMatrix, roundTo } from './mathStats.ts';
+import { chi2Critical, fInv, invertMatrix, quantileSorted, roundTo } from './mathStats.ts';
 import { store } from './store.ts';
 import type { PLSRequest, PLSResponse, PLSVipItem, TabularDataset } from './types.ts';
 
@@ -46,6 +46,7 @@ interface NipalsFitCore {
   vip: number[];
   xVarExplained: number[];
   yVarExplained: number[];
+  P: number[][]; // A x p loadings matrix: x_hat_std = t * P
   R: number[][]; // p x A projection matrix: t = x_std * R
   scoreVar: number[]; // length A
 }
@@ -144,6 +145,7 @@ function fitNipalsCore(xCalStd: number[][], yCalStd: number[], maxA: number): Ni
       vip: new Array<number>(p).fill(0),
       xVarExplained: [],
       yVarExplained: [],
+      P: [],
       R: Array.from({ length: p }, () => []),
       scoreVar: [],
     };
@@ -203,6 +205,7 @@ function fitNipalsCore(xCalStd: number[][], yCalStd: number[], maxA: number): Ni
     vip,
     xVarExplained,
     yVarExplained,
+    P,
     R,
     scoreVar,
   };
@@ -212,6 +215,8 @@ export interface PLSMatrixFitResult {
   nComponents: number;
   r2Cal: number;
   q2Val: number;
+  cvQ2: number;
+  rmsecv: number;
   rmsec: number;
   rmsep: number;
   maeVal: number;
@@ -224,6 +229,10 @@ export interface PLSMatrixFitResult {
   residuals: number[];
   t2Values: number[];
   t2Limit: number;
+  speValues: number[];
+  speLimit: number;
+  dmodxValues: number[];
+  dmodxLimit: number;
   extrapolationRateVal: number;
   constantPredictors: string[];
 }
@@ -361,44 +370,161 @@ export function fitPlsMatrix(
     return { betaFullStd, betaNat, interceptNat, predicted, residuals, r2Cal, q2Val, rmsec, rmsep, maeVal, biasVal };
   };
 
+  /**
+   * Leakage-free internal contiguous-block K-fold CV strictly inside trainIdx.
+   * Re-standardizes X and y inside every fold so neither valIdx nor held-out fold
+   * statistics ever leak into latent-variable selection.
+   */
+  const computeInternalBlockCv = (candA: number): { cvQ2: number; rmsecv: number } => {
+    const nFolds = Math.min(5, Math.max(2, Math.floor(nTr / 4)));
+    let press = 0;
+    let totalEval = 0;
+
+    for (let fold = 0; fold < nFolds; fold++) {
+      const fStart = Math.floor((fold * nTr) / nFolds);
+      const fEnd = Math.floor(((fold + 1) * nTr) / nFolds);
+      if (fEnd <= fStart) continue;
+
+      const foldTrPos: number[] = [];
+      const foldValPos: number[] = [];
+      for (let pos = 0; pos < nTr; pos++) {
+        if (pos >= fStart && pos < fEnd) foldValPos.push(pos);
+        else foldTrPos.push(pos);
+      }
+      const nFoldTr = foldTrPos.length;
+      if (nFoldTr < Math.max(3, candA + 1)) continue;
+
+      // Standardize strictly on fold training subset
+      const fXMean = new Array<number>(pActive).fill(0);
+      const fXStd = new Array<number>(pActive).fill(1);
+      let fYMean = 0;
+      for (const pos of foldTrPos) {
+        const idx = trainIdx[pos];
+        fYMean += yAll[idx];
+        for (let k = 0; k < pActive; k++) fXMean[k] += xAll[idx][activeCols[k]];
+      }
+      fYMean /= nFoldTr;
+      for (let k = 0; k < pActive; k++) fXMean[k] /= nFoldTr;
+
+      let fYSq = 0;
+      for (const pos of foldTrPos) {
+        const dy = yAll[trainIdx[pos]] - fYMean;
+        fYSq += dy * dy;
+      }
+      const fYStd = nFoldTr > 1 ? Math.sqrt(fYSq / (nFoldTr - 1)) : 0;
+      if (fYStd < 1e-12) {
+        for (const pos of foldValPos) {
+          const e = yAll[trainIdx[pos]] - fYMean;
+          press += e * e;
+          totalEval++;
+        }
+        continue;
+      }
+
+      for (let k = 0; k < pActive; k++) {
+        let sq = 0;
+        const j = activeCols[k];
+        for (const pos of foldTrPos) {
+          const d = xAll[trainIdx[pos]][j] - fXMean[k];
+          sq += d * d;
+        }
+        const s = nFoldTr > 1 ? Math.sqrt(sq / (nFoldTr - 1)) : 0;
+        fXStd[k] = s < 1e-10 ? 1.0 : s;
+      }
+
+      const foldXTrStd = foldTrPos.map((pos) =>
+        activeCols.map((j, k) => (xAll[trainIdx[pos]][j] - fXMean[k]) / fXStd[k])
+      );
+      const foldYTrStd = foldTrPos.map((pos) => (yAll[trainIdx[pos]] - fYMean) / fYStd);
+
+      const foldCore = fitNipalsCore(foldXTrStd, foldYTrStd, candA);
+      for (const pos of foldValPos) {
+        const idx = trainIdx[pos];
+        let yHatStd = 0;
+        for (let k = 0; k < pActive; k++) {
+          yHatStd += ((xAll[idx][activeCols[k]] - fXMean[k]) / fXStd[k]) * foldCore.betaStd[k];
+        }
+        const yHat = fYMean + yHatStd * fYStd;
+        const e = yAll[idx] - yHat;
+        press += e * e;
+        totalEval++;
+      }
+    }
+
+    if (totalEval === 0) return { cvQ2: 0, rmsecv: 0 };
+    const rmsecv = Math.sqrt(press / totalEval);
+    const cvQ2 = ySq > 1e-12 ? 1 - press / ySq : 0;
+    return { cvQ2, rmsecv };
+  };
+
   let chosenCore: NipalsFitCore;
+  let chosenCvQ2: number;
+  let chosenRmsecv: number;
+
   if (requestedComponents !== null && requestedComponents !== undefined) {
     const A = Math.max(1, Math.min(Math.floor(requestedComponents), maxAllowedA));
     chosenCore = fitNipalsCore(xCalStd, yCalStd, A);
+    const cv = computeInternalBlockCv(chosenCore.nComponents || 1);
+    chosenCvQ2 = cv.cvQ2;
+    chosenRmsecv = cv.rmsecv;
   } else {
-    // Auto-select optimal latent variables A in 1..min(6, maxAllowedA) maximizing validation Q²
-    const capA = Math.min(6, maxAllowedA);
-    let bestCore = fitNipalsCore(xCalStd, yCalStd, 1);
-    let bestScore = evaluateCore(bestCore).q2Val;
+    // Auto-select optimal latent variables A in 1..min(8, maxAllowedA) strictly via internal CV on trainIdx
+    const capA = Math.min(8, maxAllowedA);
+    let bestA = 1;
+    const cv1 = computeInternalBlockCv(1);
+    let bestCvQ2 = cv1.cvQ2;
+    let bestRmsecv = cv1.rmsecv;
+
     for (let candA = 2; candA <= capA; candA++) {
-      const candCore = fitNipalsCore(xCalStd, yCalStd, candA);
-      if (candCore.nComponents < candA) break;
-      const candEval = evaluateCore(candCore);
-      if (candEval.q2Val > bestScore + 0.002) {
-        bestScore = candEval.q2Val;
-        bestCore = candCore;
+      const candCv = computeInternalBlockCv(candA);
+      if (candCv.cvQ2 > bestCvQ2 + 0.005) {
+        bestCvQ2 = candCv.cvQ2;
+        bestRmsecv = candCv.rmsecv;
+        bestA = candA;
       }
     }
-    chosenCore = bestCore;
+    chosenCore = fitNipalsCore(xCalStd, yCalStd, bestA);
+    chosenCvQ2 = bestCvQ2;
+    chosenRmsecv = bestRmsecv;
   }
 
   const evalRes = evaluateCore(chosenCore);
   const A = chosenCore.nComponents;
 
-  // Compute latent-space Hotelling's T² for extrapolation detection
+  // Compute latent-space Hotelling's T² AND X-space SPE / DModX for extrapolation & orthogonal sensor failure detection
   const t2Values = new Array<number>(nTotal).fill(0);
+  const speValues = new Array<number>(nTotal).fill(0);
+  const xsRow = new Float64Array(pActive);
+  const tScores = new Float64Array(A);
+
   for (let i = 0; i < nTotal; i++) {
+    for (let k = 0; k < pActive; k++) {
+      const j = activeCols[k];
+      xsRow[k] = (xAll[i][j] - xMean[j]) / xStd[j];
+    }
+
     let t2 = 0;
     for (let c = 0; c < A; c++) {
       let tc = 0;
       for (let k = 0; k < pActive; k++) {
-        const j = activeCols[k];
-        tc += ((xAll[i][j] - xMean[j]) / xStd[j]) * chosenCore.R[k][c];
+        tc += xsRow[k] * chosenCore.R[k][c];
       }
+      tScores[c] = tc;
       const sv = Math.max(chosenCore.scoreVar[c], 1e-9);
       t2 += (tc * tc) / sv;
     }
     t2Values[i] = t2;
+
+    let spe = 0;
+    for (let k = 0; k < pActive; k++) {
+      let xHat = 0;
+      for (let c = 0; c < A; c++) {
+        xHat += tScores[c] * chosenCore.P[c][k];
+      }
+      const e = xsRow[k] - xHat;
+      spe += e * e;
+    }
+    speValues[i] = spe;
   }
 
   let t2Limit = 9.0;
@@ -407,10 +533,41 @@ export function fitPlsMatrix(
     t2Limit = ((A * (nTr - 1) * (nTr + 1)) / (nTr * (nTr - A))) * fCrit;
   }
 
+  // Calibration SPE control limit via Box / Nomikos-MacGregor g * chi2(h) approximation
+  const calSpes = trainIdx.map((idx) => speValues[idx]);
+  let speMean = 0;
+  for (let i = 0; i < calSpes.length; i++) speMean += calSpes[i];
+  speMean /= Math.max(1, calSpes.length);
+  let speVar = 0;
+  for (let i = 0; i < calSpes.length; i++) {
+    const d = calSpes[i] - speMean;
+    speVar += d * d;
+  }
+  speVar /= Math.max(1, calSpes.length - 1);
+
+  let speLimit: number;
+  if (speMean > 1e-12 && speVar > 1e-18) {
+    const g = speVar / (2 * speMean);
+    const h = Math.max(1, (2 * speMean * speMean) / speVar);
+    speLimit = g * chi2Critical(0.99, h);
+  } else {
+    const sortedSpe = calSpes.slice().sort((a, b) => a - b);
+    speLimit = Math.max(quantileSorted(sortedSpe, 0.99), 1e-9);
+  }
+
+  // Normalized Distance to Model in X-space (DModX, SIMCA / Wold et al. 2001)
+  const nuX = Math.max(1, pActive - A);
+  const dfDenom = Math.max(1, (nTr - A - 1) * nuX);
+  let calSpeSum = 0;
+  for (let i = 0; i < calSpes.length; i++) calSpeSum += calSpes[i];
+  const s0 = Math.sqrt(Math.max(calSpeSum / dfDenom, 1e-18));
+  const dmodxValues = speValues.map((spe) => Math.sqrt(spe / nuX) / s0);
+  const dmodxLimit = Math.sqrt(fInv(0.99, nuX, dfDenom));
+
   let extrapCount = 0;
   const checkIndices = valIdx.length > 0 ? valIdx : trainIdx;
   for (const idx of checkIndices) {
-    if (t2Values[idx] > t2Limit) extrapCount++;
+    if (t2Values[idx] > t2Limit || speValues[idx] > speLimit) extrapCount++;
   }
   const extrapolationRateVal = checkIndices.length > 0 ? extrapCount / checkIndices.length : 0;
 
@@ -433,6 +590,8 @@ export function fitPlsMatrix(
     nComponents: A,
     r2Cal: roundTo(evalRes.r2Cal, 4),
     q2Val: roundTo(evalRes.q2Val, 4),
+    cvQ2: roundTo(chosenCvQ2, 4),
+    rmsecv: roundTo(chosenRmsecv, 5),
     rmsec: roundTo(evalRes.rmsec, 5),
     rmsep: roundTo(evalRes.rmsep, 5),
     maeVal: roundTo(evalRes.maeVal, 5),
@@ -445,6 +604,10 @@ export function fitPlsMatrix(
     residuals: evalRes.residuals.map((v) => roundTo(v, 5)),
     t2Values: t2Values.map((v) => roundTo(v, 4)),
     t2Limit: roundTo(t2Limit, 4),
+    speValues: speValues.map((v) => roundTo(v, 4)),
+    speLimit: roundTo(speLimit, 4),
+    dmodxValues: dmodxValues.map((v) => roundTo(v, 4)),
+    dmodxLimit: roundTo(dmodxLimit, 4),
     extrapolationRateVal: roundTo(extrapolationRateVal, 4),
     constantPredictors,
   };
@@ -585,6 +748,12 @@ export function fitPlsSoftSensor(req: PLSRequest, sessionId?: string): PLSRespon
     is_val: isVal,
     t2_values: fit.t2Values,
     t2_limit: fit.t2Limit,
+    spe_values: fit.speValues,
+    spe_limit: fit.speLimit,
+    dmodx_values: fit.dmodxValues,
+    dmodx_limit: fit.dmodxLimit,
+    cv_q2: fit.cvQ2,
+    rmsecv: fit.rmsecv,
     extrapolation_rate_val: fit.extrapolationRateVal,
     equation_summary: equationSummary,
     warning,

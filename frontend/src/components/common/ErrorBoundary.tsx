@@ -31,6 +31,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
   handleResetWorkspace = (): void => {
     try {
+      window.localStorage.removeItem('piw-workbench-v3');
       window.localStorage.removeItem('piw-workbench-v2');
     } catch {
       // Ignore storage access errors

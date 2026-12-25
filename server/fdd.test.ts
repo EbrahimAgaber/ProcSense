@@ -6,8 +6,10 @@ import {
   computePcaContributions,
   fitPcaMonitoring,
   runNoiseStressTest,
+  splitIndices,
   trainSupervisedFdd,
 } from './fddService.ts';
+import { lttbIndices } from '../frontend/src/utils/lttb.ts';
 import { fInv, jacobiEigenSymmetric, normInv, SeededRandom } from './mathStats.ts';
 import { SAMPLE_DATA_PATH, store } from './store.ts';
 
@@ -264,5 +266,24 @@ test('Supervised FDD returns null FAR/MDR and warning when normal_label is absen
   assert.equal(res.far, null);
   assert.equal(res.mdr, null);
   assert.ok(typeof res.split_warning === 'string' && res.split_warning.length > 0);
+});
+
+test('LTTB skips NaN/Infinity cleanly without fabricating downward zero spikes and block_stratified enforces multi-sample embargo', () => {
+  // Constant 350 K signal with embedded NaN/Infinity gaps
+  const y = Array.from({ length: 5000 }, (_, i) => (i === 1000 || i === 2500 ? Number.NaN : i === 3000 ? Infinity : 350 + Math.sin(i * 0.01)));
+  const idx = lttbIndices(y, 500);
+  assert.equal(idx.length, 500);
+  assert.ok(idx.every((i) => Number.isFinite(y[i])), 'LTTB must never select NaN or Infinity indices');
+  assert.ok(!idx.includes(1000) && !idx.includes(2500) && !idx.includes(3000));
+
+  // Verify block_stratified leaves a multi-sample gap (>= 2) between adjacent train & test blocks
+  const ySeries = Array.from({ length: 300 }, (_, i) => (i < 150 ? 0 : 1));
+  const split = splitIndices(ySeries, 2, 'stratified', 0.3, 42);
+  const trainSet = new Set(split.trainIdx);
+  let adjacentCount = 0;
+  for (const te of split.testIdx) {
+    if (trainSet.has(te - 1) || trainSet.has(te + 1)) adjacentCount++;
+  }
+  assert.equal(adjacentCount, 0, 'block_stratified must not place adjacent t±1 samples across train/test');
 });
 

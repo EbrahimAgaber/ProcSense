@@ -170,4 +170,35 @@ describe('P1-1: Multi-Response DOE / RSM Derringer-Suich Desirability & Overlaid
       assert.ok(Number.isFinite(m.individual_desirability));
     }
   });
+
+  it('masks spherical CCD corner extrapolation in multi-response desirability_grid and feasible_mask', () => {
+    const design = generateDoeDesign({
+      design_type: 'ccd_rotatable',
+      factors: CSTR_FACTORS,
+      center_points: 5,
+      randomize: false,
+    });
+    const sim = simulateMultiResponsePilot({
+      factors: CSTR_FACTORS,
+      runs: design.runs,
+      noise_std: 0.2,
+      seed: 216,
+    });
+    const result = analyzeMultiResponseRsm({
+      factors: CSTR_FACTORS,
+      runs: sim.runs,
+      responses: sim.response_specs,
+      model_order: 'quadratic',
+      surface_x_factor: 'A',
+      surface_y_factor: 'B',
+      hold_values: { C: 0 },
+    });
+
+    // Corners (±alpha, ±alpha) lie at radius sqrt(2)*alpha > alpha and must be forced infeasible & D=0
+    assert.equal(result.feasible_mask[0][0], false);
+    assert.equal(result.desirability_grid[0][0], 0);
+    assert.equal(result.feasible_mask[24][24], false);
+    assert.equal(result.desirability_grid[24][24], 0);
+    assert.ok(result.feasible_fraction > 0 && result.feasible_fraction <= 1);
+  });
 });

@@ -11,6 +11,9 @@
     --piw-ink: #0f172a;
     --piw-ink-secondary: #475569;
     --piw-accent: #1d4ed8;
+    --procsense-font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --procsense-font-size: 12px;
+    --procsense-ui-scale: 1;
     color-scheme: light;
   }
 
@@ -28,6 +31,7 @@
     overflow: hidden;
     background-color: var(--piw-canvas);
     color: var(--piw-ink);
+    font-family: var(--procsense-font-family);
   }
 
   button:focus-visible,
@@ -117,4 +121,49 @@
   .warn-pulse {
     animation: none;
   }
+}
+
+/* Global typography synchronization from Ribbon Font selector */
+body,
+.font-sans {
+  font-family: var(--procsense-font-family);
+}
+
+/* Compact density mode for dense engineering workflows */
+[data-density="compact"] main .p-5 {
+  padding: 0.75rem;
+}
+[data-density="compact"] main .p-4 {
+  padding: 0.625rem;
+}
+[data-density="compact"] main .space-y-5 > :not([hidden]) ~ :not([hidden]) {
+  margin-top: 0.75rem;
+}
+[data-density="compact"] main table td,
+[data-density="compact"] main table th {
+  padding-top: 0.25rem;
+  padding-bottom: 0.25rem;
+}
+
+/* Subtle horizontal scrollbar for Ribbon Band 2 */
+.ribbon-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.ribbon-scroll:hover {
+  scrollbar-color: #cbd2dc transparent;
+}
+.ribbon-scroll::-webkit-scrollbar {
+  height: 4px;
+}
+.ribbon-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.ribbon-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 9999px;
+  border: none;
+}
+.ribbon-scroll:hover::-webkit-scrollbar-thumb {
+  background: #cbd2dc;
 }

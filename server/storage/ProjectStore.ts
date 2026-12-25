@@ -188,8 +188,9 @@ export class LocalFileProjectStore implements IProjectStore {
 
 export function createProjectStore(dataDir = process.env.DATA_DIR): IProjectStore {
   const trimmed = (dataDir ?? '').trim();
-  if (trimmed.length > 0) {
-    return new LocalFileProjectStore(trimmed);
+  if (trimmed === ':memory:') {
+    return new InMemoryProjectStore();
   }
-  return new InMemoryProjectStore();
+  const targetDir = trimmed.length > 0 ? trimmed : path.resolve(process.cwd(), '.procsense_data');
+  return new LocalFileProjectStore(targetDir);
 }

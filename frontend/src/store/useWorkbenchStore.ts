@@ -19,24 +19,32 @@ import {
 import type {
   ActiveModule,
   AlarmSeverity,
+  AppearanceSettings,
   CapabilityResult,
   DatasetInfo,
   DOEDesignType,
   DOEFactorSpec,
   DOERunRow,
   EdgeStreamType,
+  FddSubTab,
   NoiseStressTestResult,
   PCAContribution,
   PCAResult,
+  PidCanvasCommand,
+  PidCanvasCommandType,
   PIDEdge,
   PIDNode,
   PIDNodeKind,
+  PIDNodeVisualStyle,
   RegressionResult,
+  RibbonTabId,
   RSMResult,
   SPCResult,
+  StatsSubTab,
   SupervisedFDDResult,
   TagSpec,
 } from '../types';
+import { DEFAULT_APPEARANCE } from '../utils/appearance';
 
 export interface LiveNodeOverlay {
   value?: number;
@@ -76,11 +84,16 @@ function withHistory(state: {
 interface WorkbenchState {
   // Navigation & UI
   activeModule: ActiveModule;
+  activeRibbonTab: RibbonTabId;
+  fddActiveTab: FddSubTab;
+  statsActiveTab: StatsSubTab;
   splitView: boolean;
   canvasTheme: 'dark' | 'blueprint';
   edgeDrawMode: EdgeStreamType;
   selectedNodeId: string | null;
   replayBarOpen: boolean;
+  appearance: AppearanceSettings;
+  pidCanvasCommand: PidCanvasCommand | null;
 
   // Persisted P&ID & Tag Registry
   nodes: PIDNode[];
@@ -122,11 +135,20 @@ interface WorkbenchState {
 
   // Actions
   setActiveModule: (m: ActiveModule) => void;
+  setActiveRibbonTab: (tab: RibbonTabId) => void;
+  setFddActiveTab: (tab: FddSubTab) => void;
+  setStatsActiveTab: (tab: StatsSubTab) => void;
   setSplitView: (v: boolean) => void;
   setCanvasTheme: (t: 'dark' | 'blueprint') => void;
   setEdgeDrawMode: (m: EdgeStreamType) => void;
   setSelectedNodeId: (id: string | null) => void;
   setReplayBarOpen: (open: boolean) => void;
+  setAppearance: (patch: Partial<AppearanceSettings>) => void;
+  resetAppearance: () => void;
+  updateNodeVisualStyle: (nodeId: string, patch: Partial<PIDNodeVisualStyle>) => void;
+  clearNodeVisualStyle: (nodeId: string) => void;
+  applyStyleToAllNodes: (style: PIDNodeVisualStyle) => void;
+  dispatchPidCommand: (type: PidCanvasCommandType) => void;
 
   onNodesChange: (changes: NodeChange<PIDNode>[]) => void;
   onEdgesChange: (changes: EdgeChange<PIDEdge>[]) => void;
@@ -134,6 +156,7 @@ interface WorkbenchState {
   addNode: (kind: PIDNodeKind, position: { x: number; y: number }) => void;
   deleteSelectedNode: () => void;
   updateTagSpec: (oldTagId: string, updated: Partial<TagSpec>) => void;
+  updateNodeFailSafe: (nodeId: string, failSafe: 'FC' | 'FO' | 'FL' | undefined) => void;
   mapColumnToTag: (tagId: string, column: string | undefined) => void;
   autoMapColumns: () => void;
   setFaultNodeMap: (faultLabel: string, nodeIds: string[]) => void;
@@ -180,12 +203,37 @@ interface WorkbenchState {
   }) => void;
 }
 
-export function evaluateAlarm(val: number | undefined, spec: TagSpec): AlarmSeverity {
-  if (val === undefined || Number.isNaN(val)) return 'normal';
+export function evaluateAlarm(
+  val: number | null | undefined,
+  spec: TagSpec,
+  prevAlarm?: AlarmSeverity
+): AlarmSeverity {
+  // ISA-18.2 safety rule: missing / NaN / non-finite sensor reading must NEVER silently report 'normal'
+  if (val === undefined || val === null || !Number.isFinite(val)) return 'bad_quality';
+
+  const db = spec.deadband !== undefined && spec.deadband > 0 ? spec.deadband : 0;
+
   if (spec.hihi !== undefined && val >= spec.hihi) return 'hihi';
   if (spec.lolo !== undefined && val <= spec.lolo) return 'lolo';
+
+  // Hold critical alarm within ISA-18.2 hysteresis deadband until cleared past threshold ± deadband
+  if (db > 0 && prevAlarm === 'hihi' && spec.hihi !== undefined && val > spec.hihi - db) {
+    return 'hihi';
+  }
+  if (db > 0 && prevAlarm === 'lolo' && spec.lolo !== undefined && val < spec.lolo + db) {
+    return 'lolo';
+  }
+
   if (spec.hi !== undefined && val >= spec.hi) return 'hi';
   if (spec.lo !== undefined && val <= spec.lo) return 'lo';
+
+  if (db > 0 && prevAlarm === 'hi' && spec.hi !== undefined && val > spec.hi - db) {
+    return 'hi';
+  }
+  if (db > 0 && prevAlarm === 'lo' && spec.lo !== undefined && val < spec.lo + db) {
+    return 'lo';
+  }
+
   return 'normal';
 }
 
@@ -198,6 +246,11 @@ const KIND_PREFIX: Record<PIDNodeKind, string> = {
   valve: 'V',
   sensor: 'TT',
   controller: 'TC',
+  compressor: 'K',
+  separator: 'V',
+  heater: 'H',
+  sis: 'SIS',
+  psv: 'PSV',
 };
 
 const KIND_LABEL: Record<PIDNodeKind, string> = {
@@ -209,17 +262,40 @@ const KIND_LABEL: Record<PIDNodeKind, string> = {
   valve: 'Control Valve',
   sensor: 'Transmitter',
   controller: 'PID Controller',
+  compressor: 'Centrifugal Compressor',
+  separator: 'Flash Separator',
+  heater: 'Fired Heater',
+  sis: 'SIS Interlock',
+  psv: 'Pressure Safety Valve',
 };
+
+const EDGE_STREAM_STYLES: Record<
+  EdgeStreamType,
+  { color: string; strokeWidth: number; strokeDasharray?: string }
+> = {
+  process: { color: '#0369a1', strokeWidth: 2.25 },
+  utility: { color: '#0d9488', strokeWidth: 1.9, strokeDasharray: '10 3 2 3' },
+  signal: { color: '#b45309', strokeWidth: 1.75, strokeDasharray: '6 4' },
+  electrical: { color: '#7c3aed', strokeWidth: 1.75, strokeDasharray: '3 3' },
+  pneumatic: { color: '#475569', strokeWidth: 1.85, strokeDasharray: '8 2 2 2' },
+};
+
+let nextPidCommandId = 1;
 
 export const useWorkbenchStore = create<WorkbenchState>()(
   persist(
     (set, get) => ({
       activeModule: 'pid',
+      activeRibbonTab: 'home',
+      fddActiveTab: 'pca',
+      statsActiveTab: 'spc',
       splitView: false,
       canvasTheme: 'blueprint',
       edgeDrawMode: 'process',
       selectedNodeId: null,
       replayBarOpen: true,
+      appearance: { ...DEFAULT_APPEARANCE },
+      pidCanvasCommand: null,
 
       nodes: DEFAULT_CSTR_NODES,
       edges: DEFAULT_CSTR_EDGES,
@@ -260,11 +336,88 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       projectName: 'CSTR Unit-100 Audit',
 
       setActiveModule: (activeModule) => set({ activeModule }),
+      setActiveRibbonTab: (activeRibbonTab) => set({ activeRibbonTab }),
+      setFddActiveTab: (fddActiveTab) => set({ fddActiveTab }),
+      setStatsActiveTab: (statsActiveTab) => set({ statsActiveTab }),
       setSplitView: (splitView) => set({ splitView }),
       setCanvasTheme: (canvasTheme) => set({ canvasTheme }),
       setEdgeDrawMode: (edgeDrawMode) => set({ edgeDrawMode }),
       setSelectedNodeId: (selectedNodeId) => set({ selectedNodeId }),
       setReplayBarOpen: (replayBarOpen) => set({ replayBarOpen }),
+      setAppearance: (patch) =>
+        set((state) => ({
+          appearance: { ...state.appearance, ...patch },
+        })),
+      resetAppearance: () =>
+        set((state) => ({
+          appearance: {
+            ...DEFAULT_APPEARANCE,
+            ribbonCollapsed: state.appearance.ribbonCollapsed,
+          },
+        })),
+      updateNodeVisualStyle: (nodeId, patch) =>
+        set((state) => ({
+          ...withHistory(state),
+          nodes: state.nodes.map((n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    visualStyle: {
+                      ...(n.data.visualStyle ?? {}),
+                      ...patch,
+                    },
+                  },
+                }
+              : n
+          ),
+        })),
+      clearNodeVisualStyle: (nodeId) =>
+        set((state) => ({
+          ...withHistory(state),
+          nodes: state.nodes.map((n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    visualStyle: undefined,
+                  },
+                }
+              : n
+          ),
+        })),
+      applyStyleToAllNodes: (style) =>
+        set((state) => ({
+          ...withHistory(state),
+          appearance: {
+            ...state.appearance,
+            ...(style.fontFamily !== undefined ? { fontFamily: style.fontFamily } : {}),
+            ...(style.fontSize !== undefined ? { fontSize: style.fontSize } : {}),
+            ...(style.bold !== undefined ? { bold: style.bold } : {}),
+            ...(style.italic !== undefined ? { italic: style.italic } : {}),
+            ...(style.underline !== undefined ? { underline: style.underline } : {}),
+            ...(style.textColor !== undefined ? { textColor: style.textColor } : {}),
+            ...(style.fillColor !== undefined ? { fillColor: style.fillColor } : {}),
+            ...(style.strokeColor !== undefined ? { strokeColor: style.strokeColor } : {}),
+            ...(style.strokeWidth !== undefined ? { strokeWidth: style.strokeWidth } : {}),
+          },
+          nodes: state.nodes.map((n) => ({
+            ...n,
+            data: {
+              ...n.data,
+              visualStyle: {
+                ...(n.data.visualStyle ?? {}),
+                ...style,
+              },
+            },
+          })),
+        })),
+      dispatchPidCommand: (type) => {
+        nextPidCommandId += 1;
+        set({ pidCanvasCommand: { id: nextPidCommandId, type } });
+      },
 
       onNodesChange: (changes) =>
         set((state) => {
@@ -286,17 +439,24 @@ export const useWorkbenchStore = create<WorkbenchState>()(
 
       onConnect: (connection) =>
         set((state) => {
-          const isSignal = state.edgeDrawMode === 'signal';
+          const streamStyle = EDGE_STREAM_STYLES[state.edgeDrawMode] ?? EDGE_STREAM_STYLES.process;
+          const configuredWidth = state.appearance.edgeStrokeWidth;
+          const strokeWidth =
+            Number.isFinite(configuredWidth) && configuredWidth > 0
+              ? configuredWidth
+              : streamStyle.strokeWidth;
           const newEdge: PIDEdge = {
             ...connection,
             id: `e-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             type: 'smoothstep',
-            style: isSignal
-              ? { stroke: '#b45309', strokeWidth: 1.75, strokeDasharray: '6 4' }
-              : { stroke: '#0369a1', strokeWidth: 2.25 },
+            style: {
+              stroke: streamStyle.color,
+              strokeWidth,
+              ...(streamStyle.strokeDasharray ? { strokeDasharray: streamStyle.strokeDasharray } : {}),
+            },
             markerEnd: {
               type: MarkerType.ArrowClosed,
-              color: isSignal ? '#b45309' : '#0369a1',
+              color: streamStyle.color,
             },
             data: { streamType: state.edgeDrawMode },
           };
@@ -391,6 +551,22 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           );
           return { ...withHistory(state), tagRegistry: nextRegistry, nodes: nextNodes };
         }),
+
+      updateNodeFailSafe: (nodeId, failSafe) =>
+        set((state) => ({
+          ...withHistory(state),
+          nodes: state.nodes.map((n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    failSafe,
+                  },
+                }
+              : n
+          ),
+        })),
 
       mapColumnToTag: (tagId, column) =>
         set((state) => {
@@ -534,6 +710,16 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             Object.keys(snapshot.pid.tagRegistry).length > 0
               ? snapshot.pid.tagRegistry
               : state.tagRegistry,
+          faultNodeMap:
+            snapshot.pid.faultNodeMap && Object.keys(snapshot.pid.faultNodeMap).length > 0
+              ? snapshot.pid.faultNodeMap
+              : state.faultNodeMap,
+          canvasTheme:
+            snapshot.pid.theme === 'dark'
+              ? 'dark'
+              : snapshot.pid.theme === 'light' || snapshot.pid.theme === 'blueprint'
+                ? 'blueprint'
+                : state.canvasTheme,
           dataset: datasetInfo,
           replayRows: rows,
           replayIndex: 0,
@@ -566,7 +752,19 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         tagRegistry: state.tagRegistry,
         faultNodeMap: state.faultNodeMap,
         canvasTheme: state.canvasTheme,
+        appearance: state.appearance,
       }),
+      merge: (persistedState, currentState) => {
+        const persisted = persistedState as Partial<WorkbenchState> | undefined;
+        return {
+          ...currentState,
+          ...persisted,
+          appearance: {
+            ...DEFAULT_APPEARANCE,
+            ...(persisted?.appearance ?? {}),
+          },
+        };
+      },
     }
   )
 );
@@ -620,11 +818,14 @@ export function computeLiveOverlays(state: Pick<
 
   for (const spec of Object.values(state.tagRegistry)) {
     let val: number | undefined;
-    if (spec.mappedColumn && row[spec.mappedColumn] !== undefined && row[spec.mappedColumn] !== null) {
-      const parsed = Number(row[spec.mappedColumn]);
-      if (!Number.isNaN(parsed)) val = parsed;
+    if (spec.mappedColumn) {
+      const raw = row[spec.mappedColumn];
+      if (raw !== undefined && raw !== null && raw !== '') {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) val = parsed;
+      }
     }
-    const alarm = evaluateAlarm(val, spec);
+    const alarm: AlarmSeverity = spec.mappedColumn ? evaluateAlarm(val, spec) : 'normal';
     const heat = spec.mappedColumn ? pcaColHeat[spec.mappedColumn] ?? 0 : 0;
     const isTopPca = Boolean(topPcaRootCol && spec.mappedColumn === topPcaRootCol);
     const isRoot = rootCauseNodes.has(spec.nodeId) || isTopPca;

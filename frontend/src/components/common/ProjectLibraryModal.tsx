@@ -21,11 +21,34 @@ interface ProjectLibraryModalProps {
   onNotify: (kind: 'ok' | 'err', text: string) => void;
 }
 
+async function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to encode project snapshot.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = window.atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
   open,
   onClose,
   onNotify,
 }) => {
+  const isDesktop = typeof window !== 'undefined' && Boolean(window.procsenseDesktop?.isDesktop);
   const projectName = useWorkbenchStore((s) => s.projectName);
   const setProjectName = useWorkbenchStore((s) => s.setProjectName);
   const hydrateFromProjectImport = useWorkbenchStore((s) => s.hydrateFromProjectImport);
@@ -196,7 +219,16 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
     setBusyAction('import');
     setLocalError(null);
     try {
-      const text = await file.text();
+      let text: string;
+      if (file.name.toLowerCase().endsWith('.gz')) {
+        if (typeof DecompressionStream === 'undefined') {
+          throw new Error('This browser does not support gzip decompression. Please unzip the file first.');
+        }
+        const decompressedStream = file.stream().pipeThrough(new DecompressionStream('gzip'));
+        text = await new Response(decompressedStream).text();
+      } else {
+        text = await file.text();
+      }
       const parsed: unknown = JSON.parse(text);
       const res = await api.importProject(parsed);
       hydrateFromProjectImport({
@@ -215,6 +247,72 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
       setLocalError(
         err instanceof Error ? err.message : 'Invalid .procsense.json snapshot file.'
       );
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleNativeSaveProject = async () => {
+    const bridge = window.procsenseDesktop;
+    if (!bridge?.isDesktop) return;
+    setBusyAction('native-save');
+    setLocalError(null);
+    try {
+      const cleanName = nameInput.trim() || 'ProcSense Project';
+      setProjectName(cleanName);
+      const saveRes = await api.saveProject(buildSavePayload());
+      const blob = await api.exportProjectBlob(saveRes.project.id, false);
+      const contentBase64 = await blobToBase64(blob);
+      const safeName = cleanName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'procsense_project';
+      const dialogRes = await bridge.saveProjectDialog(`${safeName}.procsense.json`, contentBase64);
+      await fetchProjects();
+      setDescInput('');
+      if (dialogRes?.filePath) {
+        onNotify('ok', `Saved "${cleanName}" to ${dialogRes.filePath}.`);
+      }
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Failed to save project via native dialog.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleNativeOpenProject = async () => {
+    const bridge = window.procsenseDesktop;
+    if (!bridge?.isDesktop) return;
+    setBusyAction('native-open');
+    setLocalError(null);
+    try {
+      const dialogRes = await bridge.openProjectDialog();
+      if (!dialogRes) return;
+      const bytes = base64ToBytes(dialogRes.contentBase64);
+      let text: string;
+      if (dialogRes.isGzip) {
+        if (typeof DecompressionStream === 'undefined') {
+          throw new Error('Gzip decompression is unavailable in this runtime.');
+        }
+        const blob = new Blob([bytes.buffer as ArrayBuffer]);
+        const decompressedStream = blob.stream().pipeThrough(new DecompressionStream('gzip'));
+        text = await new Response(decompressedStream).text();
+      } else {
+        text = new TextDecoder('utf-8').decode(bytes);
+      }
+      const parsed: unknown = JSON.parse(text);
+      const res = await api.importProject(parsed);
+      hydrateFromProjectImport({
+        projectName: res.project.name,
+        snapshot: res.snapshot,
+        datasetInfo: res.dataset_info,
+        rows: res.rows,
+      });
+      await fetchProjects();
+      onNotify(
+        'ok',
+        `Opened "${res.project.name}" from ${dialogRes.filePath}${res.dataset_info ? ` (${res.dataset_info.rows.toLocaleString()} rows)` : ''}.`
+      );
+      onClose();
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Failed to open .procsense project file.');
     } finally {
       setBusyAction(null);
     }
@@ -309,19 +407,35 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
                 )}
                 Save to Library
               </button>
-              <button
-                type="button"
-                onClick={() => handleSaveSnapshot(true)}
-                disabled={busyAction !== null}
-                className="inline-flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-3 py-1.5 text-xs font-medium text-piw-ink hover:bg-piw-subtle disabled:opacity-50"
-              >
-                {busyAction === 'save-dl' ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Download className="h-3.5 w-3.5" />
-                )}
-                Save &amp; Download .procsense.json
-              </button>
+              {isDesktop ? (
+                <button
+                  type="button"
+                  onClick={handleNativeSaveProject}
+                  disabled={busyAction !== null}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-3 py-1.5 text-xs font-medium text-piw-ink hover:bg-piw-subtle disabled:opacity-50"
+                >
+                  {busyAction === 'native-save' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  Save As .procsense.json…
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => handleSaveSnapshot(true)}
+                  disabled={busyAction !== null}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-piw-borderStrong bg-piw-surface px-3 py-1.5 text-xs font-medium text-piw-ink hover:bg-piw-subtle disabled:opacity-50"
+                >
+                  {busyAction === 'save-dl' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Download className="h-3.5 w-3.5" />
+                  )}
+                  Save &amp; Download .procsense.json
+                </button>
+              )}
             </div>
           </div>
 
@@ -420,27 +534,43 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
 
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-piw-border bg-piw-subtle/40 px-5 py-3">
-          <div>
+          <div className="flex items-center gap-2">
             <input
               ref={fileInputRef}
               type="file"
-              accept=".procsense.json,.json"
+              accept=".procsense.json,.procsense.json.gz,.json,.gz"
               className="hidden"
               onChange={handleImportFile}
             />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={busyAction !== null}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-piw-borderStrong bg-piw-surface px-3 py-1.5 text-xs font-medium text-piw-ink hover:bg-piw-subtle disabled:opacity-50"
-            >
-              {busyAction === 'import' ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Upload className="h-3.5 w-3.5" />
-              )}
-              Import .procsense.json from Disk
-            </button>
+            {isDesktop ? (
+              <button
+                type="button"
+                onClick={handleNativeOpenProject}
+                disabled={busyAction !== null}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-piw-borderStrong bg-piw-surface px-3 py-1.5 text-xs font-medium text-piw-ink hover:bg-piw-subtle disabled:opacity-50"
+              >
+                {busyAction === 'native-open' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FolderOpen className="h-3.5 w-3.5" />
+                )}
+                Open .procsense from Disk…
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={busyAction !== null}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-piw-borderStrong bg-piw-surface px-3 py-1.5 text-xs font-medium text-piw-ink hover:bg-piw-subtle disabled:opacity-50"
+              >
+                {busyAction === 'import' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Upload className="h-3.5 w-3.5" />
+                )}
+                Import .procsense.json from Disk
+              </button>
+            )}
           </div>
           <button
             type="button"

@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import type http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
@@ -8,7 +10,20 @@ import { createApiRouter, type ApiRouterOptions } from './server/routes.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
-const HOST = process.env.HOST || '0.0.0.0';
+const HOST = process.env.HOST || '127.0.0.1';
+
+export interface StartApiServerOptions extends ApiRouterOptions {
+  port?: number;
+  host?: string;
+  serveStaticDist?: boolean;
+}
+
+export interface StartedApiServer {
+  server: http.Server;
+  port: number;
+  url: string;
+  close: () => Promise<void>;
+}
 
 export function createApiApp(options: ApiRouterOptions = {}): Express {
   const app = express();
@@ -67,14 +82,28 @@ export function createApiApp(options: ApiRouterOptions = {}): Express {
   return app;
 }
 
-async function startServer() {
-  const app = createApiApp();
+export async function startApiServer(
+  options: StartApiServerOptions = {}
+): Promise<StartedApiServer> {
+  const app = createApiApp(options);
+  const host = options.host ?? HOST;
+  const requestedPort = options.port !== undefined ? options.port : PORT;
 
   const distDir = path.resolve(__dirname, 'dist');
-  const isProd =
-    process.env.NODE_ENV === 'production' && fs.existsSync(path.join(distDir, 'index.html'));
+  const hasDist = fs.existsSync(path.join(distDir, 'index.html'));
+  const shouldServeStatic =
+    options.serveStaticDist !== undefined
+      ? options.serveStaticDist
+      : process.env.NODE_ENV === 'production' && hasDist;
 
-  if (!isProd) {
+  if (shouldServeStatic) {
+    if (hasDist) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  } else if (options.serveStaticDist === undefined) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       configFile: path.resolve(__dirname, 'vite.config.ts'),
@@ -82,21 +111,36 @@ async function startServer() {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
   }
 
-  const server = app.listen(PORT, HOST, () => {
-    console.log(`Process Intelligence Workbench listening on http://${HOST}:${PORT}`);
+  const server = await new Promise<http.Server>((resolve, reject) => {
+    const srv = app.listen(requestedPort, host, () => resolve(srv));
+    srv.once('error', reject);
   });
 
   const trainingTimeoutMs = Math.max(60_000, Number(process.env.TRAINING_TIMEOUT_MS) || 60_000);
   server.requestTimeout = trainingTimeoutMs + 15_000;
   server.headersTimeout = 15_000;
   server.keepAliveTimeout = 10_000;
+
+  const addr = server.address() as AddressInfo | null;
+  const actualPort = addr && typeof addr === 'object' ? addr.port : requestedPort;
+  const url = `http://${host}:${actualPort}`;
+
+  return {
+    server,
+    port: actualPort,
+    url,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
+}
+
+async function startServer() {
+  const started = await startApiServer();
+  console.log(`Process Intelligence Workbench listening on ${started.url}`);
 }
 
 const isMainEntry =

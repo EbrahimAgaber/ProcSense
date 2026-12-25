@@ -452,7 +452,10 @@ export class GradientBoostedClassifier implements ClassifierModel {
     const classWeights = counts.map((c) =>
       c > 0 ? (n / (this.nClasses * c)) * sampleWeightScale : 0
     );
-    this.baseScores = new Array<number>(this.nClasses).fill(0);
+    // Initialize baseScores from centered empirical class log-priors instead of 0
+    const rawLogPriors = counts.map((c) => Math.log(Math.max(c / Math.max(1, n), 1e-6)));
+    const meanLogPrior = rawLogPriors.reduce((a, b) => a + b, 0) / Math.max(1, this.nClasses);
+    this.baseScores = rawLogPriors.map((lp) => lp - meanLogPrior);
 
     const logits: number[][] = Array.from({ length: n }, () => this.baseScores.slice());
     this.rounds = [];

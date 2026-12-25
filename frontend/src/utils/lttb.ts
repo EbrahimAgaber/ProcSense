@@ -5,51 +5,58 @@
  */
 export function lttbIndices(y: number[], threshold = 3000): number[] {
   const n = y.length;
-  if (threshold >= n || threshold <= 2) {
-    return Array.from({ length: n }, (_, i) => i);
+  const validIndices: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (Number.isFinite(y[i])) validIndices.push(i);
+  }
+  const m = validIndices.length;
+  if (m === 0) return [];
+  if (threshold >= m || threshold <= 2) {
+    return validIndices;
   }
 
-  const sampled: number[] = [0];
-  const every = (n - 2) / (threshold - 2);
-  let a = 0;
+  const sampled: number[] = [validIndices[0]];
+  const every = (m - 2) / (threshold - 2);
+  let aPos = 0;
 
   for (let i = 0; i < threshold - 2; i++) {
     const avgRangeStart = Math.floor((i + 1) * every) + 1;
-    const avgRangeEnd = Math.min(Math.floor((i + 2) * every) + 1, n);
+    const avgRangeEnd = Math.min(Math.floor((i + 2) * every) + 1, m);
     const avgRangeLength = Math.max(1, avgRangeEnd - avgRangeStart);
 
     let avgX = 0;
     let avgY = 0;
-    for (let j = avgRangeStart; j < avgRangeEnd; j++) {
-      avgX += j;
-      avgY += Number.isFinite(y[j]) ? y[j] : 0;
+    for (let k = avgRangeStart; k < avgRangeEnd; k++) {
+      const idx = validIndices[k];
+      avgX += idx;
+      avgY += y[idx];
     }
     avgX /= avgRangeLength;
     avgY /= avgRangeLength;
 
     const rangeOffs = Math.floor(i * every) + 1;
-    const rangeTo = Math.min(Math.floor((i + 1) * every) + 1, n - 1);
+    const rangeTo = Math.min(Math.floor((i + 1) * every) + 1, m - 1);
 
-    const pointAX = a;
-    const pointAY = Number.isFinite(y[a]) ? y[a] : 0;
+    const pointAX = validIndices[aPos];
+    const pointAY = y[pointAX];
 
     let maxArea = -1;
-    let maxAreaPoint = rangeOffs;
+    let maxAreaPos = rangeOffs;
 
-    for (let j = rangeOffs; j < rangeTo; j++) {
-      const yj = Number.isFinite(y[j]) ? y[j] : 0;
+    for (let k = rangeOffs; k < rangeTo; k++) {
+      const idx = validIndices[k];
       const area =
-        Math.abs((pointAX - avgX) * (yj - pointAY) - (pointAX - j) * (avgY - pointAY)) * 0.5;
+        Math.abs((pointAX - avgX) * (y[idx] - pointAY) - (pointAX - idx) * (avgY - pointAY)) * 0.5;
       if (area > maxArea) {
         maxArea = area;
-        maxAreaPoint = j;
+        maxAreaPos = k;
       }
     }
 
-    sampled.push(maxAreaPoint);
-    a = maxAreaPoint;
+    sampled.push(validIndices[maxAreaPos]);
+    aPos = maxAreaPos;
   }
 
-  sampled.push(n - 1);
+  sampled.push(validIndices[m - 1]);
   return sampled;
 }

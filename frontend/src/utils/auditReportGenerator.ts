@@ -26,14 +26,21 @@ import type {
   TagSpec,
 } from '../types';
 
+export interface AuditChartSnapshot {
+  title: string;
+  dataUrl: string;
+}
+
 export interface AuditReportConfig {
   reportTitle: string;
   clientPlantName: string;
   unitArea: string;
   preparedBy: string;
   revision: string;
+  softwareVersion?: string;
   logoDataUrl?: string | null;
   pidImageDataUrl?: string | null;
+  chartSnapshots?: AuditChartSnapshot[];
   includeSections: {
     executiveSummary: boolean;
     flowsheetRegistry: boolean;
@@ -43,6 +50,117 @@ export interface AuditReportConfig {
     doeRsm: boolean;
     methodology: boolean;
   };
+}
+
+const DEFAULT_SOFTWARE_VERSION = 'ProcSense Desktop v0.2.0';
+
+type PlsExtended = PLSResult & {
+  dmodx_values?: number[];
+  dmodx_limit?: number;
+};
+
+type SpcExtended = SPCResult & {
+  acf1?: number;
+  autocorrelation_warning?: string | null;
+};
+
+type RsmExtended = RSMResult & {
+  aliasing_note?: string;
+};
+
+/**
+ * Pure-JS synchronous SHA-256 (FIPS 180-4) for browser + Node air-gapped provenance hashing.
+ */
+function sha256Hex(message: string): string {
+  const bytes = new TextEncoder().encode(message);
+  const K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, '0')).join('');
+}
+
+export function computeReportFingerprint(config: AuditReportConfig, data: AuditReportData): string {
+  const payload = JSON.stringify({
+    v: config.softwareVersion || DEFAULT_SOFTWARE_VERSION,
+    ts: data.generatedAtIso,
+    title: config.reportTitle,
+    plant: config.clientPlantName,
+    unit: config.unitArea,
+    by: config.preparedBy,
+    rev: config.revision,
+    ds: data.dataset
+      ? { id: data.dataset.dataset_id, file: data.dataset.filename, rows: data.dataset.rows, cols: data.dataset.cols }
+      : null,
+    pca: data.pcaResult ? { n: data.pcaResult.n_components, t2: data.pcaResult.t2_limit, spe: data.pcaResult.spe_limit } : null,
+    pls: data.plsResult ? { col: data.plsResult.target_column, a: data.plsResult.n_components, q2: data.plsResult.q2_val } : null,
+    sup: data.supervisedResult ? { t: data.supervisedResult.model_type, acc: data.supervisedResult.accuracy } : null,
+    spc: data.spcResult ? { col: data.spcResult.column, type: data.spcResult.chart_type, ooc: data.spcResult.ooc_count } : null,
+    cap: data.capabilityResult ? { col: data.capabilityResult.column, cpk: data.capabilityResult.cpk } : null,
+    rsm: data.rsmResult ? { resp: data.rsmResult.response_name, r2: data.rsmResult.r_squared } : null,
+    mrsm: data.multiRsmResult ? { D: data.multiRsmResult.composite_desirability, feas: data.multiRsmResult.feasible } : null,
+  });
+  return sha256Hex(payload);
+}
+
+function computeDmodxExtrapolationRate(pls: PlsExtended): number | null {
+  if (!Array.isArray(pls.dmodx_values) || pls.dmodx_values.length === 0 || !Number.isFinite(pls.dmodx_limit)) {
+    return null;
+  }
+  const lim = pls.dmodx_limit!;
+  const valIndices: number[] = [];
+  for (let i = 0; i < pls.dmodx_values.length; i++) {
+    if (!pls.is_val || pls.is_val[i]) valIndices.push(i);
+  }
+  const indices = valIndices.length > 0 ? valIndices : pls.dmodx_values.map((_, i) => i);
+  const exceed = indices.filter((i) => pls.dmodx_values![i] > lim).length;
+  return exceed / indices.length;
 }
 
 export interface AuditReportData {
@@ -312,8 +430,9 @@ export function buildAuditReportHtml(
     }
 
     if (data.plsResult) {
-      const pls = data.plsResult;
+      const pls = data.plsResult as PlsExtended;
       const topVip = pls.vip_scores.slice(0, 6);
+      const dmodxRate = computeDmodxExtrapolationRate(pls);
       blocks.push(`
         <h3>4.1b NIPALS PLS1 Soft Sensor (${escapeHtml(pls.target_column)})</h3>
         <p class="summary-line">
@@ -322,6 +441,7 @@ export function buildAuditReportHtml(
           Q² (Val, n=${pls.n_val}): <strong>${fmtPct(pls.q2_val)}</strong> ·
           RMSEC / RMSEP: <strong>${fmtNum(pls.rmsec, 4)} / ${fmtNum(pls.rmsep, 4)}</strong> ·
           Domain Extrapolation (T² &gt; ${fmtNum(pls.t2_limit, 1)}): <strong>${fmtPct(pls.extrapolation_rate_val)}</strong>
+          ${dmodxRate !== null ? ` · DModX Extrapolation (&gt; ${fmtNum(pls.dmodx_limit, 2)}): <strong>${fmtPct(dmodxRate)}</strong>` : ''}
         </p>
         <p class="muted">Model: <code>${escapeHtml(pls.equation_summary)}</code></p>
         <p class="muted">Top VIP Drivers: ${topVip
@@ -436,7 +556,7 @@ export function buildAuditReportHtml(
     const blocks: string[] = [];
 
     if (data.spcResult) {
-      const spc = data.spcResult;
+      const spc = data.spcResult as SpcExtended;
       blocks.push(`
         <h3>5.1 Statistical Process Control (${escapeHtml(spc.chart_type.toUpperCase())} — ${escapeHtml(spc.column)})</h3>
         <p class="summary-line">
@@ -445,7 +565,9 @@ export function buildAuditReportHtml(
           σ_within: <strong>${fmtNum(spc.sigma_within, 4)}</strong> ·
           σ_overall: <strong>${fmtNum(spc.sigma_overall, 4)}</strong> ·
           Out-of-Control: <strong>${spc.ooc_count} (${fmtPct(spc.ooc_rate)})</strong>
+          ${spc.acf1 !== undefined && Number.isFinite(spc.acf1) ? ` · Lag-1 ACF (r₁): <strong>${fmtNum(spc.acf1, 3)}</strong>` : ''}
         </p>
+        ${spc.autocorrelation_warning ? `<p class="warn-box"><strong>Autocorrelation Warning:</strong> ${escapeHtml(spc.autocorrelation_warning)}</p>` : ''}
       `);
     }
 
@@ -563,7 +685,7 @@ export function buildAuditReportHtml(
         </table>
       `);
     } else if (data.rsmResult) {
-      const rsm = data.rsmResult;
+      const rsm = data.rsmResult as RsmExtended;
       blocks.push(`
         <h3>6.1 Single-Response RSM Model (${escapeHtml(rsm.response_name)} — ${escapeHtml(data.doeDesignType)})</h3>
         <p class="summary-line">
@@ -573,6 +695,7 @@ export function buildAuditReportHtml(
           PRESS Pred R²: <strong>${fmtNum(rsm.pred_r_squared, 4)}</strong> ·
           Lack-of-Fit p: <strong>${rsm.lack_of_fit_p !== null ? fmtNum(rsm.lack_of_fit_p, 4) : 'N/A'}</strong>
         </p>
+        ${rsm.aliasing_note ? `<p class="warn-box"><strong>Design Aliasing &amp; Resolution Note:</strong> ${escapeHtml(rsm.aliasing_note)}</p>` : ''}
         <p class="summary-line">
           Optimal Predicted ${escapeHtml(rsm.response_name)}: <strong>${fmtNum(rsm.optimization.predicted_response, 3)}</strong>
           (95% CI [${fmtNum(rsm.optimization.ci_low_95, 3)}, ${fmtNum(rsm.optimization.ci_high_95, 3)}], D=${fmtNum(rsm.optimization.desirability, 3)})
@@ -585,6 +708,31 @@ export function buildAuditReportHtml(
       <section class="report-section">
         <h2>6. Design of Experiments (DOE) &amp; Response Surface Optimization</h2>
         ${blocks.join('')}
+      </section>
+    `);
+  }
+
+  // Optional Embedded Diagnostic Chart Snapshots
+  const safeChartSnapshots = (config.chartSnapshots ?? [])
+    .map((snap) => ({
+      title: snap.title,
+      safeUrl: sanitizeRasterDataUrl(snap.dataUrl),
+    }))
+    .filter((snap): snap is { title: string; safeUrl: string } => Boolean(snap.safeUrl));
+
+  if (safeChartSnapshots.length > 0) {
+    sections.push(`
+      <section class="report-section">
+        <h2>Diagnostic Chart Snapshots</h2>
+        ${safeChartSnapshots
+          .map(
+            (snap) => `
+          <div class="pid-frame">
+            <div class="kpi-label" style="margin-bottom:6px;">${escapeHtml(snap.title)}</div>
+            <img src="${snap.safeUrl}" alt="${escapeHtml(snap.title)}" />
+          </div>`
+          )
+          .join('')}
       </section>
     `);
   }
@@ -602,6 +750,50 @@ export function buildAuditReportHtml(
       </section>
     `);
   }
+
+  // 8. Regulatory Provenance & Electronic Sign-Off Block (21 CFR Part 11 / ISO 9001)
+  const softwareVersion = config.softwareVersion || DEFAULT_SOFTWARE_VERSION;
+  const fingerprint = computeReportFingerprint(config, data);
+  sections.push(`
+    <section class="report-section">
+      <h2>8. Regulatory Provenance &amp; Electronic Sign-Off</h2>
+      <div class="meta-grid" style="margin-bottom:10px;">
+        <div><strong>Software Build:</strong> <span class="mono">${escapeHtml(softwareVersion)}</span></div>
+        <div><strong>Generated (UTC ISO-8601):</strong> <span class="mono">${escapeHtml(data.generatedAtIso)}</span></div>
+        <div style="grid-column: 1 / -1;"><strong>Report Fingerprint (SHA-256):</strong> <span class="mono">${escapeHtml(fingerprint)}</span></div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Approval Role</th>
+            <th>Name</th>
+            <th>Date (UTC)</th>
+            <th>Signature / Electronic Approval</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Prepared By</strong></td>
+            <td>${escapeHtml(config.preparedBy || '____________________________')}</td>
+            <td class="mono">${escapeHtml(data.generatedAtIso.slice(0, 10))}</td>
+            <td>____________________________</td>
+          </tr>
+          <tr>
+            <td><strong>Process Reviewer</strong></td>
+            <td>____________________________</td>
+            <td>________________</td>
+            <td>____________________________</td>
+          </tr>
+          <tr>
+            <td><strong>QA Approval</strong></td>
+            <td>____________________________</td>
+            <td>________________</td>
+            <td>____________________________</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+  `);
 
   const generatedDisplay = data.generatedAtIso.replace('T', ' ').slice(0, 19) + ' UTC';
 
@@ -817,45 +1009,61 @@ export async function exportAuditReportPdf(
   const addTable = (headers: string[], rows: string[][], colWidths?: number[]) => {
     const nCols = headers.length;
     const widths = colWidths ?? headers.map(() => maxW / nCols);
-    const rowH = 5.8;
+    const lineH = 3.5;
+
+    const wrapCells = (cells: string[], fontSize: number, bold: boolean): string[][] => {
+      doc.setFont('helvetica', bold ? 'bold' : 'normal');
+      doc.setFontSize(fontSize);
+      return cells.map((cell, i) => {
+        const text = String(cell ?? '—');
+        const cellW = Math.max(8, widths[i] - 3);
+        return doc.splitTextToSize(text, cellW) as string[];
+      });
+    };
 
     const drawHeader = () => {
-      ensureSpace(rowH + 4);
+      const wrapped = wrapCells(headers, 7.5, true);
+      const maxLines = Math.max(1, ...wrapped.map((lines) => lines.length));
+      const headerH = maxLines * lineH + 2.4;
+      ensureSpace(headerH + 4);
       doc.setFillColor(241, 245, 249);
-      doc.rect(margin, y - 4, maxW, rowH, 'F');
+      doc.rect(margin, y - 3.6, maxW, headerH, 'F');
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(7.5);
       doc.setTextColor(15, 23, 42);
       let x = margin + 1.5;
       for (let i = 0; i < nCols; i++) {
-        doc.text(headers[i].slice(0, 24), x, y);
+        wrapped[i].forEach((ln, li) => {
+          doc.text(ln, x, y + li * lineH);
+        });
         x += widths[i];
       }
-      y += rowH - 1;
+      y += headerH - 0.6;
     };
 
     drawHeader();
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7.5);
-    doc.setTextColor(30, 41, 59);
 
     for (const row of rows) {
+      const wrapped = wrapCells(row, 7.5, false);
+      const maxLines = Math.max(1, ...wrapped.map((lines) => lines.length));
+      const rowH = maxLines * lineH + 2.2;
       if (y + rowH > pageH - 16) {
         doc.addPage();
         y = 18;
         drawHeader();
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7.5);
-        doc.setTextColor(30, 41, 59);
       }
-      doc.setDrawColor(226, 232, 240);
-      doc.line(margin, y + 1.3, pageW - margin, y + 1.3);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(7.5);
+      doc.setTextColor(30, 41, 59);
       let x = margin + 1.5;
       for (let i = 0; i < nCols; i++) {
-        const cell = String(row[i] ?? '—');
-        doc.text(cell.slice(0, 26), x, y);
+        wrapped[i].forEach((ln, li) => {
+          doc.text(ln, x, y + li * lineH);
+        });
         x += widths[i];
       }
+      doc.setDrawColor(226, 232, 240);
+      doc.line(margin, y + rowH - 2.4, pageW - margin, y + rowH - 2.4);
       y += rowH;
     }
     y += 2;
@@ -1000,13 +1208,21 @@ export async function exportAuditReportPdf(
     );
   }
 
-  if (inc.fddDiagnostics && (data.pcaResult || data.supervisedResult || data.noiseResult)) {
+  if (inc.fddDiagnostics && (data.pcaResult || data.plsResult || data.supervisedResult || data.noiseResult)) {
     addSectionHeading('4. Fault Detection & Diagnosis (FDD)');
     if (data.pcaResult) {
       const p = data.pcaResult;
       addBodyLines(
         `PCA Model: ${p.n_components} PCs explaining ${fmtPct(p.cumulative_variance[p.cumulative_variance.length - 1])} variance. T² UCL = ${fmtNum(p.t2_limit, 3)} (${p.t2_alarms.filter(Boolean).length} alarms), SPE UCL = ${fmtNum(p.spe_limit, 3)} (${p.spe_alarms.filter(Boolean).length} alarms).`
       );
+    }
+    if (data.plsResult) {
+      const pls = data.plsResult as PlsExtended;
+      const dmodxRate = computeDmodxExtrapolationRate(pls);
+      addBodyLines(
+        `NIPALS PLS1 Soft Sensor (${pls.target_column}): ${pls.n_components} LVs · R²(Cal)=${fmtPct(pls.r2_cal)} · Q²(Val)=${fmtPct(pls.q2_val)} · RMSEC/RMSEP=${fmtNum(pls.rmsec, 4)}/${fmtNum(pls.rmsep, 4)} · T² Extrap=${fmtPct(pls.extrapolation_rate_val)}${dmodxRate !== null ? ` · DModX Extrap=${fmtPct(dmodxRate)}` : ''}.`
+      );
+      addBodyLines(`PLS Equation: ${pls.equation_summary}`, 8);
     }
     if (data.supervisedResult) {
       const s = data.supervisedResult;
@@ -1027,15 +1243,49 @@ export async function exportAuditReportPdf(
         );
       }
     }
+    if (data.noiseResult) {
+      const nr = data.noiseResult;
+      addBodyLines(`Sim-to-Real Instrument Noise Stress-Test (${nr.noise_multiplier}× σ):`, 8.5);
+      addTable(
+        ['Evaluation Regime', 'Accuracy', 'Macro F1', 'FAR', 'MDR'],
+        [
+          [
+            'Clean Model on Clean Test',
+            fmtPct(nr.clean_on_clean.accuracy),
+            fmtPct(nr.clean_on_clean.macro_f1),
+            fmtPct(nr.clean_on_clean.far),
+            fmtPct(nr.clean_on_clean.mdr),
+          ],
+          [
+            `Clean Model on Noisy Test (${nr.noise_multiplier}× σ)`,
+            fmtPct(nr.clean_on_noisy.accuracy),
+            fmtPct(nr.clean_on_noisy.macro_f1),
+            fmtPct(nr.clean_on_noisy.far),
+            fmtPct(nr.clean_on_noisy.mdr),
+          ],
+          [
+            'Noise-Augmented on Noisy Test',
+            fmtPct(nr.augmented_on_noisy.accuracy),
+            fmtPct(nr.augmented_on_noisy.macro_f1),
+            fmtPct(nr.augmented_on_noisy.far),
+            fmtPct(nr.augmented_on_noisy.mdr),
+          ],
+        ],
+        [72, 27, 27, 27, maxW - 153]
+      );
+    }
   }
 
   if (inc.spcCapability && (data.spcResult || data.capabilityResult || data.regressionResult)) {
     addSectionHeading('5. Statistical Process Control & Capability');
     if (data.spcResult) {
-      const spc = data.spcResult;
+      const spc = data.spcResult as SpcExtended;
       addBodyLines(
-        `SPC ${spc.chart_type.toUpperCase()} (${spc.column}): Mean=${fmtNum(spc.mean, 4)}, σ_within=${fmtNum(spc.sigma_within, 4)}, OOC=${spc.ooc_count}/${spc.n_points} (${fmtPct(spc.ooc_rate)}).`
+        `SPC ${spc.chart_type.toUpperCase()} (${spc.column}): Mean=${fmtNum(spc.mean, 4)}, σ_within=${fmtNum(spc.sigma_within, 4)}, OOC=${spc.ooc_count}/${spc.n_points} (${fmtPct(spc.ooc_rate)})${spc.acf1 !== undefined && Number.isFinite(spc.acf1) ? `, Lag-1 ACF=${fmtNum(spc.acf1, 3)}` : ''}.`
       );
+      if (spc.autocorrelation_warning) {
+        addBodyLines(`Autocorrelation Warning: ${spc.autocorrelation_warning}`, 8.5, [146, 64, 14]);
+      }
     }
     if (data.capabilityResult) {
       const c = data.capabilityResult;
@@ -1084,11 +1334,34 @@ export async function exportAuditReportPdf(
         ])
       );
     } else if (data.rsmResult) {
-      const r = data.rsmResult;
+      const r = data.rsmResult as RsmExtended;
       addBodyLines(
         `RSM (${r.response_name}, ${r.model_order}): R²=${fmtNum(r.r_squared, 4)}, Pred R²=${fmtNum(r.pred_r_squared, 4)}, LOF p=${r.lack_of_fit_p !== null ? fmtNum(r.lack_of_fit_p, 4) : 'N/A'}, Optimal=${fmtNum(r.optimization.predicted_response, 3)} (D=${fmtNum(r.optimization.desirability, 3)}).`
       );
+      if (r.aliasing_note) {
+        addBodyLines(`Aliasing Note: ${r.aliasing_note}`, 8.5, [146, 64, 14]);
+      }
       addBodyLines(`Coded Equation: ${r.coded_equation}`, 8);
+    }
+  }
+
+  // Optional Embedded Diagnostic Chart Snapshots in PDF
+  const pdfSnapshots = (config.chartSnapshots ?? [])
+    .map((s) => ({ title: s.title, safeUrl: sanitizeRasterDataUrl(s.dataUrl) }))
+    .filter((s): s is { title: string; safeUrl: string } => Boolean(s.safeUrl));
+
+  if (pdfSnapshots.length > 0) {
+    addSectionHeading('Diagnostic Chart Snapshots');
+    for (const snap of pdfSnapshots) {
+      ensureSpace(68);
+      addBodyLines(snap.title, 8.5, [15, 23, 42]);
+      try {
+        const fmt = snap.safeUrl.startsWith('data:image/png') ? 'PNG' : 'JPEG';
+        doc.addImage(snap.safeUrl, fmt, margin, y, maxW, 58);
+        y += 62;
+      } catch {
+        // Ignore malformed image decoding errors safely
+      }
     }
   }
 
@@ -1100,6 +1373,26 @@ export async function exportAuditReportPdf(
       [71, 85, 105]
     );
   }
+
+  // 8. Regulatory Provenance & Electronic Sign-Off Block
+  addSectionHeading('8. Regulatory Provenance & Electronic Sign-Off');
+  const pdfSoftwareVersion = config.softwareVersion || DEFAULT_SOFTWARE_VERSION;
+  const pdfFingerprint = computeReportFingerprint(config, data);
+  addBodyLines(
+    `Software Build: ${pdfSoftwareVersion}   |   Generated (UTC ISO-8601): ${data.generatedAtIso}`,
+    8,
+    [51, 65, 85]
+  );
+  addBodyLines(`Report Fingerprint (SHA-256): ${pdfFingerprint}`, 7.5, [51, 65, 85]);
+  addTable(
+    ['Approval Role', 'Name', 'Date (UTC)', 'Signature / Electronic Approval'],
+    [
+      ['Prepared By', config.preparedBy || '________________', data.generatedAtIso.slice(0, 10), '______________________'],
+      ['Process Reviewer', '________________', '____________', '______________________'],
+      ['QA Approval', '________________', '____________', '______________________'],
+    ],
+    [36, 48, 30, maxW - 114]
+  );
 
   // Page numbering footer ("Page X of Y")
   const totalPages = doc.getNumberOfPages();

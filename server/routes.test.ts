@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
+import * as XLSX from 'xlsx';
 import { createApiApp } from '../server.ts';
 
 async function startTestServer(): Promise<{ baseUrl: string; close: () => Promise<void> }> {
-  const app = createApiApp({ disableRateLimit: true });
+  const app = createApiApp({ disableRateLimit: true, dataDir: ':memory:' });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
   const addr = server.address();
@@ -97,6 +98,10 @@ test('HTTP API enforces authentication, multi-tenant isolation, validation, zip-
     });
     assert.equal(deleteByB.status, 404);
 
+    // Unauthenticated export must return 401
+    const unauthExport = await fetch(`${srv.baseUrl}/api/data/${uploadedA.dataset_id}/export?format=xlsx`);
+    assert.equal(unauthExport.status, 401);
+
     // Tenant A CSV export must neutralize spreadsheet formula cells
     const exportA = await fetch(`${srv.baseUrl}/api/data/${uploadedA.dataset_id}/export`, {
       headers: { Authorization: `Bearer ${tokenA}` },
@@ -105,6 +110,29 @@ test('HTTP API enforces authentication, multi-tenant isolation, validation, zip-
     const exportText = await exportA.text();
     assert.ok(exportText.includes("'=CMD"), `Expected formula neutralization in CSV export, got:\n${exportText}`);
     assert.ok(exportText.includes("'+SUM"), `Expected + formula neutralization in CSV export, got:\n${exportText}`);
+
+    // Tenant A XLSX export must return a valid Excel workbook with formula neutralization
+    const exportXlsx = await fetch(
+      `${srv.baseUrl}/api/data/${uploadedA.dataset_id}/export?format=xlsx`,
+      { headers: { Authorization: `Bearer ${tokenA}` } }
+    );
+    assert.equal(exportXlsx.status, 200);
+    assert.ok(
+      exportXlsx.headers
+        .get('content-type')
+        ?.includes('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    );
+    const xlsxBuf = Buffer.from(await exportXlsx.arrayBuffer());
+    assert.equal(xlsxBuf[0], 0x50);
+    assert.equal(xlsxBuf[1], 0x4b);
+    const wb = XLSX.read(xlsxBuf, { type: 'buffer' });
+    assert.ok(wb.SheetNames.includes('Dataset'));
+    const sheetRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets.Dataset);
+    assert.equal(sheetRows.length, 2);
+    assert.equal(sheetRows[0].tag, 'TT-101');
+    assert.equal(sheetRows[0].val, 320);
+    assert.ok(String(sheetRows[0].note).startsWith("'=CMD"));
+    assert.ok(String(sheetRows[1].note).startsWith("'+SUM"));
 
     // Tenant A can list and delete its own dataset
     const listA = await fetch(`${srv.baseUrl}/api/data`, { headers: headersA });
@@ -252,6 +280,79 @@ test('HTTP API enforces authentication, multi-tenant isolation, validation, zip-
     assert.ok(svmBody.model_description.includes('RBF Kernel'));
     assert.equal(svmBody.effective_split_mode, 'global_chronological');
     assert.ok(svmBody.accuracy > 0.75);
+
+    // 7. Server-side windowing (pagination, sorting, search) on GET /api/data/:id/window
+    const winRes = await fetch(
+      `${srv.baseUrl}/api/data/${sample.dataset_id}/window?offset=5&limit=10&sortBy=TT-101&sortDir=desc`,
+      { headers: { Authorization: `Bearer ${tokenA}` } }
+    );
+    assert.equal(winRes.status, 200);
+    const winBody = (await winRes.json()) as {
+      total_rows: number;
+      filtered_rows: number;
+      offset: number;
+      limit: number;
+      rows: Array<Record<string, unknown>>;
+    };
+    assert.equal(winBody.total_rows, 1500);
+    assert.equal(winBody.filtered_rows, 1500);
+    assert.equal(winBody.offset, 5);
+    assert.equal(winBody.limit, 10);
+    assert.equal(winBody.rows.length, 10);
+    for (let i = 1; i < winBody.rows.length; i++) {
+      assert.ok(
+        Number(winBody.rows[i - 1]['TT-101']) >= Number(winBody.rows[i]['TT-101']),
+        'Expected descending sort on TT-101'
+      );
+    }
+
+    const searchWinRes = await fetch(
+      `${srv.baseUrl}/api/data/${sample.dataset_id}/window?offset=0&limit=50&search=Normal`,
+      { headers: { Authorization: `Bearer ${tokenA}` } }
+    );
+    assert.equal(searchWinRes.status, 200);
+    const searchWinBody = (await searchWinRes.json()) as {
+      total_rows: number;
+      filtered_rows: number;
+      rows: Array<Record<string, unknown>>;
+    };
+    assert.equal(searchWinBody.total_rows, 1500);
+    assert.ok(searchWinBody.filtered_rows > 0 && searchWinBody.filtered_rows < 1500);
+    assert.ok(searchWinBody.rows.every((r) => String(r.fault_label).includes('Normal')));
+
+    // 8. M4 downsampling preserves extreme min/max spikes on POST /api/data/:id/downsample
+    const spikeLines = ['t,sensor_a'];
+    for (let i = 0; i < 1000; i++) {
+      let val = 50 + Math.sin(i / 20);
+      if (i === 333) val = 999.5; // extreme high alarm spike
+      if (i === 777) val = -250.25; // extreme low alarm dip
+      spikeLines.push(`${i},${val.toFixed(4)}`);
+    }
+    const spikeForm = new FormData();
+    spikeForm.append('file', new Blob([spikeLines.join('\n')], { type: 'text/csv' }), 'spikes.csv');
+    const spikeUp = await fetch(`${srv.baseUrl}/api/data/upload`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}` },
+      body: spikeForm,
+    });
+    assert.equal(spikeUp.status, 200);
+    const spikeDs = (await spikeUp.json()) as { dataset_id: string };
+
+    const dsRes = await fetch(`${srv.baseUrl}/api/data/${spikeDs.dataset_id}/downsample`, {
+      method: 'POST',
+      headers: headersA,
+      body: JSON.stringify({ columns: ['sensor_a'], target_points: 100 }),
+    });
+    assert.equal(dsRes.status, 200);
+    const dsBody = (await dsRes.json()) as {
+      original_rows: number;
+      series: Record<string, { indices: number[]; values: Array<number | null> }>;
+    };
+    assert.equal(dsBody.original_rows, 1000);
+    const sA = dsBody.series.sensor_a;
+    assert.ok(sA.indices.length <= 100 && sA.indices.length >= 20);
+    assert.ok(sA.values.includes(999.5), 'M4 downsampling must preserve extreme high spike (999.5)');
+    assert.ok(sA.values.includes(-250.25), 'M4 downsampling must preserve extreme low spike (-250.25)');
   } finally {
     await srv.close();
   }

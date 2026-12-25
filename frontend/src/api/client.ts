@@ -11,6 +11,7 @@ import type {
   OptimizationGoal,
   PCAContribution,
   PCAResult,
+  PLSResult,
   RegressionResult,
   RSMModelOrder,
   RSMResult,
@@ -19,19 +20,187 @@ import type {
   SupervisedFDDResult,
 } from '../types';
 
-const API_BASE = '/api';
+const SESSION_STORAGE_KEY = 'procsense-session-token';
 
-// In-memory session token only (never written to localStorage/sessionStorage)
+export interface DatasetWindowResponse {
+  dataset_id: string;
+  total_rows: number;
+  filtered_rows: number;
+  offset: number;
+  limit: number;
+  rows: Record<string, unknown>[];
+}
+
+export interface DownsampleDatasetResponse {
+  dataset_id: string;
+  total_rows: number;
+  target_points: number;
+  series: Record<string, { indices: number[]; values: number[]; timestamps: (string | number)[] }>;
+}
+
+export type PLSResultWithDiagnostics = PLSResult & {
+  spe_values?: number[];
+  spe_limit?: number;
+  dmodx_values?: number[];
+  dmodx_limit?: number;
+  cv_q2?: number;
+  rmsecv?: number;
+};
+
+export type SPCResultWithAcf = SPCResult & {
+  acf1?: number;
+  autocorrelation_warning?: string | null;
+};
+
+export type CapabilityResultWithAcf = CapabilityResult & {
+  acf1?: number;
+  autocorrelation_warning?: string | null;
+};
+
+export interface SavedModelMetadata {
+  id: string;
+  name: string;
+  description?: string;
+  modelType: 'pca' | 'pls';
+  featureCols: string[];
+  targetCol?: string | null;
+  nComponents: number;
+  lagOrder?: number;
+  createdAt: string;
+  updatedAt: string;
+  sha256: string;
+  sourceDatasetId?: string | null;
+  sourceFilename?: string | null;
+}
+
+export interface SavedModelListResponse {
+  models: SavedModelMetadata[];
+  storage_backend?: 'filesystem' | 'memory';
+}
+
+export interface SaveModelPayload {
+  id?: string;
+  name: string;
+  description?: string;
+  pca_model_id?: string;
+  modelType?: 'pca' | 'pls';
+  [key: string]: unknown;
+}
+
+export interface ScoreSavedModelResponse {
+  model_id: string;
+  model_name?: string;
+  model_type: 'pca' | 'pls';
+  dataset_id?: string;
+  n_rows: number;
+  feature_columns: string[];
+  lag_order?: number;
+  target_column?: string;
+  t2_limit: number;
+  spe_limit: number;
+  dmodx_limit?: number;
+  t2_values: number[];
+  spe_values: number[];
+  t2_alarm?: boolean[];
+  spe_alarm?: boolean[];
+  alarm_rate?: number;
+  top_rbc_sensors?: string[];
+  y_pred?: number[];
+  dmodx_values?: number[];
+  extrapolation_flags?: boolean[];
+  extrapolation_rate?: number;
+  r2?: number | null;
+  rmse?: number | null;
+  timestamps?: (string | number)[];
+  missing_cell_count?: number;
+}
+
+let cachedApiBase: string | null = null;
+let pendingApiBasePromise: Promise<string> | null = null;
+
+async function getApiBase(): Promise<string> {
+  if (cachedApiBase !== null) return cachedApiBase;
+  if (typeof window !== 'undefined' && window.procsenseDesktop?.isDesktop) {
+    if (!pendingApiBasePromise) {
+      pendingApiBasePromise = window.procsenseDesktop
+        .getInfo()
+        .then((info) => {
+          const raw = (info.apiBaseUrl || '').replace(/\/+$/, '');
+          cachedApiBase = !raw ? '/api' : raw.endsWith('/api') ? raw : `${raw}/api`;
+          return cachedApiBase;
+        })
+        .catch(() => {
+          cachedApiBase = '/api';
+          return cachedApiBase;
+        })
+        .finally(() => {
+          pendingApiBasePromise = null;
+        });
+    }
+    return pendingApiBasePromise;
+  }
+  cachedApiBase = '/api';
+  return cachedApiBase;
+}
+
 let sessionToken: string | null = null;
 let sessionExpiresAt = 0;
 let pendingSessionPromise: Promise<string> | null = null;
 
+function loadStoredSession(): { token: string; expiresAt: number } | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { token?: unknown; expiresAt?: unknown };
+    if (typeof parsed.token === 'string' && typeof parsed.expiresAt === 'number') {
+      return { token: parsed.token, expiresAt: parsed.expiresAt };
+    }
+  } catch {
+    // Ignore storage restrictions or malformed entries
+  }
+  return null;
+}
+
+function saveStoredSession(token: string, expiresAt: number): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ token, expiresAt }));
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
+function clearStoredSession(): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
 async function ensureSession(forceRefresh = false): Promise<string> {
+  if (!forceRefresh && !sessionToken) {
+    const stored = loadStoredSession();
+    if (stored && Date.now() < stored.expiresAt - 60_000) {
+      sessionToken = stored.token;
+      sessionExpiresAt = stored.expiresAt;
+    }
+  }
   if (!forceRefresh && sessionToken && Date.now() < sessionExpiresAt - 60_000) {
     return sessionToken;
   }
+  if (forceRefresh) {
+    sessionToken = null;
+    sessionExpiresAt = 0;
+    clearStoredSession();
+  }
   if (!pendingSessionPromise) {
-    pendingSessionPromise = fetch(`${API_BASE}/session`, { method: 'POST' })
+    pendingSessionPromise = getApiBase()
+      .then((apiBase) => fetch(`${apiBase}/session`, { method: 'POST' }))
       .then(async (res) => {
         if (!res.ok) {
           throw new Error(`Failed to initialize API session (HTTP ${res.status}).`);
@@ -39,6 +208,7 @@ async function ensureSession(forceRefresh = false): Promise<string> {
         const data = (await res.json()) as { token: string; expires_at: number };
         sessionToken = data.token;
         sessionExpiresAt = data.expires_at;
+        saveStoredSession(data.token, data.expires_at);
         return data.token;
       })
       .finally(() => {
@@ -67,11 +237,11 @@ async function authFetch<T>(
   init: RequestInit = {},
   retryOn401 = true
 ): Promise<T> {
-  const token = await ensureSession();
+  const [apiBase, token] = await Promise.all([getApiBase(), ensureSession()]);
   const headers = new Headers(init.headers ?? {});
   headers.set('Authorization', `Bearer ${token}`);
 
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${apiBase}${path}`, {
     ...init,
     headers,
   });
@@ -85,7 +255,8 @@ async function authFetch<T>(
 
 export const api = {
   async health(signal?: AbortSignal): Promise<{ status: string; service: string }> {
-    const res = await fetch(`${API_BASE}/health`, { signal });
+    const apiBase = await getApiBase();
+    const res = await fetch(`${apiBase}/health`, { signal });
     return handleResponse(res);
   },
 
@@ -131,6 +302,47 @@ export const api = {
     );
   },
 
+  async getDatasetWindow(
+    datasetId: string,
+    params: {
+      offset?: number;
+      limit?: number;
+      sortBy?: string;
+      sortDir?: 'asc' | 'desc';
+      search?: string;
+    } = {},
+    signal?: AbortSignal
+  ): Promise<DatasetWindowResponse> {
+    const qs = new URLSearchParams();
+    if (params.offset !== undefined) qs.set('offset', String(params.offset));
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params.sortBy) qs.set('sortBy', params.sortBy);
+    if (params.sortDir) qs.set('sortDir', params.sortDir);
+    if (params.search !== undefined && params.search !== '') qs.set('search', params.search);
+    const query = qs.toString();
+    return authFetch<DatasetWindowResponse>(
+      `/data/${encodeURIComponent(datasetId)}/window${query ? `?${query}` : ''}`,
+      { signal }
+    );
+  },
+
+  async downsampleDataset(
+    datasetId: string,
+    columns: string[],
+    targetPoints = 2000,
+    signal?: AbortSignal
+  ): Promise<DownsampleDatasetResponse> {
+    return authFetch<DownsampleDatasetResponse>(
+      `/data/${encodeURIComponent(datasetId)}/downsample`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ columns, target_points: targetPoints }),
+        signal,
+      }
+    );
+  },
+
   async cleanDataset(
     datasetId: string,
     strategy: 'drop' | 'ffill' | 'mean' | 'median',
@@ -145,6 +357,39 @@ export const api = {
     });
   },
 
+  async exportDatasetBlob(
+    datasetId: string,
+    format: 'csv' | 'xlsx' = 'csv',
+    signal?: AbortSignal
+  ): Promise<Blob> {
+    const fetchBlob = async (retryOn401: boolean): Promise<Blob> => {
+      const [apiBase, token] = await Promise.all([getApiBase(), ensureSession()]);
+      const res = await fetch(
+        `${apiBase}/data/${encodeURIComponent(datasetId)}/export?format=${encodeURIComponent(format)}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+          signal,
+        }
+      );
+      if (res.status === 401 && retryOn401) {
+        await ensureSession(true);
+        return fetchBlob(false);
+      }
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const err = await res.json();
+          detail = err.detail || detail;
+        } catch {
+          // ignore
+        }
+        throw new Error(detail);
+      }
+      return res.blob();
+    };
+    return fetchBlob(true);
+  },
+
   async runPCA(
     payload: {
       dataset_id: string;
@@ -157,6 +402,7 @@ export const api = {
       baseline_start_row?: number | null;
       baseline_end_row?: number | null;
       lag_order?: number;
+      alarm_persistence_steps?: number;
     },
     signal?: AbortSignal
   ): Promise<PCAResult> {
@@ -182,8 +428,8 @@ export const api = {
       baseline_end_row?: number | null;
     },
     signal?: AbortSignal
-  ): Promise<import('../types').PLSResult> {
-    return authFetch<import('../types').PLSResult>('/fdd/pls', {
+  ): Promise<PLSResultWithDiagnostics> {
+    return authFetch<PLSResultWithDiagnostics>('/fdd/pls', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -269,6 +515,8 @@ export const api = {
       ewma_L?: number;
       cusum_k?: number;
       cusum_h?: number;
+      cusum_reset_after_signal?: boolean;
+      cusum_fir?: boolean;
       label_column?: string;
       normal_label?: string;
       use_normal_baseline?: boolean;
@@ -276,8 +524,8 @@ export const api = {
       baseline_end_row?: number | null;
     },
     signal?: AbortSignal
-  ): Promise<SPCResult> {
-    return authFetch<SPCResult>('/stats/spc', {
+  ): Promise<SPCResultWithAcf> {
+    return authFetch<SPCResultWithAcf>('/stats/spc', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -297,8 +545,8 @@ export const api = {
       normal_only?: boolean;
     },
     signal?: AbortSignal
-  ): Promise<CapabilityResult> {
-    return authFetch<CapabilityResult>('/stats/capability', {
+  ): Promise<CapabilityResultWithAcf> {
+    return authFetch<CapabilityResultWithAcf>('/stats/capability', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -442,9 +690,9 @@ export const api = {
   },
 
   async exportProjectBlob(projectId: string, gzip = false): Promise<Blob> {
-    const token = await ensureSession();
+    const [apiBase, token] = await Promise.all([getApiBase(), ensureSession()]);
     const res = await fetch(
-      `${API_BASE}/projects/${encodeURIComponent(projectId)}/export${gzip ? '?gzip=1' : ''}`,
+      `${apiBase}/projects/${encodeURIComponent(projectId)}/export${gzip ? '?gzip=1' : ''}`,
       {
         headers: { Authorization: `Bearer ${token}` },
       }
@@ -482,5 +730,47 @@ export const api = {
       method: 'DELETE',
       signal,
     });
+  },
+
+  async listSavedModels(signal?: AbortSignal): Promise<SavedModelListResponse> {
+    return authFetch<SavedModelListResponse>('/fdd/models', { signal });
+  },
+
+  async saveModel(
+    payload: SaveModelPayload,
+    signal?: AbortSignal
+  ): Promise<{ model: SavedModelMetadata; storage_backend?: string }> {
+    return authFetch('/fdd/models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async deleteSavedModel(
+    modelId: string,
+    signal?: AbortSignal
+  ): Promise<{ deleted: boolean; id: string }> {
+    return authFetch(`/fdd/models/${encodeURIComponent(modelId)}`, {
+      method: 'DELETE',
+      signal,
+    });
+  },
+
+  async scoreSavedModel(
+    modelId: string,
+    datasetId: string,
+    signal?: AbortSignal
+  ): Promise<ScoreSavedModelResponse> {
+    return authFetch<ScoreSavedModelResponse>(
+      `/fdd/models/${encodeURIComponent(modelId)}/score`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dataset_id: datasetId }),
+        signal,
+      }
+    );
   },
 };

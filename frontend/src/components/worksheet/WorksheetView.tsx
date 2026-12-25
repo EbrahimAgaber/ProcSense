@@ -2,10 +2,9 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   flexRender,
   getCoreRowModel,
-  getPaginationRowModel,
-  getSortedRowModel,
   useReactTable,
   type ColumnDef,
+  type PaginationState,
   type SortingState,
 } from '@tanstack/react-table';
 import {
@@ -37,9 +36,16 @@ export const WorksheetView: React.FC = () => {
   const autoMapColumns = useWorkbenchStore((s) => s.autoMapColumns);
 
   const [loading, setLoading] = useState(false);
+  const [windowLoading, setWindowLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sorting, setSorting] = useState<SortingState>([]);
+  const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: 50 });
   const [columnFilter, setColumnFilter] = useState('');
+  const [rowSearch, setRowSearch] = useState('');
+  const [debouncedRowSearch, setDebouncedRowSearch] = useState('');
+  const [windowRows, setWindowRows] = useState<Record<string, unknown>[]>([]);
+  const [windowTotalRows, setWindowTotalRows] = useState(0);
+  const [windowFilteredRows, setWindowFilteredRows] = useState(0);
   const [cleanStrategy, setCleanStrategy] = useState<'ffill' | 'mean' | 'median' | 'drop'>('ffill');
   const [showMapper, setShowMapper] = useState(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -47,7 +53,63 @@ export const WorksheetView: React.FC = () => {
   useEffect(() => {
     setSorting([]);
     setColumnFilter('');
+    setRowSearch('');
+    setDebouncedRowSearch('');
+    setPagination((prev) => ({ ...prev, pageIndex: 0 }));
   }, [dataset?.dataset_id]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedRowSearch(rowSearch.trim());
+      setPagination((prev) => (prev.pageIndex === 0 ? prev : { ...prev, pageIndex: 0 }));
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [rowSearch]);
+
+  useEffect(() => {
+    if (!dataset) {
+      setWindowRows([]);
+      setWindowTotalRows(0);
+      setWindowFilteredRows(0);
+      return;
+    }
+    const controller = new AbortController();
+    setWindowLoading(true);
+    const activeSort = sorting[0];
+    api
+      .getDatasetWindow(
+        dataset.dataset_id,
+        {
+          offset: pagination.pageIndex * pagination.pageSize,
+          limit: pagination.pageSize,
+          sortBy: activeSort?.id,
+          sortDir: activeSort ? (activeSort.desc ? 'desc' : 'asc') : undefined,
+          search: debouncedRowSearch || undefined,
+        },
+        controller.signal
+      )
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setWindowRows(res.rows);
+        setWindowTotalRows(res.total_rows);
+        setWindowFilteredRows(res.filtered_rows);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : 'Failed to load table window.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setWindowLoading(false);
+      });
+    return () => controller.abort();
+  }, [
+    dataset?.dataset_id,
+    dataset?.rows,
+    pagination.pageIndex,
+    pagination.pageSize,
+    sorting,
+    debouncedRowSearch,
+  ]);
 
   const loadFullRowsAndSet = async (info: Awaited<ReturnType<typeof api.loadSampleCstr>>) => {
     const rowRes = await api.getDatasetRows(info.dataset_id, 0, Math.min(info.rows, 5000));
@@ -93,6 +155,27 @@ export const WorksheetView: React.FC = () => {
       await loadFullRowsAndSet(updated);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Cleaning failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleExport = async (format: 'csv' | 'xlsx') => {
+    if (!dataset) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const blob = await api.exportDatasetBlob(dataset.dataset_id, format);
+      const baseName =
+        dataset.filename.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.[^.]+$/, '') || 'dataset';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${baseName}.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to export ${format.toUpperCase()}.`);
     } finally {
       setLoading(false);
     }
@@ -198,15 +281,22 @@ export const WorksheetView: React.FC = () => {
     }));
   }, [filteredDatasetColumns, colToTags]);
 
+  const computedPageCount =
+    windowFilteredRows > 0 ? Math.ceil(windowFilteredRows / pagination.pageSize) : 0;
+
   const table = useReactTable({
-    data: replayRows,
+    data: windowRows,
     columns,
-    state: { sorting },
-    onSortingChange: setSorting,
+    pageCount: computedPageCount,
+    manualPagination: true,
+    manualSorting: true,
+    state: { sorting, pagination },
+    onSortingChange: (updater) => {
+      setSorting(updater);
+      setPagination((prev) => ({ ...prev, pageIndex: 0 }));
+    },
+    onPaginationChange: setPagination,
     getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
-    initialState: { pagination: { pageSize: 50 } },
   });
 
   const instrumentTags = useMemo(
@@ -219,9 +309,6 @@ export const WorksheetView: React.FC = () => {
 
   const pageCount = table.getPageCount();
   const isTruncated = Boolean(dataset && dataset.rows > replayRows.length);
-  const exportBaseUrl = dataset
-    ? `/api/data/${encodeURIComponent(dataset.dataset_id)}/export`
-    : '';
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-piw-canvas text-xs text-piw-ink">
@@ -268,6 +355,28 @@ export const WorksheetView: React.FC = () => {
                 <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-piw-inkMuted" />
                 <input
                   type="text"
+                  aria-label="Search rows"
+                  placeholder="Search rows…"
+                  value={rowSearch}
+                  onChange={(e) => setRowSearch(e.target.value)}
+                  className="w-36 rounded-md border border-piw-borderStrong bg-piw-surface py-1 pl-7 pr-6 text-[11px] text-piw-ink placeholder:text-piw-inkMuted focus:border-piw-accent focus:outline-none"
+                />
+                {rowSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setRowSearch('')}
+                    aria-label="Clear row search"
+                    className="absolute right-1.5 rounded p-0.5 text-piw-inkMuted hover:text-piw-ink"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+
+              <div className="relative flex items-center">
+                <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-piw-inkMuted" />
+                <input
+                  type="text"
                   aria-label="Filter columns"
                   placeholder="Filter columns…"
                   value={columnFilter}
@@ -286,25 +395,27 @@ export const WorksheetView: React.FC = () => {
                 )}
               </div>
 
-              <a
-                href={`${exportBaseUrl}?format=csv`}
-                download
-                className="flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 text-[11px] font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink"
+              <button
+                type="button"
+                onClick={() => handleExport('csv')}
+                disabled={loading}
+                className="flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 text-[11px] font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink disabled:opacity-50"
                 title="Export dataset as CSV"
               >
                 <Download className="h-3.5 w-3.5 text-piw-inkMuted" />
                 Export CSV
-              </a>
+              </button>
 
-              <a
-                href={`${exportBaseUrl}?format=xlsx`}
-                download
-                className="flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 text-[11px] font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink"
+              <button
+                type="button"
+                onClick={() => handleExport('xlsx')}
+                disabled={loading}
+                className="flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 text-[11px] font-medium text-piw-inkSecondary transition-colors hover:bg-piw-hover hover:text-piw-ink disabled:opacity-50"
                 title="Export dataset as Excel (.xlsx)"
               >
                 <Download className="h-3.5 w-3.5 text-piw-inkMuted" />
                 Export XLSX
-              </a>
+              </button>
 
               <div className="flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-1.5 py-0.5">
                 <select
@@ -353,11 +464,11 @@ export const WorksheetView: React.FC = () => {
       )}
 
       {isTruncated && dataset && (
-        <div className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-[11px] font-medium text-amber-900">
-          Preview capped at the first{' '}
-          <span className="font-mono font-semibold tabular-nums">{replayRows.length.toLocaleString()}</span> of{' '}
-          <span className="font-mono font-semibold tabular-nums">{dataset.rows.toLocaleString()}</span> rows.
-          Statistical, FDD, and cleaning operations still run on the full dataset on the server.
+        <div className="border-b border-blue-200 bg-blue-50 px-4 py-1.5 text-[11px] font-medium text-blue-900">
+          Server-windowed mode active: browsing, sorting, and searching all{' '}
+          <span className="font-mono font-semibold tabular-nums">{dataset.rows.toLocaleString()}</span> rows
+          on demand (Live Replay buffers the first{' '}
+          <span className="font-mono font-semibold tabular-nums">{replayRows.length.toLocaleString()}</span> rows).
         </div>
       )}
 
@@ -468,11 +579,17 @@ export const WorksheetView: React.FC = () => {
                     </tr>
                   ) : (
                     table.getRowModel().rows.map((row) => {
-                      const isActiveReplay = row.index === replayIndex;
+                      const globalRowIndex = pagination.pageIndex * pagination.pageSize + row.index;
+                      const isActiveReplay =
+                        !debouncedRowSearch && sorting.length === 0 && globalRowIndex === replayIndex;
                       return (
                         <tr
                           key={row.id}
-                          onClick={() => setReplayIndex(row.index)}
+                          onClick={() => {
+                            if (globalRowIndex < replayRows.length) {
+                              setReplayIndex(globalRowIndex);
+                            }
+                          }}
                           title="Click row to jump Live Replay to this sample"
                           className={`cursor-pointer border-b border-piw-border transition-colors ${
                             isActiveReplay
@@ -487,7 +604,7 @@ export const WorksheetView: React.FC = () => {
                                 : 'bg-piw-canvas/70 text-piw-inkMuted'
                             }`}
                           >
-                            {row.index}
+                            {globalRowIndex}
                           </td>
                           {row.getVisibleCells().map((cell) => (
                             <td
@@ -515,7 +632,11 @@ export const WorksheetView: React.FC = () => {
                   </span>{' '}
                   of{' '}
                   <span className="font-semibold text-piw-ink">{pageCount}</span> ·{' '}
-                  {replayRows.length.toLocaleString()} rows loaded
+                  {windowFilteredRows.toLocaleString()}
+                  {debouncedRowSearch && windowFilteredRows !== windowTotalRows
+                    ? ` / ${windowTotalRows.toLocaleString()}`
+                    : ''}{' '}
+                  rows{windowLoading ? ' (loading…)' : ''}
                   {columnFilter.trim() && (
                     <> · {filteredDatasetColumns.length}/{dataset.cols} cols shown</>
                   )}

@@ -9,6 +9,7 @@ import {
 } from 'express';
 import rateLimit from 'express-rate-limit';
 import multer from 'multer';
+import * as XLSX from 'xlsx';
 import {
   createSessionToken,
   requireSession,
@@ -21,8 +22,10 @@ import {
 import {
   buildUploadResponse,
   cleanTable,
+  downsampleSeriesM4,
   loadCsvFromFile,
   parseUploadedFile,
+  queryTableWindow,
   tableToCsv,
   tableToRecords,
 } from './dataService.ts';
@@ -44,6 +47,15 @@ import {
   fitPcaMonitoring,
 } from './fddService.ts';
 import { fitPlsSoftSensor } from './plsService.ts';
+import {
+  createModelRegistry,
+  saveModelPayloadSchema,
+  scoreModelRequestSchema,
+  scorePcaModel,
+  scorePlsModel,
+  type IModelRegistry,
+  type SaveModelPayload,
+} from './modelRegistry.ts';
 import { SeededRandom } from './mathStats.ts';
 import {
   runCapabilityAnalysis,
@@ -59,6 +71,7 @@ import {
   doeGenerateSchema,
   doeMultiSimulateSchema,
   doeSimulateSchema,
+  downsampleRequestSchema,
   multiResponseRsmSchema,
   noiseStressTestSchema,
   parseOrThrow,
@@ -85,6 +98,7 @@ export interface ApiRouterOptions {
   disableRateLimit?: boolean;
   dataDir?: string;
   projectStore?: IProjectStore;
+  modelRegistry?: IModelRegistry;
   trainingTimeoutMs?: number;
 }
 
@@ -97,6 +111,8 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
   });
   const projectStore: IProjectStore =
     options.projectStore ?? createProjectStore(options.dataDir ?? process.env.DATA_DIR);
+  const modelRegistry: IModelRegistry =
+    options.modelRegistry ?? createModelRegistry(options.dataDir ?? process.env.DATA_DIR);
 
   const heavyComputeLimiter = options.disableRateLimit
     ? (_req: Request, _res: Response, next: NextFunction) => next()
@@ -265,12 +281,98 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
     }
   });
 
+  router.get('/data/:datasetId/window', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const datasetId = String(req.params.datasetId);
+      const offsetRaw = Number(req.query.offset ?? 0);
+      const limitRaw = Number(req.query.limit ?? 200);
+      const sortBy = typeof req.query.sortBy === 'string' && req.query.sortBy.trim() ? req.query.sortBy.trim() : undefined;
+      const sortDirRaw = typeof req.query.sortDir === 'string' ? req.query.sortDir.trim().toLowerCase() : 'asc';
+      const sortDir: 'asc' | 'desc' = sortDirRaw === 'desc' ? 'desc' : 'asc';
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+
+      const entry = store.getDataset(datasetId, req.sessionId);
+      const result = queryTableWindow(entry.table, {
+        offset: Number.isFinite(offsetRaw) ? offsetRaw : 0,
+        limit: Number.isFinite(limitRaw) ? limitRaw : 200,
+        sortBy,
+        sortDir,
+        search,
+      });
+      res.json({
+        dataset_id: datasetId,
+        ...result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/data/:datasetId/downsample', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const datasetId = String(req.params.datasetId);
+      const body = parseOrThrow(downsampleRequestSchema, req.body);
+      const entry = store.getDataset(datasetId, req.sessionId);
+
+      const series: Record<string, { indices: number[]; values: Array<number | null> }> = {};
+      for (const col of body.columns) {
+        if (!entry.table.columns.includes(col)) {
+          throw new ValidationError(`Column '${col}' not found in dataset.`);
+        }
+        const rawVals: Array<number | null> = entry.table.rows.map((row) => {
+          const v = row[col];
+          if (typeof v === 'number' && Number.isFinite(v)) return v;
+          return null;
+        });
+        series[col] = downsampleSeriesM4(rawVals, body.target_points);
+      }
+
+      res.json({
+        dataset_id: datasetId,
+        original_rows: entry.table.rows.length,
+        target_points: body.target_points,
+        series,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.get('/data/:datasetId/export', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       const datasetId = String(req.params.datasetId);
+      const format = String(req.query.format ?? 'csv').trim().toLowerCase();
       const entry = store.getDataset(datasetId, req.sessionId);
-      const csv = tableToCsv(entry.table);
       const safeName = entry.filename.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.[^.]+$/, '') || 'dataset';
+
+      if (format === 'xlsx') {
+        const formulaPrefixes = new Set(['=', '+', '-', '@', '\t', '\r']);
+        const sanitizeExcelCell = (val: unknown): unknown => {
+          if (typeof val === 'string' && val.length > 0 && formulaPrefixes.has(val[0])) {
+            return `'${val}`;
+          }
+          return val ?? null;
+        };
+        const aoa: unknown[][] = [
+          entry.table.columns.map((c) => sanitizeExcelCell(c)),
+          ...entry.table.rows.map((row) =>
+            entry.table.columns.map((col) => sanitizeExcelCell(row[col]))
+          ),
+        ];
+        const wb = XLSX.utils.book_new();
+        const ws = XLSX.utils.aoa_to_sheet(aoa);
+        XLSX.utils.book_append_sheet(wb, ws, 'Dataset');
+        const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+        res.setHeader(
+          'Content-Type',
+          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        );
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}.xlsx"`);
+        res.send(buf);
+        return;
+      }
+
+      const csv = tableToCsv(entry.table);
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="${safeName}.csv"`);
       res.send(csv);
@@ -326,6 +428,81 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
     try {
       const body = parseOrThrow(plsRequestSchema, req.body);
       const result = fitPlsSoftSensor(body, req.sessionId);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // --- Sprint 2: Persistent Local Model Registry & Out-of-Sample Scoring ---
+  router.get('/fdd/models', async (_req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const models = await modelRegistry.listModels();
+      res.json({ models, storage_backend: modelRegistry.backendName });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/fdd/models', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      let payload: SaveModelPayload;
+      const raw = req.body as Record<string, unknown> | null;
+      if (raw && typeof raw.pca_model_id === 'string' && raw.pca_model_id.trim().length > 0 && !raw.P) {
+        const pcaEntry = store.getPcaModel(raw.pca_model_id.trim(), req.sessionId);
+        let sourceFilename: string | null = null;
+        try {
+          sourceFilename = store.getDataset(pcaEntry.datasetId, req.sessionId).filename;
+        } catch {
+          sourceFilename = null;
+        }
+        payload = parseOrThrow(saveModelPayloadSchema, {
+          id: typeof raw.id === 'string' ? raw.id : undefined,
+          name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : `PCA Model (${pcaEntry.modelId})`,
+          description: typeof raw.description === 'string' ? raw.description : '',
+          modelType: 'pca',
+          featureCols: pcaEntry.featureColumns,
+          nComponents: pcaEntry.components.length,
+          lagOrder: pcaEntry.lagOrder ?? 0,
+          mean: pcaEntry.mean,
+          std: pcaEntry.std,
+          P: pcaEntry.components,
+          eigenvalues: pcaEntry.eigenvalues,
+          t2Limit: pcaEntry.t2Limit,
+          speLimit: pcaEntry.speLimit,
+          sourceDatasetId: pcaEntry.datasetId,
+          sourceFilename,
+        });
+      } else {
+        payload = parseOrThrow(saveModelPayloadSchema, req.body);
+      }
+      const saved = await modelRegistry.saveModel(payload);
+      res.json({ model: saved, storage_backend: modelRegistry.backendName });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/fdd/models/:modelId', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const modelId = String(req.params.modelId);
+      await modelRegistry.deleteModel(modelId);
+      res.json({ deleted: true, id: modelId });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/fdd/models/:modelId/score', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const modelId = String(req.params.modelId);
+      const body = parseOrThrow(scoreModelRequestSchema, req.body);
+      const ds = store.getDataset(body.dataset_id, req.sessionId);
+      const model = await modelRegistry.getModel(modelId);
+      const result =
+        model.modelType === 'pca'
+          ? scorePcaModel(model, ds.table, ds.datasetId)
+          : scorePlsModel(model, ds.table, ds.datasetId);
       res.json(result);
     } catch (err) {
       next(err);

@@ -71,7 +71,26 @@ function prepareNumericMatrix(table: TabularDataset, columns: string[]): number[
   );
 }
 
-export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCAResponse {
+function applyOnDelayPersistence(rawAlarms: boolean[], persistenceSteps: number): boolean[] {
+  const k = Math.max(1, Math.floor(persistenceSteps));
+  if (k <= 1) return rawAlarms;
+  const out = new Array<boolean>(rawAlarms.length).fill(false);
+  let streak = 0;
+  for (let i = 0; i < rawAlarms.length; i++) {
+    if (rawAlarms[i]) {
+      streak += 1;
+      if (streak >= k) out[i] = true;
+    } else {
+      streak = 0;
+    }
+  }
+  return out;
+}
+
+export function fitPcaMonitoring(
+  req: PCARequest & { alarmPersistenceSteps?: number; alarm_persistence_steps?: number },
+  sessionId?: string
+): PCAResponse {
   const ds = store.getDataset(req.dataset_id, sessionId);
   const table = ds.table;
   const cols = req.feature_columns.filter((c) => table.columns.includes(c));
@@ -107,7 +126,7 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
     }
   }
 
-  let xTrain: number[][];
+  let trainIndices: number[];
   let baselineWarning: string | null = null;
   const hasExplicitWindow =
     (req.baseline_start_row !== null && req.baseline_start_row !== undefined) ||
@@ -124,12 +143,15 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
         `Baseline row window [${startIdx}..${endIdx}] contains only ${winLen} rows; PCA requires at least 5 baseline rows.`
       );
     }
-    xTrain = xAll.slice(startIdx, endIdx + 1);
+    trainIndices = Array.from({ length: winLen }, (_, idx) => startIdx + idx);
     if (winLen < p + 2) {
       baselineWarning = `Baseline window [${startIdx}..${endIdx}] has ${winLen} rows for ${p} features; covariance rank may be limited.`;
     }
   } else if (normalCount >= Math.max(10, p + 2)) {
-    xTrain = xAll.filter((_, i) => normalMask[i]);
+    trainIndices = [];
+    for (let i = 0; i < nTotal; i++) {
+      if (normalMask[i]) trainIndices.push(i);
+    }
   } else {
     if (req.label_column && normalLabel && normalCount === 0) {
       baselineWarning = `Normal class '${normalLabel}' not found in '${req.label_column}'. Fell back to first baseline rows.`;
@@ -138,9 +160,10 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
       Math.min(5, nTotal),
       Math.min(req.baseline_rows || Math.max(20, Math.floor(nTotal * 0.25)), nTotal)
     );
-    xTrain = xAll.slice(0, nBase);
+    trainIndices = Array.from({ length: nBase }, (_, idx) => idx);
   }
 
+  const xTrain = trainIndices.map((idx) => xAll[idx]);
   const nTr = xTrain.length;
   const mean = new Array<number>(p).fill(0);
   const std = new Array<number>(p).fill(1);
@@ -160,20 +183,9 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
     }
     const s = nTr > 1 ? Math.sqrt(sq / (nTr - 1)) : 1.0;
     if (s < 1e-9) {
+      // Strictly Phase I baseline scaling: never leak Phase II / fault variance into std[j]
       constantColumns.push(cols[j]);
-      // Use overall column std if non-zero so fault deviations on baseline-constant tags stay visible
-      let allSq = 0;
-      for (let i = 0; i < nTotal; i++) {
-        const d = xAll[i][j] - mean[j];
-        allSq += d * d;
-      }
-      const sAll = nTotal > 1 ? Math.sqrt(allSq / (nTotal - 1)) : 1.0;
-      if (sAll >= 1e-9) {
-        std[j] = sAll;
-        nonZeroVarianceCols++;
-      } else {
-        std[j] = 1.0;
-      }
+      std[j] = 1.0;
     } else {
       std[j] = s;
       nonZeroVarianceCols++;
@@ -186,12 +198,15 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
     );
   }
 
-  const xTrainScaled = xTrain.map((row) => row.map((v, j) => (v - mean[j]) / std[j]));
   const xAllScaled = xAll.map((row) => row.map((v, j) => (v - mean[j]) / std[j]));
+  const xTrainScaled = trainIndices.map((idx) => xAllScaled[idx]);
 
   // Dynamic PCA (Ku, Storer & Georgakis, 1995): time-lagged augmentation X_aug(t) = [x(t), x(t-1), ..., x(t-h)]
+  // Strictly build baseline lag vectors ONLY within contiguous baseline segments (never across episode gaps)
+  // and re-center xTrainModel before computing the sample covariance matrix.
   let xTrainModel = xTrainScaled;
   let xAllModel = xAllScaled;
+  let trainModelOrigIndices = trainIndices;
   let pModel = p;
   if (lagOrder > 0) {
     if (nTr < lagOrder + 5) {
@@ -200,23 +215,52 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
       );
     }
     pModel = p * (lagOrder + 1);
+    const trainIndexSet = new Set<number>(trainIndices);
     xTrainModel = [];
-    for (let t = lagOrder; t < nTr; t++) {
+    trainModelOrigIndices = [];
+    for (const origIdx of trainIndices) {
+      let contiguous = true;
+      for (let lag = 1; lag <= lagOrder; lag++) {
+        if (!trainIndexSet.has(origIdx - lag)) {
+          contiguous = false;
+          break;
+        }
+      }
+      if (!contiguous) continue;
       const aug = new Array<number>(pModel);
       for (let lag = 0; lag <= lagOrder; lag++) {
-        const src = xTrainScaled[t - lag];
+        const src = xAllScaled[origIdx - lag];
         const offset = lag * p;
         for (let j = 0; j < p; j++) aug[offset + j] = src[j];
       }
       xTrainModel.push(aug);
+      trainModelOrigIndices.push(origIdx);
     }
+    if (xTrainModel.length < 5) {
+      throw new ValidationError(
+        `Dynamic PCA with lag order h=${lagOrder} found only ${xTrainModel.length} contiguous baseline rows (need >= 5).`
+      );
+    }
+
+    // Re-center augmented baseline matrix and apply the exact same offset to xAllModel
+    const modelMean = new Array<number>(pModel).fill(0);
+    for (let i = 0; i < xTrainModel.length; i++) {
+      const row = xTrainModel[i];
+      for (let j = 0; j < pModel; j++) modelMean[j] += row[j];
+    }
+    for (let j = 0; j < pModel; j++) modelMean[j] /= xTrainModel.length;
+    for (let i = 0; i < xTrainModel.length; i++) {
+      const row = xTrainModel[i];
+      for (let j = 0; j < pModel; j++) row[j] -= modelMean[j];
+    }
+
     xAllModel = new Array<number[]>(nTotal);
     for (let t = 0; t < nTotal; t++) {
       const aug = new Array<number>(pModel);
       for (let lag = 0; lag <= lagOrder; lag++) {
         const src = xAllScaled[Math.max(0, t - lag)];
         const offset = lag * p;
-        for (let j = 0; j < p; j++) aug[offset + j] = src[j];
+        for (let j = 0; j < p; j++) aug[offset + j] = src[j] - modelMean[offset + j];
       }
       xAllModel[t] = aug;
     }
@@ -307,7 +351,7 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
     const fCrit = fInv(confidence, k, nTrModel - k);
     t2Limit = ((k * (nTrModel - 1) * (nTrModel + 1)) / (nTrModel * (nTrModel - k))) * fCrit;
   } else {
-    const sorted = t2Values.slice(0, nTrModel).sort((a, b) => a - b);
+    const sorted = trainModelOrigIndices.map((idx) => t2Values[idx]).sort((a, b) => a - b);
     t2Limit = quantileSorted(sorted, confidence);
   }
 
@@ -328,14 +372,22 @@ export function fitPcaMonitoring(req: PCARequest, sessionId?: string): PCARespon
       (theta2 * h0 * (h0 - 1.0)) / (theta1 * theta1);
     speLimit = theta1 * Math.pow(Math.max(term, 1e-6), 1.0 / h0);
   } else {
-    const speTrain = (normalCount > 0 ? speValues.filter((_, i) => normalMask[i]) : speValues.slice(0, nTr))
-      .slice()
-      .sort((a, b) => a - b);
+    const speTrain = trainModelOrigIndices.map((idx) => speValues[idx]).sort((a, b) => a - b);
     speLimit = quantileSorted(speTrain, confidence);
   }
 
-  const t2Alarms = t2Values.map((v) => v > t2Limit);
-  const speAlarms = speValues.map((v) => v > speLimit);
+  const persistenceSteps = Math.max(
+    1,
+    Math.floor(req.alarmPersistenceSteps ?? req.alarm_persistence_steps ?? 1)
+  );
+  const t2Alarms = applyOnDelayPersistence(
+    t2Values.map((v) => v > t2Limit),
+    persistenceSteps
+  );
+  const speAlarms = applyOnDelayPersistence(
+    speValues.map((v) => v > speLimit),
+    persistenceSteps
+  );
 
   let alarmRateNormal: number | null = null;
   let detectionRateFault: number | null = null;
@@ -424,31 +476,41 @@ export function computePcaContributions(
   const pAug = x.length;
   const pBase = m.featureColumns.length;
 
-  // Complete Decomposition Contributions (Alcala & Qin, 2009):
-  // c_j^{T^2} = (P^T Lambda^{-1/2} P x)_j^2,  c_j^{SPE} = (x_j - xHat_j)^2
+  // Reconstruction-Based Contributions (RBC, Alcala & Qin, 2009, Automatica 45(7)):
+  // Eliminates closed-loop smearing by normalizing along each sensor fault direction e_j:
+  //   RBC_j^{T^2} = (M_{T^2} x)_j^2 / (M_{T^2})_{jj},   where M_{T^2} = P^T Lambda^{-1} P
+  //   RBC_j^{SPE} = (C_tilde x)_j^2 / (C_tilde)_{jj},   where C_tilde = I - P^T P
   // For Dynamic PCA (pAug = pBase * (lagOrder + 1)), sum lag contributions back to physical sensors.
-  const pxScaled = new Array<number>(k);
-  const pxRaw = new Array<number>(k);
+  const tScores = new Array<number>(k);
+  const tInvEig = new Array<number>(k);
   for (let c = 0; c < k; c++) {
     let dot = 0;
     for (let j = 0; j < pAug; j++) dot += P[c][j] * x[j];
-    pxRaw[c] = dot;
-    pxScaled[c] = dot / Math.sqrt(m.eigenvalues[c]);
+    tScores[c] = dot;
+    tInvEig[c] = dot / m.eigenvalues[c];
   }
 
   const t2Contrib = new Array<number>(pBase).fill(0);
   const speContrib = new Array<number>(pBase).fill(0);
   for (let j = 0; j < pAug; j++) {
-    let halfMx = 0;
+    let mT2x = 0;
+    let mT2Diag = 0;
     let xHat = 0;
+    let pProjDiag = 0;
     for (let c = 0; c < k; c++) {
-      halfMx += P[c][j] * pxScaled[c];
-      xHat += P[c][j] * pxRaw[c];
+      const pcj = P[c][j];
+      mT2x += pcj * tInvEig[c];
+      mT2Diag += (pcj * pcj) / m.eigenvalues[c];
+      xHat += pcj * tScores[c];
+      pProjDiag += pcj * pcj;
     }
     const baseIdx = j % pBase;
-    t2Contrib[baseIdx] += halfMx * halfMx;
+    const rbcT2 = mT2Diag > 1e-12 ? (mT2x * mT2x) / mT2Diag : 0;
     const e = x[j] - xHat;
-    speContrib[baseIdx] += e * e;
+    const cTildeDiag = Math.max(0, 1.0 - pProjDiag);
+    const rbcSpe = cTildeDiag > 1e-12 ? (e * e) / cTildeDiag : 0;
+    t2Contrib[baseIdx] += rbcT2;
+    speContrib[baseIdx] += rbcSpe;
   }
 
   const t2Val = m.t2Values[rowIndex];
@@ -505,6 +567,7 @@ export function computePcaContributions(
     top_sensor: topSensor,
     is_alarmed: isAlarmed,
     root_cause_sensor: isAlarmed ? topSensor : null,
+    method: 'rbc',
   };
 }
 
@@ -654,10 +717,16 @@ export function splitIndices(
     for (let b = 0; b < blocks.length; b++) {
       const blk = blocks[b];
       const target = isTestBlock[b] ? testIdx : trainIdx;
-      // Drop 1 transition sample when adjacent block belongs to the opposite split
-      const dropStart = b > 0 && isTestBlock[b] !== isTestBlock[b - 1] && blk.length >= 4 ? 1 : 0;
-      const dropEnd =
-        b + 1 < blocks.length && isTestBlock[b] !== isTestBlock[b + 1] && blk.length >= 5 ? 1 : 0;
+      // Drop multi-sample transition embargo when adjacent block belongs to opposite split
+      // to prevent autocorrelated neighbor leakage across train/test boundaries
+      const edgeEmbargo =
+        blk.length >= 6 ? Math.min(embargo, Math.max(2, Math.floor(blk.length * 0.2))) : blk.length >= 4 ? 1 : 0;
+      let dropStart = b > 0 && isTestBlock[b] !== isTestBlock[b - 1] ? edgeEmbargo : 0;
+      let dropEnd = b + 1 < blocks.length && isTestBlock[b] !== isTestBlock[b + 1] ? edgeEmbargo : 0;
+      while (dropStart + dropEnd >= blk.length && (dropStart > 0 || dropEnd > 0)) {
+        if (dropEnd >= dropStart) dropEnd--;
+        else dropStart--;
+      }
       for (let k = dropStart; k < blk.length - dropEnd; k++) {
         target.push(blk[k]);
       }
@@ -1016,10 +1085,11 @@ function clampPhysicalValue(val: number, instClass?: InstrumentNoiseConfig['inst
     case 'OP':
       return Math.max(0, Math.min(100, val));
     case 'FT':
-    case 'PT':
     case 'AT':
-    case 'TT':
       return Math.max(0, val);
+    // Do not clamp TT (sub-zero °C/°F cryogenic/chilled-brine) or PT (vacuum barg/psig) at >= 0
+    case 'TT':
+    case 'PT':
     default:
       return val;
   }

@@ -8,13 +8,18 @@ export type PIDNodeKind =
   | 'tank'
   | 'valve'
   | 'sensor'
-  | 'controller';
+  | 'controller'
+  | 'compressor'
+  | 'separator'
+  | 'heater'
+  | 'sis'
+  | 'psv';
 
 export type InstrumentClass = 'TT' | 'LT' | 'FT' | 'PT' | 'AT' | 'OP' | 'CUSTOM';
 
-export type EdgeStreamType = 'process' | 'signal';
+export type EdgeStreamType = 'process' | 'utility' | 'signal' | 'electrical' | 'pneumatic';
 
-export type AlarmSeverity = 'normal' | 'lo' | 'hi' | 'lolo' | 'hihi';
+export type AlarmSeverity = 'normal' | 'lo' | 'hi' | 'lolo' | 'hihi' | 'bad_quality';
 
 export interface TagSpec {
   tagId: string;
@@ -29,7 +34,64 @@ export interface TagSpec {
   hi?: number;
   lolo?: number;
   hihi?: number;
+  deadband?: number;
   mappedColumn?: string;
+}
+
+export type FontFamilyKey = 'jakarta' | 'inter' | 'mono' | 'arial' | 'georgia';
+
+export type RibbonTabId = 'home' | 'pid' | 'analytics' | 'view';
+
+export type FddSubTab = 'pca' | 'pls' | 'supervised' | 'noise';
+
+export type StatsSubTab = 'spc' | 'capability' | 'regression';
+
+export type PidCanvasCommandType =
+  | 'fitView'
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'exportPng'
+  | 'exportSvg'
+  | 'exportPdf'
+  | 'importJson';
+
+export interface PidCanvasCommand {
+  id: number;
+  type: PidCanvasCommandType;
+}
+
+export interface PIDNodeVisualStyle {
+  fontFamily?: FontFamilyKey;
+  fontSize?: number;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  textColor?: string;
+  fillColor?: string;
+  strokeColor?: string;
+  strokeWidth?: number;
+}
+
+export interface AppearanceSettings {
+  fontFamily: FontFamilyKey;
+  fontSize: number;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  textColor: string;
+  fillColor: string;
+  strokeColor: string;
+  strokeWidth: number;
+  edgeStrokeWidth: number;
+  density: 'compact' | 'comfortable';
+  numberDecimals: number;
+  showGrid: boolean;
+  snapToGrid: boolean;
+  showMinimap: boolean;
+  showTelemetryBadges: boolean;
+  showPalette: boolean;
+  showInspector: boolean;
+  ribbonCollapsed: boolean;
 }
 
 export interface PIDNodeData extends Record<string, unknown> {
@@ -37,6 +99,8 @@ export interface PIDNodeData extends Record<string, unknown> {
   kind: PIDNodeKind;
   label: string;
   subtitle?: string;
+  failSafe?: 'FC' | 'FO' | 'FL';
+  visualStyle?: PIDNodeVisualStyle;
 }
 
 export type PIDNode = Node<PIDNodeData>;
@@ -248,6 +312,8 @@ export interface SPCResult {
   primary_chart: SPCSeries;
   secondary_chart: SPCSeries | null;
   violations: SPCViolation[];
+  acf1?: number;
+  autocorrelation_warning?: string | null;
 }
 
 export interface CapabilityResult {
@@ -283,6 +349,8 @@ export interface CapabilityResult {
   qq_theoretical: number[];
   qq_observed: number[];
   qq_fit_y: number[];
+  acf1?: number;
+  autocorrelation_warning?: string | null;
   non_normal_capability?: {
     method: string;
     p0135: number;
@@ -536,7 +604,8 @@ export interface ProjectImportResponse {
       nodes: PIDNode[];
       edges: PIDEdge[];
       tagRegistry: Record<string, TagSpec>;
-      theme?: 'dark' | 'light';
+      faultNodeMap?: Record<string, string[]>;
+      theme?: 'dark' | 'light' | 'blueprint';
     };
     dataset: {
       datasetId: string;

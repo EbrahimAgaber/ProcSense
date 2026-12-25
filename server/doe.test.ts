@@ -315,3 +315,63 @@ test('Mechanistic CSTR pilot simulator responds physically to natural factor bou
   );
 });
 
+test('Fractional factorials report Resolution III/IV aliasing_note and spherical CCD masks corner extrapolation', () => {
+  // Resolution III: 2^(3-1) fractional factorial
+  const frac3 = generateDoeDesign({
+    design_type: 'fractional_factorial',
+    factors: CSTR_FACTORS,
+    center_points: 3,
+    randomize: false,
+  });
+  const sim3 = simulatePilotResponses({ factors: CSTR_FACTORS, runs: frac3.runs, noise_std: 0.2, seed: 11 });
+  const res3 = analyzeRsmModel({
+    factors: CSTR_FACTORS,
+    runs: sim3.runs,
+    model_order: 'linear',
+  });
+  assert.ok(
+    res3.aliasing_note && res3.aliasing_note.includes('Resolution III') && res3.aliasing_note.includes('ABC'),
+    `Expected Resolution III aliasing note, got: ${res3.aliasing_note}`
+  );
+
+  // Resolution IV: 2^(4-1) fractional factorial
+  const fourFactors: DOEFactorSpec[] = [
+    ...CSTR_FACTORS,
+    { id: 'D', name: 'Catalyst Conc', units: 'mol/L', low: 0.5, high: 1.5 },
+  ];
+  const frac4 = generateDoeDesign({
+    design_type: 'fractional_factorial',
+    factors: fourFactors,
+    center_points: 3,
+    randomize: false,
+  });
+  const sim4 = simulatePilotResponses({ factors: fourFactors, runs: frac4.runs, noise_std: 0.2, seed: 12 });
+  const res4 = analyzeRsmModel({
+    factors: fourFactors,
+    runs: sim4.runs,
+    model_order: 'linear',
+  });
+  assert.ok(
+    res4.aliasing_note && res4.aliasing_note.includes('Resolution IV') && res4.aliasing_note.includes('ABCD'),
+    `Expected Resolution IV aliasing note, got: ${res4.aliasing_note}`
+  );
+
+  // Spherical rotatable CCD surface_z must mask corners outside ||x|| <= alpha
+  const ccd = generateDoeDesign({
+    design_type: 'ccd_rotatable',
+    factors: CSTR_FACTORS,
+    center_points: 4,
+    randomize: false,
+  });
+  const simCcd = simulatePilotResponses({ factors: CSTR_FACTORS, runs: ccd.runs, noise_std: 0.2, seed: 13 });
+  const resCcd = analyzeRsmModel({
+    factors: CSTR_FACTORS,
+    runs: simCcd.runs,
+    model_order: 'quadratic',
+    hold_values: { C: 0 },
+  });
+  assert.equal(resCcd.surface_z[0][0], null, 'Corner (-alpha, -alpha) of spherical CCD must be masked (null)');
+  assert.equal(resCcd.surface_z[24][24], null, 'Corner (+alpha, +alpha) of spherical CCD must be masked (null)');
+  assert.ok(Number.isFinite(resCcd.surface_z[12][12]), 'Center (0, 0) of spherical CCD must be finite');
+});
+

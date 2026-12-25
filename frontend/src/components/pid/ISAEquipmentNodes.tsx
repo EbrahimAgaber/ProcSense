@@ -1,17 +1,46 @@
 import React from 'react';
 import { Handle, Position, type NodeProps } from '@xyflow/react';
 import { selectLiveOverlays, useWorkbenchStore, type LiveNodeOverlay } from '../../store/useWorkbenchStore';
-import type { PIDNode } from '../../types';
+import type { PIDNode, PIDNodeVisualStyle } from '../../types';
+import { resolveNodeVisualStyle, type ResolvedNodeVisualStyle } from '../../utils/appearance';
 
-function useNodeLiveStatus(nodeId: string): { overlay?: LiveNodeOverlay; isBlueprint: boolean } {
+function useNodeLiveStatus(
+  nodeId: string,
+  visualStyle: PIDNodeVisualStyle | undefined
+): {
+  overlay?: LiveNodeOverlay;
+  isBlueprint: boolean;
+  resolved: ResolvedNodeVisualStyle;
+  showTelemetryBadges: boolean;
+  numberDecimals: number;
+} {
   const canvasTheme = useWorkbenchStore((s) => s.canvasTheme);
   const overlay = useWorkbenchStore((s) => selectLiveOverlays(s)[nodeId]);
-  return { overlay, isBlueprint: canvasTheme === 'blueprint' };
+  const appearance = useWorkbenchStore((s) => s.appearance);
+  const isBlueprint = canvasTheme === 'blueprint';
+  const resolved = resolveNodeVisualStyle(visualStyle, appearance, isBlueprint);
+  return {
+    overlay,
+    isBlueprint,
+    resolved,
+    showTelemetryBadges: appearance.showTelemetryBadges,
+    numberDecimals: appearance.numberDecimals,
+  };
 }
 
-function getStatusClasses(overlay: LiveNodeOverlay | undefined, isBlueprint: boolean, selected: boolean) {
+function getStatusClasses(
+  overlay: LiveNodeOverlay | undefined,
+  isBlueprint: boolean,
+  selected: boolean,
+  resolved: ResolvedNodeVisualStyle
+) {
+  const isBadQuality = overlay?.alarm === 'bad_quality';
   const isCritical = overlay?.alarm === 'hihi' || overlay?.alarm === 'lolo' || overlay?.isRootCause;
-  const isWarning = !isCritical && (overlay?.alarm === 'hi' || overlay?.alarm === 'lo' || overlay?.isPropagated);
+  const isWarning =
+    !isCritical &&
+    !isBadQuality &&
+    (overlay?.alarm === 'hi' || overlay?.alarm === 'lo' || overlay?.isPropagated);
+  const hasActiveAlarm = Boolean(isCritical || isBadQuality || isWarning);
 
   let ring = selected
     ? 'border-piw-accent ring-2 ring-blue-500/30'
@@ -19,8 +48,10 @@ function getStatusClasses(overlay: LiveNodeOverlay | undefined, isBlueprint: boo
       ? 'border-slate-300'
       : 'border-slate-600';
 
-  let stroke = isBlueprint ? '#1E293B' : '#CBD5E1';
-  let fill = isBlueprint ? '#FFFFFF' : '#1E293B';
+  // Normal state uses resolved visual style; active ISA-18.2 alarms ALWAYS override fill & stroke
+  let stroke = resolved.strokeColor;
+  let fill = resolved.fillColor;
+  const strokeWidth = resolved.strokeWidth;
   let pulseClass = '';
 
   if (isCritical) {
@@ -28,6 +59,10 @@ function getStatusClasses(overlay: LiveNodeOverlay | undefined, isBlueprint: boo
     stroke = '#B91C1C';
     fill = isBlueprint ? '#FEF2F2' : '#3B151B';
     pulseClass = 'alarm-pulse';
+  } else if (isBadQuality) {
+    ring = 'border-dashed border-violet-600 ring-2 ring-violet-500/25';
+    stroke = '#7C3AED';
+    fill = isBlueprint ? '#F5F3FF' : '#2E1065';
   } else if (isWarning) {
     ring = 'border-amber-600 ring-2 ring-amber-500/20';
     stroke = '#B45309';
@@ -35,7 +70,50 @@ function getStatusClasses(overlay: LiveNodeOverlay | undefined, isBlueprint: boo
     pulseClass = 'warn-pulse';
   }
 
-  return { ring, stroke, fill, pulseClass, isCritical, isWarning };
+  const cardStyle: React.CSSProperties =
+    !hasActiveAlarm && resolved.hasCustomFill
+      ? { backgroundColor: resolved.fillColor }
+      : {};
+
+  return {
+    ring,
+    stroke,
+    fill,
+    strokeWidth,
+    pulseClass,
+    isCritical,
+    isWarning,
+    isBadQuality,
+    hasActiveAlarm,
+    cardStyle,
+  };
+}
+
+function getTagTextStyle(resolved: ResolvedNodeVisualStyle, sizeDelta = 0): React.CSSProperties {
+  return {
+    fontFamily: resolved.fontStack,
+    fontSize: `${Math.max(9, resolved.fontSize + sizeDelta)}px`,
+    fontWeight: resolved.bold ? 700 : 600,
+    fontStyle: resolved.italic ? 'italic' : 'normal',
+    textDecoration: resolved.underline ? 'underline' : 'none',
+    color: resolved.textColor,
+  };
+}
+
+function getLabelTextStyle(resolved: ResolvedNodeVisualStyle, isBlueprint: boolean): React.CSSProperties {
+  return {
+    fontFamily: resolved.fontStack,
+    fontSize: `${Math.max(8.5, resolved.fontSize - 2)}px`,
+    fontWeight: resolved.bold ? 600 : 400,
+    fontStyle: resolved.italic ? 'italic' : 'normal',
+    textDecoration: resolved.underline ? 'underline' : 'none',
+    color: resolved.hasCustomText
+      ? resolved.textColor
+      : isBlueprint
+        ? '#64748B'
+        : '#94A3B8',
+    opacity: resolved.hasCustomText ? 0.85 : 1,
+  };
 }
 
 const AlarmBadge: React.FC<{ overlay?: LiveNodeOverlay }> = ({ overlay }) => {
@@ -44,6 +122,13 @@ const AlarmBadge: React.FC<{ overlay?: LiveNodeOverlay }> = ({ overlay }) => {
     return (
       <div className="absolute -top-4 left-1/2 -translate-x-1/2 whitespace-nowrap rounded border border-red-200 bg-red-600 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wide text-white shadow-xs">
         ✖ {overlay.faultReason || 'Root Cause'}
+      </div>
+    );
+  }
+  if (overlay.alarm === 'bad_quality') {
+    return (
+      <div className="absolute -top-3.5 right-0 whitespace-nowrap rounded border border-dashed border-violet-400 bg-violet-100 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-violet-900 shadow-xs">
+        ? BAD QUALITY
       </div>
     );
   }
@@ -77,17 +162,23 @@ const PortHandles: React.FC = () => (
     <Handle type="target" position={Position.Left} id="left" className="!h-2.5 !w-2.5 !border-2 !border-white !bg-[#0369a1]" />
     <Handle type="source" position={Position.Right} id="right" className="!h-2.5 !w-2.5 !border-2 !border-white !bg-[#0369a1]" />
     <Handle type="source" position={Position.Top} id="top" className="!h-2 !w-2 !border !border-white !bg-[#b45309]" />
-    <Handle type="target" position={Position.Bottom} id="bottom" className="!h-2 !w-2 !border !border-white !bg-[#b45309]" />
-    <Handle type="source" position={Position.Bottom} id="bottom" className="!h-2 !w-2 !border !border-white !bg-[#b45309]" />
+    <Handle type="target" position={Position.Bottom} id="bottom" style={{ left: '38%' }} className="!h-2 !w-2 !border !border-white !bg-[#b45309]" />
+    <Handle type="source" position={Position.Bottom} id="bottom-source" style={{ left: '62%' }} className="!h-2 !w-2 !border !border-white !bg-[#b45309]" />
   </>
 );
 
 export const CSTRNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
-  const { overlay, isBlueprint } = useNodeLiveStatus(id);
-  const { ring, stroke, fill, pulseClass } = getStatusClasses(overlay, isBlueprint, Boolean(selected));
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
 
   return (
     <div
+      style={cardStyle}
       className={`relative flex flex-col items-center rounded-xl border px-3 py-2 transition-colors ${ring} ${pulseClass} ${
         isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
       }`}
@@ -99,38 +190,44 @@ export const CSTRNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, se
           d="M 10 38 L 10 74 Q 10 88 44 88 Q 78 88 78 74 L 78 38"
           fill="none"
           stroke={isBlueprint ? '#0369a1' : '#38bdf8'}
-          strokeWidth="2.2"
+          strokeWidth={strokeWidth}
           strokeDasharray="4 2"
         />
         <path
           d="M 18 26 Q 18 14 44 14 Q 70 14 70 26 L 70 68 Q 70 80 44 80 Q 18 80 18 68 Z"
           fill={fill}
           stroke={stroke}
-          strokeWidth="2.2"
+          strokeWidth={strokeWidth}
         />
         <path
           d="M 20 44 Q 32 40 44 44 Q 56 48 68 44 L 68 68 Q 68 78 44 78 Q 20 78 20 68 Z"
           fill={isBlueprint ? 'rgba(29, 78, 216, 0.11)' : 'rgba(56, 189, 248, 0.18)'}
         />
         <rect x="38" y="2" width="12" height="10" rx="2" fill={stroke} />
-        <line x1="44" y1="12" x2="44" y2="62" stroke={stroke} strokeWidth="2" />
-        <ellipse cx="35" cy="62" rx="9" ry="3.5" fill="none" stroke={stroke} strokeWidth="1.9" />
-        <ellipse cx="53" cy="62" rx="9" ry="3.5" fill="none" stroke={stroke} strokeWidth="1.9" />
+        <line x1="44" y1="12" x2="44" y2="62" stroke={stroke} strokeWidth={Math.max(1.5, strokeWidth - 0.2)} />
+        <ellipse cx="35" cy="62" rx="9" ry="3.5" fill="none" stroke={stroke} strokeWidth={Math.max(1.4, strokeWidth - 0.3)} />
+        <ellipse cx="53" cy="62" rx="9" ry="3.5" fill="none" stroke={stroke} strokeWidth={Math.max(1.4, strokeWidth - 0.3)} />
       </svg>
       <div className="mt-0.5 text-center leading-tight">
-        <div className="font-mono text-xs font-semibold">{data.tagId}</div>
-        <div className={`text-[10px] ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>{data.label}</div>
+        <div style={getTagTextStyle(resolved)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
       </div>
     </div>
   );
 });
 
 export const ColumnNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
-  const { overlay, isBlueprint } = useNodeLiveStatus(id);
-  const { ring, stroke, fill, pulseClass } = getStatusClasses(overlay, isBlueprint, Boolean(selected));
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
 
   return (
     <div
+      style={cardStyle}
       className={`relative flex flex-col items-center rounded-xl border px-3 py-2 ${ring} ${pulseClass} ${
         isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
       }`}
@@ -138,25 +235,31 @@ export const ColumnNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, 
       <AlarmBadge overlay={overlay} />
       <PortHandles />
       <svg width="56" height="118" viewBox="0 0 56 118">
-        <rect x="12" y="10" width="32" height="98" rx="16" fill={fill} stroke={stroke} strokeWidth="2.2" />
+        <rect x="12" y="10" width="32" height="98" rx="16" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
         {[28, 42, 56, 70, 84].map((y) => (
-          <line key={y} x1="15" y1={y} x2="41" y2={y} stroke={stroke} strokeWidth="1.5" strokeDasharray="5 3" />
+          <line key={y} x1="15" y1={y} x2="41" y2={y} stroke={stroke} strokeWidth={Math.max(1.2, strokeWidth - 0.7)} strokeDasharray="5 3" />
         ))}
       </svg>
       <div className="mt-1 text-center leading-tight">
-        <div className="font-mono text-xs font-semibold">{data.tagId}</div>
-        <div className={`text-[10px] ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>{data.label}</div>
+        <div style={getTagTextStyle(resolved)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
       </div>
     </div>
   );
 });
 
 export const HeatExchangerNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
-  const { overlay, isBlueprint } = useNodeLiveStatus(id);
-  const { ring, stroke, fill, pulseClass } = getStatusClasses(overlay, isBlueprint, Boolean(selected));
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
 
   return (
     <div
+      style={cardStyle}
       className={`relative flex flex-col items-center rounded-xl border px-2.5 py-2 ${ring} ${pulseClass} ${
         isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
       }`}
@@ -164,28 +267,34 @@ export const HeatExchangerNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id,
       <AlarmBadge overlay={overlay} />
       <PortHandles />
       <svg width="64" height="64" viewBox="0 0 64 64">
-        <circle cx="32" cy="32" r="24" fill={fill} stroke={stroke} strokeWidth="2.2" />
+        <circle cx="32" cy="32" r="24" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
         <polyline
           points="8,32 22,32 27,20 37,44 42,32 56,32"
           fill="none"
           stroke={isBlueprint ? '#0369a1' : '#38bdf8'}
-          strokeWidth="2.2"
+          strokeWidth={strokeWidth}
         />
       </svg>
       <div className="mt-0.5 text-center leading-tight">
-        <div className="font-mono text-xs font-semibold">{data.tagId}</div>
-        <div className={`text-[10px] ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>{data.label}</div>
+        <div style={getTagTextStyle(resolved)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
       </div>
     </div>
   );
 });
 
 export const PumpNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
-  const { overlay, isBlueprint } = useNodeLiveStatus(id);
-  const { ring, stroke, fill, pulseClass } = getStatusClasses(overlay, isBlueprint, Boolean(selected));
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
 
   return (
     <div
+      style={cardStyle}
       className={`relative flex flex-col items-center rounded-xl border px-2.5 py-2 ${ring} ${pulseClass} ${
         isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
       }`}
@@ -193,25 +302,31 @@ export const PumpNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, se
       <AlarmBadge overlay={overlay} />
       <PortHandles />
       <svg width="62" height="54" viewBox="0 0 62 54">
-        <circle cx="28" cy="28" r="18" fill={fill} stroke={stroke} strokeWidth="2.2" />
-        <line x1="28" y1="10" x2="54" y2="10" stroke={stroke} strokeWidth="2.4" />
-        <polygon points="22,20 38,28 22,36" fill="none" stroke={stroke} strokeWidth="1.9" />
-        <line x1="14" y1="48" x2="42" y2="48" stroke={stroke} strokeWidth="2" />
+        <circle cx="28" cy="28" r="18" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <line x1="28" y1="10" x2="54" y2="10" stroke={stroke} strokeWidth={strokeWidth + 0.2} />
+        <polygon points="22,20 38,28 22,36" fill="none" stroke={stroke} strokeWidth={Math.max(1.4, strokeWidth - 0.3)} />
+        <line x1="14" y1="48" x2="42" y2="48" stroke={stroke} strokeWidth={Math.max(1.5, strokeWidth - 0.2)} />
       </svg>
       <div className="mt-0.5 text-center leading-tight">
-        <div className="font-mono text-xs font-semibold">{data.tagId}</div>
-        <div className={`text-[10px] ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>{data.label}</div>
+        <div style={getTagTextStyle(resolved)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
       </div>
     </div>
   );
 });
 
 export const TankNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
-  const { overlay, isBlueprint } = useNodeLiveStatus(id);
-  const { ring, stroke, fill, pulseClass } = getStatusClasses(overlay, isBlueprint, Boolean(selected));
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
 
   return (
     <div
+      style={cardStyle}
       className={`relative flex flex-col items-center rounded-xl border px-2.5 py-2 ${ring} ${pulseClass} ${
         isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
       }`}
@@ -219,7 +334,7 @@ export const TankNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, se
       <AlarmBadge overlay={overlay} />
       <PortHandles />
       <svg width="68" height="72" viewBox="0 0 68 72">
-        <rect x="10" y="10" width="48" height="52" rx="6" fill={fill} stroke={stroke} strokeWidth="2.2" />
+        <rect x="10" y="10" width="48" height="52" rx="6" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
         <rect
           x="12"
           y="34"
@@ -230,19 +345,28 @@ export const TankNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, se
         />
       </svg>
       <div className="mt-0.5 text-center leading-tight">
-        <div className="font-mono text-xs font-semibold">{data.tagId}</div>
-        <div className={`text-[10px] ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>{data.label}</div>
+        <div style={getTagTextStyle(resolved)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
       </div>
     </div>
   );
 });
 
 export const ValveNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
-  const { overlay, isBlueprint } = useNodeLiveStatus(id);
-  const { ring, stroke, fill, pulseClass } = getStatusClasses(overlay, isBlueprint, Boolean(selected));
+  const { overlay, isBlueprint, resolved, showTelemetryBadges, numberDecimals } = useNodeLiveStatus(
+    id,
+    data.visualStyle
+  );
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
 
   return (
     <div
+      style={cardStyle}
       className={`relative flex flex-col items-center rounded-lg border px-2 py-1.5 ${ring} ${pulseClass} ${
         isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
       }`}
@@ -250,19 +374,33 @@ export const ValveNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, s
       <AlarmBadge overlay={overlay} />
       <PortHandles />
       <svg width="58" height="46" viewBox="0 0 58 46">
-        <path d="M 19 14 A 10 9 0 0 1 39 14 Z" fill={fill} stroke={stroke} strokeWidth="1.9" />
-        <line x1="29" y1="14" x2="29" y2="28" stroke={stroke} strokeWidth="1.9" />
-        <polygon points="8,18 29,29 8,40" fill={fill} stroke={stroke} strokeWidth="2" />
-        <polygon points="50,18 29,29 50,40" fill={fill} stroke={stroke} strokeWidth="2" />
+        <path d="M 19 14 A 10 9 0 0 1 39 14 Z" fill={fill} stroke={stroke} strokeWidth={Math.max(1.4, strokeWidth - 0.3)} />
+        <line x1="29" y1="14" x2="29" y2="28" stroke={stroke} strokeWidth={Math.max(1.4, strokeWidth - 0.3)} />
+        <polygon points="8,18 29,29 8,40" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <polygon points="50,18 29,29 50,40" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
       </svg>
       <div className="text-center leading-tight">
-        <div className="font-mono text-[11px] font-semibold">{data.tagId}</div>
-        {overlay?.value !== undefined ? (
+        <div className="flex items-center justify-center gap-1">
+          <span style={getTagTextStyle(resolved, -1)}>{data.tagId}</span>
+          {data.failSafe && (
+            <span
+              className="rounded border border-amber-300 bg-amber-50 px-1 py-0.2 font-mono text-[8.5px] font-bold text-amber-900"
+              title={`Fail-Safe Action: ${data.failSafe}`}
+            >
+              {data.failSafe}
+            </span>
+          )}
+        </div>
+        {overlay?.alarm === 'bad_quality' ? (
+          <div className="mt-0.5 rounded border border-dashed border-violet-400 bg-violet-50 px-1 py-0.5 font-mono text-[9px] font-semibold text-violet-900">
+            BAD QUALITY
+          </div>
+        ) : showTelemetryBadges && overlay?.value !== undefined ? (
           <div className={`font-mono tabular-nums text-[10px] font-semibold ${isBlueprint ? 'text-piw-accent' : 'text-sky-300'}`}>
-            OP {overlay.value.toFixed(1)}%
+            OP {overlay.value.toFixed(numberDecimals)}%
           </div>
         ) : (
-          <div className={`text-[9px] ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>{data.label}</div>
+          <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
         )}
       </div>
     </div>
@@ -270,12 +408,12 @@ export const ValveNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, s
 });
 
 export const SensorBubbleNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
-  const { overlay, isBlueprint } = useNodeLiveStatus(id);
-  const { ring, stroke, fill, pulseClass, isCritical, isWarning } = getStatusClasses(
-    overlay,
-    isBlueprint,
-    Boolean(selected)
+  const { overlay, isBlueprint, resolved, showTelemetryBadges, numberDecimals } = useNodeLiveStatus(
+    id,
+    data.visualStyle
   );
+  const { ring, stroke, fill, strokeWidth, pulseClass, isCritical, isWarning, isBadQuality } =
+    getStatusClasses(overlay, isBlueprint, Boolean(selected), resolved);
 
   const [prefix, num] = data.tagId.includes('-') ? data.tagId.split('-', 2) : [data.tagId, ''];
   const heatPct = Math.round((overlay?.pcaHeat ?? 0) * 100);
@@ -286,21 +424,31 @@ export const SensorBubbleNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, 
       <PortHandles />
       {/* ISA-5.1 field-mounted instrument bubble: plain circle with NO horizontal midline */}
       <div
-        className={`flex h-[62px] w-[62px] flex-col items-center justify-center gap-0.5 rounded-full border-2 shadow-card transition-colors ${ring} ${pulseClass}`}
+        className={`flex h-[62px] w-[62px] flex-col items-center justify-center gap-0.5 rounded-full shadow-card transition-colors ${ring} ${pulseClass}`}
         style={{
           backgroundColor: fill,
-          borderColor: isCritical ? '#B91C1C' : isWarning ? '#B45309' : stroke,
+          borderStyle: isBadQuality ? 'dashed' : 'solid',
+          borderWidth: `${strokeWidth}px`,
+          borderColor: isCritical ? '#B91C1C' : isBadQuality ? '#7C3AED' : isWarning ? '#B45309' : stroke,
         }}
       >
-        <span className={`font-mono text-[11px] font-semibold leading-none ${isBlueprint ? 'text-slate-900' : 'text-slate-100'}`}>
-          {prefix}
-        </span>
-        <span className={`font-mono text-[10px] font-medium leading-none ${isBlueprint ? 'text-slate-600' : 'text-slate-300'}`}>
+        <span style={{ ...getTagTextStyle(resolved, -1), lineHeight: 1 }}>{prefix}</span>
+        <span
+          style={{
+            ...getLabelTextStyle(resolved, isBlueprint),
+            fontSize: `${Math.max(9, resolved.fontSize - 2)}px`,
+            lineHeight: 1,
+          }}
+        >
           {num || data.tagId}
         </span>
       </div>
 
-      {overlay?.value !== undefined ? (
+      {isBadQuality ? (
+        <div className="mt-1 rounded border border-dashed border-violet-400 bg-violet-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-900">
+          BAD QUALITY
+        </div>
+      ) : showTelemetryBadges && overlay?.value !== undefined ? (
         <div
           className={`mt-1 rounded border px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-semibold ${
             isCritical
@@ -312,15 +460,15 @@ export const SensorBubbleNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, 
                   : 'border-slate-700 bg-slate-800 text-sky-300'
           }`}
         >
-          {overlay.value.toFixed(overlay.value < 10 ? 3 : 1)} {overlay.units}
+          {overlay.value.toFixed(numberDecimals)} {overlay.units}
         </div>
       ) : (
-        <div className={`mt-0.5 text-[10px] font-medium ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>
+        <div className="mt-0.5" style={getLabelTextStyle(resolved, isBlueprint)}>
           {data.label}
         </div>
       )}
 
-      {heatPct > 15 && (
+      {showTelemetryBadges && heatPct > 15 && (
         <div className="mt-0.5 font-mono tabular-nums text-[9px] font-semibold text-violet-700">
           PCA {heatPct}%
         </div>
@@ -330,12 +478,12 @@ export const SensorBubbleNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, 
 });
 
 export const ControllerNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
-  const { overlay, isBlueprint } = useNodeLiveStatus(id);
-  const { ring, stroke, fill, pulseClass, isCritical, isWarning } = getStatusClasses(
-    overlay,
-    isBlueprint,
-    Boolean(selected)
+  const { overlay, isBlueprint, resolved, showTelemetryBadges, numberDecimals } = useNodeLiveStatus(
+    id,
+    data.visualStyle
   );
+  const { ring, stroke, fill, strokeWidth, pulseClass, isCritical, isWarning, isBadQuality } =
+    getStatusClasses(overlay, isBlueprint, Boolean(selected), resolved);
 
   const [prefix, num] = data.tagId.includes('-') ? data.tagId.split('-', 2) : [data.tagId, ''];
 
@@ -344,27 +492,37 @@ export const ControllerNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, da
       <AlarmBadge overlay={overlay} />
       <PortHandles />
       <div
-        className={`flex h-[62px] w-[62px] items-center justify-center rounded-md border-2 shadow-card transition-colors ${ring} ${pulseClass}`}
+        className={`flex h-[62px] w-[62px] items-center justify-center rounded-md shadow-card transition-colors ${ring} ${pulseClass}`}
         style={{
           backgroundColor: fill,
-          borderColor: isCritical ? '#B91C1C' : isWarning ? '#B45309' : stroke,
+          borderStyle: isBadQuality ? 'dashed' : 'solid',
+          borderWidth: `${strokeWidth}px`,
+          borderColor: isCritical ? '#B91C1C' : isBadQuality ? '#7C3AED' : isWarning ? '#B45309' : stroke,
         }}
       >
         <div
           className="flex h-[52px] w-[52px] flex-col items-center justify-center rounded-full border"
-          style={{ borderColor: isCritical ? '#B91C1C' : isWarning ? '#B45309' : '#0369a1' }}
+          style={{ borderColor: isCritical ? '#B91C1C' : isBadQuality ? '#7C3AED' : isWarning ? '#B45309' : '#0369a1' }}
         >
-          <span className={`font-mono text-[10px] font-semibold leading-none ${isBlueprint ? 'text-piw-accent' : 'text-sky-300'}`}>
+          <span
+            style={{
+              ...getTagTextStyle(resolved, -2),
+              color: resolved.hasCustomText ? resolved.textColor : isBlueprint ? '#1D4ED8' : '#7DD3FC',
+              lineHeight: 1,
+            }}
+          >
             {prefix}
           </span>
           <div className={`my-0.5 h-[1px] w-8 ${isBlueprint ? 'bg-slate-300' : 'bg-slate-500'}`} />
-          <span className={`font-mono text-[10px] font-medium leading-none ${isBlueprint ? 'text-slate-700' : 'text-slate-200'}`}>
-            {num}
-          </span>
+          <span style={{ ...getTagTextStyle(resolved, -2), lineHeight: 1 }}>{num}</span>
         </div>
       </div>
 
-      {overlay?.value !== undefined ? (
+      {isBadQuality ? (
+        <div className="mt-1 rounded border border-dashed border-violet-400 bg-violet-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-900">
+          BAD QUALITY
+        </div>
+      ) : showTelemetryBadges && overlay?.value !== undefined ? (
         <div
           className={`mt-1 rounded border px-1.5 py-0.5 font-mono tabular-nums text-[10px] font-semibold ${
             isCritical
@@ -376,13 +534,203 @@ export const ControllerNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, da
                   : 'border-slate-700 bg-slate-800 text-emerald-300'
           }`}
         >
-          OP {overlay.value.toFixed(1)}%
+          OP {overlay.value.toFixed(numberDecimals)}%
         </div>
       ) : (
-        <div className={`mt-0.5 text-[10px] font-medium ${isBlueprint ? 'text-slate-500' : 'text-slate-400'}`}>
+        <div className="mt-0.5" style={getLabelTextStyle(resolved, isBlueprint)}>
           {data.label}
         </div>
       )}
+    </div>
+  );
+});
+
+export const CompressorNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
+
+  return (
+    <div
+      style={cardStyle}
+      className={`relative flex flex-col items-center rounded-xl border px-2.5 py-2 ${ring} ${pulseClass} ${
+        isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
+      }`}
+    >
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      {/* ISA-5.1 Centrifugal Compressor: circle with converging tangential inlet/outlet lines */}
+      <svg width="68" height="58" viewBox="0 0 68 58">
+        <circle cx="34" cy="29" r="21" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <line x1="16" y1="15" x2="52" y2="21" stroke={stroke} strokeWidth={Math.max(1.4, strokeWidth - 0.3)} />
+        <line x1="16" y1="43" x2="52" y2="37" stroke={stroke} strokeWidth={Math.max(1.4, strokeWidth - 0.3)} />
+        <polygon points="48,25 56,29 48,33" fill={stroke} />
+      </svg>
+      <div className="mt-0.5 text-center leading-tight">
+        <div style={getTagTextStyle(resolved)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
+      </div>
+    </div>
+  );
+});
+
+export const SeparatorNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
+
+  return (
+    <div
+      style={cardStyle}
+      className={`relative flex flex-col items-center rounded-xl border px-2.5 py-2 ${ring} ${pulseClass} ${
+        isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
+      }`}
+    >
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      {/* ISA-5.1 Vertical Flash Drum / Knock-Out Pot with demister mesh & liquid holdup */}
+      <svg width="60" height="92" viewBox="0 0 60 92">
+        <rect x="12" y="10" width="36" height="72" rx="18" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <line x1="15" y1="26" x2="45" y2="26" stroke={stroke} strokeWidth={Math.max(1.2, strokeWidth - 0.7)} strokeDasharray="3 2" />
+        <line x1="15" y1="31" x2="45" y2="31" stroke={stroke} strokeWidth={Math.max(1.2, strokeWidth - 0.7)} strokeDasharray="3 2" />
+        <path
+          d="M 14 54 Q 22 51 30 54 Q 38 57 46 54 L 46 66 Q 46 80 30 80 Q 14 80 14 66 Z"
+          fill={isBlueprint ? 'rgba(29, 78, 216, 0.12)' : 'rgba(56, 189, 248, 0.2)'}
+        />
+      </svg>
+      <div className="mt-0.5 text-center leading-tight">
+        <div style={getTagTextStyle(resolved)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
+      </div>
+    </div>
+  );
+});
+
+export const HeaterNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
+
+  return (
+    <div
+      style={cardStyle}
+      className={`relative flex flex-col items-center rounded-xl border px-2.5 py-2 ${ring} ${pulseClass} ${
+        isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
+      }`}
+    >
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      {/* ISA-5.1 Fired Heater / Reboiler Cabin with radiant coil and stack */}
+      <svg width="70" height="82" viewBox="0 0 70 82">
+        <rect x="27" y="4" width="16" height="16" fill={fill} stroke={stroke} strokeWidth={Math.max(1.5, strokeWidth - 0.2)} />
+        <polygon points="10,36 27,20 43,20 60,36 60,76 10,76" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <polyline
+          points="16,52 25,42 35,58 45,42 54,52"
+          fill="none"
+          stroke={isBlueprint ? '#b45309' : '#fbbf24'}
+          strokeWidth={strokeWidth}
+        />
+        <path d="M 35 72 Q 30 66 35 60 Q 40 66 35 72 Z" fill="#dc2626" />
+      </svg>
+      <div className="mt-0.5 text-center leading-tight">
+        <div style={getTagTextStyle(resolved)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
+      </div>
+    </div>
+  );
+});
+
+export const SisInterlockNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, isCritical, isWarning, isBadQuality } =
+    getStatusClasses(overlay, isBlueprint, Boolean(selected), resolved);
+  const [prefix, num] = data.tagId.includes('-') ? data.tagId.split('-', 2) : [data.tagId, ''];
+
+  return (
+    <div className="relative flex flex-col items-center">
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      {/* ISA-5.1 Safety Instrumented System (SIS / ESD) Interlock: diamond inside a square */}
+      <div
+        className={`relative flex h-[64px] w-[64px] items-center justify-center rounded-md shadow-card transition-colors ${ring} ${pulseClass}`}
+        style={{
+          backgroundColor: fill,
+          borderStyle: isBadQuality ? 'dashed' : 'solid',
+          borderWidth: `${strokeWidth}px`,
+          borderColor: isCritical ? '#B91C1C' : isBadQuality ? '#7C3AED' : isWarning ? '#B45309' : stroke,
+        }}
+      >
+        <svg width="56" height="56" viewBox="0 0 56 56" className="absolute inset-0 m-auto">
+          <polygon
+            points="28,4 52,28 28,52 4,28"
+            fill="none"
+            stroke={isCritical ? '#B91C1C' : isBadQuality ? '#7C3AED' : '#DC2626'}
+            strokeWidth={Math.max(1.6, strokeWidth - 0.2)}
+          />
+        </svg>
+        <div className="relative z-10 flex flex-col items-center justify-center leading-none">
+          <span
+            style={{
+              ...getTagTextStyle(resolved, -2),
+              color: resolved.hasCustomText ? resolved.textColor : '#B91C1C',
+              lineHeight: 1,
+            }}
+          >
+            {prefix}
+          </span>
+          <span className="mt-0.5" style={{ ...getTagTextStyle(resolved, -2), lineHeight: 1 }}>
+            {num}
+          </span>
+        </div>
+      </div>
+      <div className="mt-0.5" style={getLabelTextStyle(resolved, isBlueprint)}>
+        {data.label}
+      </div>
+    </div>
+  );
+});
+
+export const PsvNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
+
+  return (
+    <div
+      style={cardStyle}
+      className={`relative flex flex-col items-center rounded-lg border px-2 py-1.5 ${ring} ${pulseClass} ${
+        isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
+      }`}
+    >
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      {/* ISA-5.1 Angled Pressure Safety Valve (PSV) with spring bonnet */}
+      <svg width="58" height="58" viewBox="0 0 58 58">
+        <line x1="29" y1="6" x2="29" y2="28" stroke={stroke} strokeWidth={Math.max(1.4, strokeWidth - 0.4)} />
+        <polyline points="24,10 34,13 24,16 34,19 24,22" fill="none" stroke="#dc2626" strokeWidth="1.6" />
+        <polygon points="18,48 29,30 40,48" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <polygon points="48,20 29,30 48,40" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+      </svg>
+      <div className="text-center leading-tight">
+        <div style={getTagTextStyle(resolved, -1)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
+      </div>
     </div>
   );
 });
@@ -396,4 +744,11 @@ export const PID_NODE_TYPES = {
   valve: ValveNode,
   sensor: SensorBubbleNode,
   controller: ControllerNode,
+  compressor: CompressorNode,
+  separator: SeparatorNode,
+  heater: HeaterNode,
+  sis: SisInterlockNode,
+  psv: PsvNode,
 };
+
+export const ISA_NODE_TYPES = PID_NODE_TYPES;

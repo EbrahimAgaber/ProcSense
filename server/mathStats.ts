@@ -230,7 +230,9 @@ export function fInv(p: number, d1: number, d2: number): number {
 }
 
 /**
- * Exact symmetric matrix eigendecomposition using cyclic Jacobi rotations.
+ * Exact symmetric matrix eigendecomposition using cyclic threshold Jacobi rotations.
+ * Uses Frobenius-scale-relative convergence tolerance so tiny (1e-16) and large (1e12)
+ * matrices converge reliably in O(n^3) without silent non-convergence.
  * Returns exact eigenvalues sorted descending (without clamping genuine negative eigenvalues)
  * and corresponding row-major eigenvectors (k x p).
  */
@@ -239,61 +241,94 @@ export function jacobiEigenSymmetric(matrix: number[][]): {
   eigenvectors: number[][];
 } {
   const n = matrix.length;
+  if (n === 0) return { eigenvalues: [], eigenvectors: [] };
+  if (n === 1) return { eigenvalues: [matrix[0][0]], eigenvectors: [[1]] };
+
   const A = matrix.map((row) => row.slice());
   const V: number[][] = Array.from({ length: n }, (_, i) =>
     Array.from({ length: n }, (_, j) => (i === j ? 1 : 0))
   );
 
-  const maxSweeps = Math.max(60, n * n * 6);
-  for (let iter = 0; iter < maxSweeps; iter++) {
-    let maxOff = 0;
-    let p = 0;
-    let q = 1;
+  let frobSq = 0;
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
+      frobSq += A[i][j] * A[i][j];
+    }
+  }
+  const frobNorm = Math.sqrt(frobSq);
+  if (!Number.isFinite(frobNorm)) {
+    throw new ValidationError('Matrix contains non-finite values and cannot be eigendecomposed.');
+  }
+  if (frobNorm === 0) {
+    return {
+      eigenvalues: new Array<number>(n).fill(0),
+      eigenvectors: V,
+    };
+  }
+
+  const tol = 1e-14 * frobNorm;
+  const maxSweeps = 100;
+  let maxOff = Infinity;
+
+  for (let sweep = 0; sweep < maxSweeps; sweep++) {
+    maxOff = 0;
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
         const absVal = Math.abs(A[i][j]);
-        if (absVal > maxOff) {
-          maxOff = absVal;
-          p = i;
-          q = j;
+        if (absVal > maxOff) maxOff = absVal;
+      }
+    }
+    if (maxOff <= tol) break;
+
+    // Threshold skipping on first 3 sweeps accelerates convergence for large n
+    const thresh = sweep < 3 ? (0.2 * maxOff) / (n * n) : 0;
+
+    for (let p = 0; p < n - 1; p++) {
+      for (let q = p + 1; q < n; q++) {
+        const apq = A[p][q];
+        const absApq = Math.abs(apq);
+        if (absApq <= thresh || absApq <= tol * 0.1) continue;
+
+        const app = A[p][p];
+        const aqq = A[q][q];
+        const tau = (aqq - app) / (2 * apq);
+        const t =
+          tau >= 0
+            ? 1 / (tau + Math.sqrt(1 + tau * tau))
+            : -1 / (-tau + Math.sqrt(1 + tau * tau));
+        const c = 1 / Math.sqrt(1 + t * t);
+        const s = t * c;
+
+        A[p][p] = app - t * apq;
+        A[q][q] = aqq + t * apq;
+        A[p][q] = 0;
+        A[q][p] = 0;
+
+        for (let r = 0; r < n; r++) {
+          if (r !== p && r !== q) {
+            const arp = A[r][p];
+            const arq = A[r][q];
+            A[r][p] = c * arp - s * arq;
+            A[p][r] = A[r][p];
+            A[r][q] = s * arp + c * arq;
+            A[q][r] = A[r][q];
+          }
+        }
+
+        for (let r = 0; r < n; r++) {
+          const vrp = V[r][p];
+          const vrq = V[r][q];
+          V[r][p] = c * vrp - s * vrq;
+          V[r][q] = s * vrp + c * vrq;
         }
       }
     }
-    if (maxOff < 1e-14) break;
+  }
 
-    const app = A[p][p];
-    const aqq = A[q][q];
-    const apq = A[p][q];
-    const tau = (aqq - app) / (2 * apq);
-    const t =
-      tau >= 0
-        ? 1 / (tau + Math.sqrt(1 + tau * tau))
-        : -1 / (-tau + Math.sqrt(1 + tau * tau));
-    const c = 1 / Math.sqrt(1 + t * t);
-    const s = t * c;
-
-    A[p][p] = app - t * apq;
-    A[q][q] = aqq + t * apq;
-    A[p][q] = 0;
-    A[q][p] = 0;
-
-    for (let r = 0; r < n; r++) {
-      if (r !== p && r !== q) {
-        const arp = A[r][p];
-        const arq = A[r][q];
-        A[r][p] = c * arp - s * arq;
-        A[p][r] = A[r][p];
-        A[r][q] = s * arp + c * arq;
-        A[q][r] = A[r][q];
-      }
-    }
-
-    for (let r = 0; r < n; r++) {
-      const vrp = V[r][p];
-      const vrq = V[r][q];
-      V[r][p] = c * vrp - s * vrq;
-      V[r][q] = s * vrp + c * vrq;
-    }
+  if (maxOff > 1e-6 * frobNorm) {
+    throw new ValidationError(
+      `Symmetric eigendecomposition failed to converge within ${maxSweeps} sweeps (residual ${(maxOff / frobNorm).toExponential(2)}).`
+    );
   }
 
   const pairs = Array.from({ length: n }, (_, i) => ({
@@ -308,25 +343,132 @@ export function jacobiEigenSymmetric(matrix: number[][]): {
 }
 
 /**
- * Error function erf(x) via Abramowitz & Stegun 7.1.26 (max error < 1.5e-7).
+ * Complementary error function erfc(x) via W. J. Cody's (1969) rational Chebyshev
+ * approximation (relative accuracy ~1e-15 across all real x, including extreme tails).
  */
-export function erf(x: number): number {
-  const sign = x < 0 ? -1 : 1;
+export function erfc(x: number): number {
+  if (!Number.isFinite(x)) return x > 0 ? 0 : 2;
   const ax = Math.abs(x);
-  const t = 1 / (1 + 0.3275911 * ax);
-  const poly =
-    ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t +
-      0.254829592) *
-    t;
-  return sign * (1 - poly * Math.exp(-ax * ax));
+
+  if (ax <= 0.46875) {
+    return 1 - erf(x);
+  }
+
+  let res: number;
+  if (ax <= 4.0) {
+    const c = [
+      5.64188496988670089e-1,
+      8.88314979438837594e0,
+      6.61191906371416295e1,
+      2.98635138197400131e2,
+      8.81952221241769090e2,
+      1.71204761263407058e3,
+      2.05107837782607147e3,
+      1.23033935479799725e3,
+      2.15311535474403846e-8,
+    ];
+    const d = [
+      1.57449261107098347e1,
+      1.17693950891312499e2,
+      5.37181101862009858e2,
+      1.62138957456669019e3,
+      3.29079923573345963e3,
+      4.36261909014324716e3,
+      3.43936767414372164e3,
+      1.23033935480374942e3,
+    ];
+    let xnum = c[8] * ax;
+    let xden = ax;
+    for (let i = 0; i < 7; i++) {
+      xnum = (xnum + c[i]) * ax;
+      xden = (xden + d[i]) * ax;
+    }
+    res = (xnum + c[7]) / (xden + d[7]);
+    const y = Math.floor(ax * 16) / 16;
+    const del = (ax - y) * (ax + y);
+    res *= Math.exp(-y * y) * Math.exp(-del);
+  } else if (ax <= 26.543) {
+    const p = [
+      3.05326634961232344e-1,
+      3.60344899949804439e-1,
+      1.25781726111229246e-1,
+      1.60837851487422766e-2,
+      6.58749161529837803e-4,
+      1.63153871373020978e-2,
+    ];
+    const q = [
+      2.56852019228982242e0,
+      1.87295284992346047e0,
+      5.27905102951428412e-1,
+      6.05183413124413191e-2,
+      2.33520497626869185e-3,
+    ];
+    const ysq = 1 / (ax * ax);
+    let xnum = p[5] * ysq;
+    let xden = ysq;
+    for (let i = 0; i < 4; i++) {
+      xnum = (xnum + p[i]) * ysq;
+      xden = (xden + q[i]) * ysq;
+    }
+    res = (ysq * (xnum + p[4])) / (xden + q[4]);
+    res = (0.56418958354775628695 - res) / ax;
+    const y = Math.floor(ax * 16) / 16;
+    const del = (ax - y) * (ax + y);
+    res *= Math.exp(-y * y) * Math.exp(-del);
+  } else {
+    res = 0;
+  }
+
+  return x < 0 ? 2 - res : res;
 }
 
 /**
- * Standard normal CDF Φ(z).
+ * Error function erf(x) via W. J. Cody's (1969) rational Chebyshev approximation (~1e-15 accuracy).
+ */
+export function erf(x: number): number {
+  if (!Number.isFinite(x)) return x > 0 ? 1 : -1;
+  const ax = Math.abs(x);
+  if (ax <= 0.46875) {
+    const a = [
+      3.16112374387056560e0,
+      1.13864154151050156e2,
+      3.77485237685302021e2,
+      3.20937758913846947e3,
+      1.85777706184603153e-1,
+    ];
+    const b = [
+      2.36012909523441209e1,
+      2.44024637934444173e2,
+      1.28261652607737228e3,
+      2.84423683343917062e3,
+    ];
+    const ysq = ax * ax;
+    let xnum = a[4] * ysq;
+    let xden = ysq;
+    for (let i = 0; i < 3; i++) {
+      xnum = (xnum + a[i]) * ysq;
+      xden = (xden + b[i]) * ysq;
+    }
+    return (x * (xnum + a[3])) / (xden + b[3]);
+  }
+  const res = 1 - erfc(ax);
+  return x < 0 ? -res : res;
+}
+
+/**
+ * Standard normal CDF Φ(z) via high-precision erfc (~1e-15 accuracy).
  */
 export function normCdf(z: number): number {
   if (!Number.isFinite(z)) return z > 0 ? 1 : 0;
-  return 0.5 * (1 + erf(z / Math.SQRT2));
+  return 0.5 * erfc(-z / Math.SQRT2);
+}
+
+/**
+ * Standard normal survival function 1 - Φ(z) = P(Z > z) without cancellation in extreme upper tails.
+ */
+export function normSf(z: number): number {
+  if (!Number.isFinite(z)) return z > 0 ? 0 : 1;
+  return 0.5 * erfc(z / Math.SQRT2);
 }
 
 /**

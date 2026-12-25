@@ -288,3 +288,190 @@ test('Extreme Student-t quantile, signed Jacobi eigenvalues, and Nelson Rule 4 e
   );
 });
 
+test('Nelson Rules 2/3 fire continuously (>=9, >=6), Rule 4 is not suppressed by Rule 1, and Rules 5-8 trigger', () => {
+  const n = 30;
+  const ts = Array.from({ length: n }, (_, i) => i);
+  const idx = Array.from({ length: n }, (_, i) => i);
+
+  // Rule 2: 12 points above CL (sigma=1, CL=0) -> indices 8, 9, 10, 11 must all be flagged
+  const r2Vals = Array.from({ length: 12 }, () => 0.5);
+  const r2 = computeSpcChart({
+    column: 'R2',
+    values: [...Array.from({ length: 10 }, (_, i) => (i % 2 === 0 ? -0.564 : 0.564)), ...r2Vals],
+    timestamps: Array.from({ length: 22 }, (_, i) => i),
+    rowIndices: Array.from({ length: 22 }, (_, i) => i),
+    baselineMask: Array.from({ length: 22 }, (_, i) => i < 10),
+    chartType: 'imr',
+  });
+  const r2Hits = r2.violations.filter((v) => v.rule.includes('Rule 2'));
+  assert.ok(r2Hits.length >= 4, `Expected >=4 continuous Rule 2 hits for 12-pt run, got ${r2Hits.length}`);
+  assert.equal(r2.primary_chart.ooc_mask[21], true, '12th point of sustained shift must remain OOC');
+
+  // Rule 3: 8 steadily increasing points -> indices for 6th, 7th, 8th must all fire
+  const base10 = Array.from({ length: 10 }, (_, i) => (i % 2 === 0 ? -0.564 : 0.564));
+  const r3Vals = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+  const r3 = computeSpcChart({
+    column: 'R3',
+    values: [...base10, ...r3Vals],
+    timestamps: Array.from({ length: 18 }, (_, i) => i),
+    rowIndices: Array.from({ length: 18 }, (_, i) => i),
+    baselineMask: Array.from({ length: 18 }, (_, i) => i < 10),
+    chartType: 'imr',
+  });
+  const r3Hits = r3.violations.filter((v) => v.rule.includes('Rule 3'));
+  assert.ok(r3Hits.length >= 3, `Expected >=3 continuous Rule 3 hits for 8-pt trend, got ${r3Hits.length}`);
+
+  // Rule 4 not suppressed when Rule 1 also fires (>3sigma)
+  const r4Vals = [...base10, 2.5, 3.6];
+  const r4 = computeSpcChart({
+    column: 'R4',
+    values: r4Vals,
+    timestamps: Array.from({ length: r4Vals.length }, (_, i) => i),
+    rowIndices: Array.from({ length: r4Vals.length }, (_, i) => i),
+    baselineMask: Array.from({ length: r4Vals.length }, (_, i) => i < 10),
+    chartType: 'imr',
+  });
+  assert.ok(
+    r4.violations.some((v) => v.rule.includes('Rule 1') && v.index === 11) &&
+      r4.violations.some((v) => v.rule.includes('Rule 4') && v.index === 11),
+    'Rule 4 must fire alongside Rule 1 when point >3sigma completes 2-of-3 >2sigma'
+  );
+
+  // Rule 5 (4 of 5 > 1sigma), Rule 6 (15 within 1sigma), Rule 7 (14 alternating), Rule 8 (8 outside 1sigma)
+  const r5 = computeSpcChart({
+    column: 'R5',
+    values: [...base10, 1.3, 1.4, 0.2, 1.5, 1.6],
+    timestamps: Array.from({ length: 15 }, (_, i) => i),
+    rowIndices: Array.from({ length: 15 }, (_, i) => i),
+    baselineMask: Array.from({ length: 15 }, (_, i) => i < 10),
+    chartType: 'imr',
+  });
+  assert.ok(r5.violations.some((v) => v.rule.includes('Rule 5')), 'Rule 5 expected');
+
+  const r6 = computeSpcChart({
+    column: 'R6',
+    values: [...base10, ...Array.from({ length: 16 }, () => 0.1)],
+    timestamps: Array.from({ length: 26 }, (_, i) => i),
+    rowIndices: Array.from({ length: 26 }, (_, i) => i),
+    baselineMask: Array.from({ length: 26 }, (_, i) => i < 10),
+    chartType: 'imr',
+  });
+  assert.ok(r6.violations.some((v) => v.rule.includes('Rule 6')), 'Rule 6 expected for stuck/stratified sensor');
+
+  const r7 = computeSpcChart({
+    column: 'R7',
+    values: [...base10, ...Array.from({ length: 15 }, (_, i) => (i % 2 === 0 ? 0.4 : -0.4))],
+    timestamps: Array.from({ length: 25 }, (_, i) => i),
+    rowIndices: Array.from({ length: 25 }, (_, i) => i),
+    baselineMask: Array.from({ length: 25 }, (_, i) => i < 10),
+    chartType: 'imr',
+  });
+  assert.ok(r7.violations.some((v) => v.rule.includes('Rule 7')), 'Rule 7 expected for alternating PID hunting');
+
+  const r8 = computeSpcChart({
+    column: 'R8',
+    values: [...base10, 1.4, -1.5, 1.6, -1.4, 1.5, -1.6, 1.4, -1.5],
+    timestamps: Array.from({ length: 18 }, (_, i) => i),
+    rowIndices: Array.from({ length: 18 }, (_, i) => i),
+    baselineMask: Array.from({ length: 18 }, (_, i) => i < 10),
+    chartType: 'imr',
+  });
+  assert.ok(r8.violations.some((v) => v.rule.includes('Rule 8')), 'Rule 8 expected for 8 outside ±1sigma');
+
+  // Discontinuous baseline MR must NOT stitch across excluded fault gap
+  const discVals: number[] = [];
+  const discMask: boolean[] = [];
+  for (let i = 0; i < n; i++) {
+    if (i < 10) {
+      discVals.push(10 + (i % 2 === 0 ? 0 : 1.128)); // MR = 1.128 -> sigma_within = 1.0
+      discMask.push(true);
+    } else if (i < 20) {
+      discVals.push(500); // excluded fault segment
+      discMask.push(false);
+    } else {
+      discVals.push(110 + (i % 2 === 0 ? 0 : 1.128)); // shifted normal segment, MR still 1.128 inside segment
+      discMask.push(true);
+    }
+  }
+  const discSpc = computeSpcChart({
+    column: 'DISC',
+    values: discVals,
+    timestamps: ts,
+    rowIndices: idx,
+    baselineMask: discMask,
+    chartType: 'imr',
+  });
+  assert.ok(
+    Math.abs(discSpc.sigma_within - 1.0) < 1e-3,
+    `Discontinuous baseline MR should stay 1.0 without gap stitching, got ${discSpc.sigma_within}`
+  );
+});
+
+test('One-sided specification limits, ISO 22514-2 non-normal capability, and OLS residual diagnostics', () => {
+  const rng = new SeededRandom(404);
+  // Right-skewed impurity dataset (USL-only <= 5.0%)
+  const skewed = Array.from({ length: 300 }, () => -Math.log(Math.max(1e-6, rng.next())));
+  const capUslOnly = computeCapability({
+    column: 'Impurity_pct',
+    values: skewed,
+    lsl: null,
+    usl: 5.0,
+  });
+  assert.equal(capUslOnly.lsl, null);
+  assert.equal(capUslOnly.usl, 5);
+  assert.equal(capUslOnly.cp, null);
+  assert.ok(Number.isFinite(capUslOnly.cpu) && capUslOnly.cpk === capUslOnly.cpu);
+  assert.equal(capUslOnly.ppm_below_lsl_expected, 0);
+  assert.equal(capUslOnly.is_normal, false);
+  assert.ok(capUslOnly.non_normal_capability, 'non_normal_capability must be populated');
+  assert.equal(capUslOnly.non_normal_capability?.cp, null);
+  assert.ok(
+    capUslOnly.non_normal_capability?.cpk !== null && Number.isFinite(capUslOnly.non_normal_capability!.cpk),
+    'USL-only non-normal Cpk must be finite'
+  );
+
+  // LSL-only purity dataset (LSL >= 95%)
+  const purity = Array.from({ length: 200 }, () => 98.5 + rng.normal(0, 0.5));
+  const capLslOnly = computeCapability({
+    column: 'Purity_pct',
+    values: purity,
+    lsl: 95.0,
+    usl: null,
+  });
+  assert.equal(capLslOnly.usl, null);
+  assert.equal(capLslOnly.cp, null);
+  assert.ok(Number.isFinite(capLslOnly.cpl) && capLslOnly.cpk === capLslOnly.cpl);
+  assert.equal(capLslOnly.ppm_above_usl_expected, 0);
+  assert.ok(capLslOnly.non_normal_capability?.cpk !== null);
+
+  // OLS regression diagnostics: positive autocorrelation + injected |z| > 3 outlier
+  const n = 80;
+  const X: number[][] = [];
+  const y: number[] = [];
+  const rowIndices: number[] = [];
+  let ePrev = 0;
+  for (let i = 0; i < n; i++) {
+    const x1 = i * 0.25;
+    ePrev = 0.85 * ePrev + rng.normal(0, 0.15);
+    let yi = 5 + 2 * x1 + ePrev;
+    if (i === 40) yi += 15; // unmistakable >3sigma outlier
+    X.push([x1]);
+    y.push(yi);
+    rowIndices.push(i + 100);
+  }
+  const reg = computeRegression({
+    responseName: 'Y',
+    predictorNames: ['X1'],
+    y,
+    X,
+    rowIndices,
+  });
+  assert.ok(reg.diagnostics, 'regression.diagnostics must be populated');
+  assert.ok(reg.diagnostics!.durbin_watson >= 0 && reg.diagnostics!.durbin_watson <= 4);
+  assert.ok(reg.diagnostics!.outlier_count >= 1, 'Expected at least 1 outlier');
+  assert.ok(
+    reg.diagnostics!.outlier_indices.includes(140),
+    `Expected outlier at row_index 140, got ${reg.diagnostics!.outlier_indices}`
+  );
+});
+

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import zlib from 'node:zlib';
 import { createApiApp } from '../server.ts';
+import { createProjectStore } from './storage/ProjectStore.ts';
 import { store } from './store.ts';
 
 async function withServer(
@@ -227,6 +228,23 @@ describe('P0-4: Persistent Project Save / Export / Import (.procsense.json)', ()
       });
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('defaults createProjectStore to local filesystem persistence when DATA_DIR is unset and supports :memory: opt-in', () => {
+    const memStore = createProjectStore(':memory:');
+    assert.equal(memStore.backendName, 'memory');
+
+    const defaultDir = path.resolve(process.cwd(), '.procsense_data');
+    const existedBefore = fs.existsSync(defaultDir);
+    try {
+      const defaultStore = createProjectStore('');
+      assert.equal(defaultStore.backendName, 'filesystem');
+      assert.equal(fs.existsSync(path.join(defaultDir, 'projects')), true);
+    } finally {
+      if (!existedBefore) {
+        fs.rmSync(defaultDir, { recursive: true, force: true });
+      }
     }
   });
 });

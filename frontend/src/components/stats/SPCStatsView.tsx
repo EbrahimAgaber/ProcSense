@@ -21,6 +21,13 @@ type StatsTab = 'spc' | 'capability' | 'regression';
 const LIGHT_INPUT_CLASS =
   'rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 font-mono text-xs text-piw-ink transition-colors focus:border-piw-accent focus:outline-none';
 
+const ONE_SIDED_SPEC_SENTINEL = 1e18;
+
+function fmtOptNum(val: number | null | undefined, digits = 2): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return '—';
+  return val.toFixed(digits);
+}
+
 function csvEscape(value: string | number | null | undefined): string {
   if (value === null || value === undefined) return '';
   const str = String(value);
@@ -79,7 +86,8 @@ export const SPCStatsView: React.FC = () => {
   const regressionResult = useWorkbenchStore((s) => s.regressionResult);
   const setRegressionResult = useWorkbenchStore((s) => s.setRegressionResult);
 
-  const [tab, setTab] = useState<StatsTab>('spc');
+  const tab = useWorkbenchStore((s) => s.statsActiveTab);
+  const setTab = useWorkbenchStore((s) => s.setStatsActiveTab);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const autoRanRef = useRef<string | null>(null);
@@ -167,6 +175,8 @@ export const SPCStatsView: React.FC = () => {
   const [ewmaL, setEwmaL] = useState<number>(3.0);
   const [cusumK, setCusumK] = useState<number>(0.5);
   const [cusumH, setCusumH] = useState<number>(5.0);
+  const [cusumResetAfterSignal, setCusumResetAfterSignal] = useState<boolean>(false);
+  const [cusumFir, setCusumFir] = useState<boolean>(false);
   const [useNormalBaseline, setUseNormalBaseline] = useState<boolean>(true);
   const [useBaselineWindow, setUseBaselineWindow] = useState<boolean>(false);
   const [baselineStartRow, setBaselineStartRow] = useState<number>(0);
@@ -178,13 +188,25 @@ export const SPCStatsView: React.FC = () => {
       setTab('spc');
       setFocusedSpcColumn(null);
     }
-  }, [focusedSpcColumn, numericCols, setFocusedSpcColumn]);
+  }, [focusedSpcColumn, numericCols, setFocusedSpcColumn, setTab]);
 
-  // Capability state
+  // Capability state (string inputs allow leaving LSL or USL blank for one-sided specs)
   const [capColumn, setCapColumn] = useState<string>(() => capabilityResult?.column ?? 'LT-101');
-  const [lsl, setLsl] = useState<number>(() => capabilityResult?.lsl ?? 48);
-  const [usl, setUsl] = useState<number>(() => capabilityResult?.usl ?? 70);
-  const [target, setTarget] = useState<number>(() => capabilityResult?.target ?? 59);
+  const [lslInput, setLslInput] = useState<string>(() =>
+    capabilityResult?.lsl !== null && capabilityResult?.lsl !== undefined && Number.isFinite(capabilityResult.lsl)
+      ? String(capabilityResult.lsl)
+      : '48'
+  );
+  const [uslInput, setUslInput] = useState<string>(() =>
+    capabilityResult?.usl !== null && capabilityResult?.usl !== undefined && Number.isFinite(capabilityResult.usl)
+      ? String(capabilityResult.usl)
+      : '70'
+  );
+  const [targetInput, setTargetInput] = useState<string>(() =>
+    capabilityResult?.target !== null && capabilityResult?.target !== undefined && Number.isFinite(capabilityResult.target)
+      ? String(capabilityResult.target)
+      : '59'
+  );
   const [capNormalOnly, setCapNormalOnly] = useState<boolean>(true);
   const [limitsAutoPopulated, setLimitsAutoPopulated] = useState<boolean>(false);
 
@@ -203,18 +225,18 @@ export const SPCStatsView: React.FC = () => {
       const spec = colToSpec[colName];
       const summary = dataset?.columns.find((c) => c.name === colName);
       if (spec && spec.lo !== undefined && spec.hi !== undefined && spec.hi > spec.lo) {
-        setLsl(Number(spec.lo.toFixed(3)));
-        setUsl(Number(spec.hi.toFixed(3)));
-        setTarget(Number(((spec.lo + spec.hi) / 2).toFixed(3)));
+        setLslInput(String(Number(spec.lo.toFixed(3))));
+        setUslInput(String(Number(spec.hi.toFixed(3))));
+        setTargetInput(String(Number(((spec.lo + spec.hi) / 2).toFixed(3))));
         setLimitsAutoPopulated(true);
         return;
       }
       setLimitsAutoPopulated(false);
       if (summary && summary.mean !== null && summary.mean !== undefined) {
         const std = Math.max(summary.std ?? 1, 0.05);
-        setLsl(Number((summary.mean - 3 * std).toFixed(3)));
-        setUsl(Number((summary.mean + 3 * std).toFixed(3)));
-        setTarget(Number(summary.mean.toFixed(3)));
+        setLslInput(String(Number((summary.mean - 3 * std).toFixed(3))));
+        setUslInput(String(Number((summary.mean + 3 * std).toFixed(3))));
+        setTargetInput(String(Number(summary.mean.toFixed(3))));
       }
     },
     [colToSpec, dataset]
@@ -279,7 +301,7 @@ export const SPCStatsView: React.FC = () => {
       setLoading(true);
       setError(null);
       try {
-        const res = await api.runSPC({
+        const spcPayload = {
           dataset_id: dataset.dataset_id,
           column: col,
           chart_type: chartType,
@@ -288,12 +310,15 @@ export const SPCStatsView: React.FC = () => {
           ewma_L: ewmaL,
           cusum_k: cusumK,
           cusum_h: cusumH,
+          cusum_reset_after_signal: cusumResetAfterSignal,
+          cusum_fir: cusumFir,
           label_column: useBaselineWindow ? undefined : labelCol || undefined,
           normal_label: 'Normal',
           use_normal_baseline: useBaselineWindow ? false : useNormalBaseline,
           baseline_start_row: useBaselineWindow ? baselineStartRow : undefined,
           baseline_end_row: useBaselineWindow ? baselineEndRow : undefined,
-        });
+        };
+        const res = await api.runSPC(spcPayload as Parameters<typeof api.runSPC>[0]);
         setSpcResult(res);
       } catch (e) {
         setError(e instanceof Error ? e.message : 'SPC calculation failed.');
@@ -310,6 +335,8 @@ export const SPCStatsView: React.FC = () => {
       ewmaL,
       cusumK,
       cusumH,
+      cusumResetAfterSignal,
+      cusumFir,
       labelCol,
       useNormalBaseline,
       useBaselineWindow,
@@ -330,19 +357,39 @@ export const SPCStatsView: React.FC = () => {
 
   const handleRunCapability = async () => {
     if (!dataset || !capColumn) return;
-    if (!Number.isFinite(lsl) || !Number.isFinite(usl) || lsl >= usl) {
+    const hasLsl = lslInput.trim() !== '';
+    const hasUsl = uslInput.trim() !== '';
+    const hasTarget = targetInput.trim() !== '';
+    const parsedLsl = hasLsl ? Number(lslInput) : Number.NaN;
+    const parsedUsl = hasUsl ? Number(uslInput) : Number.NaN;
+    const parsedTarget = hasTarget ? Number(targetInput) : Number.NaN;
+
+    if (!hasLsl && !hasUsl) {
+      setError('Enter at least one specification limit (LSL, USL, or both).');
+      return;
+    }
+    if (hasLsl && !Number.isFinite(parsedLsl)) {
+      setError('Lower Spec Limit (LSL) must be a valid number or left blank.');
+      return;
+    }
+    if (hasUsl && !Number.isFinite(parsedUsl)) {
+      setError('Upper Spec Limit (USL) must be a valid number or left blank.');
+      return;
+    }
+    if (hasLsl && hasUsl && parsedLsl >= parsedUsl) {
       setError('Lower Spec Limit (LSL) must be strictly less than Upper Spec Limit (USL).');
       return;
     }
+
     setLoading(true);
     setError(null);
     try {
       const res = await api.runCapability({
         dataset_id: dataset.dataset_id,
         column: capColumn,
-        lsl,
-        usl,
-        target,
+        lsl: hasLsl ? parsedLsl : -ONE_SIDED_SPEC_SENTINEL,
+        usl: hasUsl ? parsedUsl : ONE_SIDED_SPEC_SENTINEL,
+        target: hasTarget && Number.isFinite(parsedTarget) ? parsedTarget : undefined,
         label_column: labelCol || undefined,
         normal_label: 'Normal',
         normal_only: capNormalOnly,
@@ -777,6 +824,24 @@ export const SPCStatsView: React.FC = () => {
                         className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
                       />
                     </div>
+                    <label className="flex cursor-pointer items-center gap-1.5 pb-1.5 text-xs text-piw-inkSecondary">
+                      <input
+                        type="checkbox"
+                        checked={cusumResetAfterSignal}
+                        onChange={(e) => setCusumResetAfterSignal(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-piw-borderStrong accent-piw-accent"
+                      />
+                      Reset after signal
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-1.5 pb-1.5 text-xs text-piw-inkSecondary">
+                      <input
+                        type="checkbox"
+                        checked={cusumFir}
+                        onChange={(e) => setCusumFir(e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-piw-borderStrong accent-piw-accent"
+                      />
+                      Fast Initial Response (FIR)
+                    </label>
                   </>
                 )}
 
@@ -854,6 +919,35 @@ export const SPCStatsView: React.FC = () => {
 
               {spcResult && (
                 <>
+                  {(() => {
+                    const spcAc = spcResult as typeof spcResult & {
+                      acf1?: number;
+                      autocorrelation_warning?: string | null;
+                    };
+                    if (!spcAc.autocorrelation_warning) return null;
+                    return (
+                      <div
+                        role="status"
+                        className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 shadow-xs"
+                      >
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                        <div>
+                          <div className="font-semibold">
+                            Autocorrelation Warning
+                            {spcAc.acf1 !== undefined && Number.isFinite(spcAc.acf1) && (
+                              <span className="ml-2 rounded bg-amber-200/70 px-1.5 py-0.5 font-mono text-[11px] tabular-nums">
+                                Lag-1 ACF (r₁) = {spcAc.acf1.toFixed(3)}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-amber-900">
+                            {spcAc.autocorrelation_warning}
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* 4-Column Hairline KPI Strip */}
                   <div
                     className={`grid grid-cols-2 divide-y divide-piw-border overflow-hidden rounded-xl border border-piw-border bg-piw-surface shadow-xs ${
@@ -1049,9 +1143,10 @@ export const SPCStatsView: React.FC = () => {
                     id="cap-lsl"
                     type="number"
                     step="any"
-                    value={lsl}
+                    placeholder="Optional"
+                    value={lslInput}
                     onChange={(e) => {
-                      setLsl(Number(e.target.value));
+                      setLslInput(e.target.value);
                       setLimitsAutoPopulated(false);
                     }}
                     className={`w-24 tabular-nums ${LIGHT_INPUT_CLASS}`}
@@ -1066,9 +1161,10 @@ export const SPCStatsView: React.FC = () => {
                     id="cap-target"
                     type="number"
                     step="any"
-                    value={target}
+                    placeholder="Optional"
+                    value={targetInput}
                     onChange={(e) => {
-                      setTarget(Number(e.target.value));
+                      setTargetInput(e.target.value);
                       setLimitsAutoPopulated(false);
                     }}
                     className={`w-24 tabular-nums ${LIGHT_INPUT_CLASS}`}
@@ -1083,9 +1179,10 @@ export const SPCStatsView: React.FC = () => {
                     id="cap-usl"
                     type="number"
                     step="any"
-                    value={usl}
+                    placeholder="Optional"
+                    value={uslInput}
                     onChange={(e) => {
-                      setUsl(Number(e.target.value));
+                      setUslInput(e.target.value);
                       setLimitsAutoPopulated(false);
                     }}
                     className={`w-24 tabular-nums ${LIGHT_INPUT_CLASS}`}
@@ -1122,6 +1219,35 @@ export const SPCStatsView: React.FC = () => {
 
               {capabilityResult && (
                 <>
+                  {(() => {
+                    const capAc = capabilityResult as typeof capabilityResult & {
+                      acf1?: number;
+                      autocorrelation_warning?: string | null;
+                    };
+                    if (!capAc.autocorrelation_warning) return null;
+                    return (
+                      <div
+                        role="status"
+                        className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 shadow-xs"
+                      >
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                        <div>
+                          <div className="font-semibold">
+                            Autocorrelation Warning
+                            {capAc.acf1 !== undefined && Number.isFinite(capAc.acf1) && (
+                              <span className="ml-2 rounded bg-amber-200/70 px-1.5 py-0.5 font-mono text-[11px] tabular-nums">
+                                Lag-1 ACF (r₁) = {capAc.acf1.toFixed(3)}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-amber-900">
+                            {capAc.autocorrelation_warning}
+                          </p>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* 5-Column Hairline KPI Strip */}
                   <div
                     className={`grid grid-cols-2 divide-y divide-piw-border overflow-hidden rounded-xl border border-piw-border bg-piw-surface shadow-xs ${
@@ -1131,15 +1257,17 @@ export const SPCStatsView: React.FC = () => {
                     <div className="p-4">
                       <div className="text-[11px] font-medium text-piw-inkMuted">Cp (Potential)</div>
                       <div className="mt-1 font-mono tabular-nums text-2xl font-bold text-piw-accent">
-                        {capabilityResult.cp.toFixed(2)}
+                        {fmtOptNum(capabilityResult.cp, 2)}
                       </div>
-                      <div className="mt-0.5 text-[10px] text-piw-inkMuted">Within-σ spread</div>
+                      <div className="mt-0.5 text-[10px] text-piw-inkMuted">
+                        {Number.isFinite(capabilityResult.cp) ? 'Within-σ spread' : 'One-sided spec'}
+                      </div>
                     </div>
 
                     <div className="p-4">
                       <div className="text-[11px] font-medium text-piw-inkMuted">Cpk (Actual)</div>
                       <div className={`mt-1 font-mono tabular-nums text-2xl font-bold ${cpkColor}`}>
-                        {capabilityResult.cpk.toFixed(2)}
+                        {fmtOptNum(capabilityResult.cpk, 2)}
                       </div>
                       <div className="mt-0.5 text-[10px] text-piw-inkMuted">
                         {capabilityResult.cpk >= 1.33
@@ -1153,10 +1281,10 @@ export const SPCStatsView: React.FC = () => {
                     <div className="p-4">
                       <div className="text-[11px] font-medium text-piw-inkMuted">Ppk (Overall)</div>
                       <div className="mt-1 font-mono tabular-nums text-2xl font-bold text-piw-ink">
-                        {capabilityResult.ppk.toFixed(2)}
+                        {fmtOptNum(capabilityResult.ppk, 2)}
                       </div>
                       <div className="mt-0.5 font-mono tabular-nums text-[10px] text-piw-inkMuted">
-                        Pp = {capabilityResult.pp.toFixed(2)} · Cpm = {capabilityResult.cpm.toFixed(2)}
+                        Pp = {fmtOptNum(capabilityResult.pp, 2)} · Cpm = {fmtOptNum(capabilityResult.cpm, 2)}
                       </div>
                     </div>
 
@@ -1207,8 +1335,8 @@ export const SPCStatsView: React.FC = () => {
                           </p>
                         </div>
                         <span className="font-mono tabular-nums text-[11px] text-piw-inkMuted">
-                          LSL {capabilityResult.lsl} · T {capabilityResult.target} · USL{' '}
-                          {capabilityResult.usl}
+                          LSL {fmtOptNum(capabilityResult.lsl, 3)} · T {fmtOptNum(capabilityResult.target, 3)} · USL{' '}
+                          {fmtOptNum(capabilityResult.usl, 3)}
                         </span>
                       </div>
                       <PlotlyChart
@@ -1248,65 +1376,89 @@ export const SPCStatsView: React.FC = () => {
                           legend: { orientation: 'h', y: 1.18 },
                           margin: { t: 44 },
                           shapes: [
-                            {
-                              type: 'line',
-                              x0: capabilityResult.lsl,
-                              x1: capabilityResult.lsl,
-                              y0: 0,
-                              y1: 1,
-                              yref: 'paper',
-                              line: { color: '#DC2626', width: 1.6, dash: 'dash' },
-                            },
-                            {
-                              type: 'line',
-                              x0: capabilityResult.usl,
-                              x1: capabilityResult.usl,
-                              y0: 0,
-                              y1: 1,
-                              yref: 'paper',
-                              line: { color: '#DC2626', width: 1.6, dash: 'dash' },
-                            },
-                            {
-                              type: 'line',
-                              x0: capabilityResult.target,
-                              x1: capabilityResult.target,
-                              y0: 0,
-                              y1: 1,
-                              yref: 'paper',
-                              line: { color: '#15803D', width: 1.4, dash: 'dot' },
-                            },
+                            ...(Number.isFinite(capabilityResult.lsl)
+                              ? [
+                                  {
+                                    type: 'line',
+                                    x0: capabilityResult.lsl,
+                                    x1: capabilityResult.lsl,
+                                    y0: 0,
+                                    y1: 1,
+                                    yref: 'paper',
+                                    line: { color: '#DC2626', width: 1.6, dash: 'dash' },
+                                  },
+                                ]
+                              : []),
+                            ...(Number.isFinite(capabilityResult.usl)
+                              ? [
+                                  {
+                                    type: 'line',
+                                    x0: capabilityResult.usl,
+                                    x1: capabilityResult.usl,
+                                    y0: 0,
+                                    y1: 1,
+                                    yref: 'paper',
+                                    line: { color: '#DC2626', width: 1.6, dash: 'dash' },
+                                  },
+                                ]
+                              : []),
+                            ...(Number.isFinite(capabilityResult.target)
+                              ? [
+                                  {
+                                    type: 'line',
+                                    x0: capabilityResult.target,
+                                    x1: capabilityResult.target,
+                                    y0: 0,
+                                    y1: 1,
+                                    yref: 'paper',
+                                    line: { color: '#15803D', width: 1.4, dash: 'dot' },
+                                  },
+                                ]
+                              : []),
                           ],
                           annotations: [
-                            {
-                              x: capabilityResult.lsl,
-                              y: 1.02,
-                              yref: 'paper',
-                              text: `LSL (${capabilityResult.lsl})`,
-                              showarrow: false,
-                              xanchor: 'center',
-                              yanchor: 'bottom',
-                              font: { size: 10, color: '#DC2626', family: 'IBM Plex Mono, monospace' },
-                            },
-                            {
-                              x: capabilityResult.target,
-                              y: 1.02,
-                              yref: 'paper',
-                              text: `Target (${capabilityResult.target})`,
-                              showarrow: false,
-                              xanchor: 'center',
-                              yanchor: 'bottom',
-                              font: { size: 10, color: '#15803D', family: 'IBM Plex Mono, monospace' },
-                            },
-                            {
-                              x: capabilityResult.usl,
-                              y: 1.02,
-                              yref: 'paper',
-                              text: `USL (${capabilityResult.usl})`,
-                              showarrow: false,
-                              xanchor: 'center',
-                              yanchor: 'bottom',
-                              font: { size: 10, color: '#DC2626', family: 'IBM Plex Mono, monospace' },
-                            },
+                            ...(Number.isFinite(capabilityResult.lsl)
+                              ? [
+                                  {
+                                    x: capabilityResult.lsl,
+                                    y: 1.02,
+                                    yref: 'paper',
+                                    text: `LSL (${capabilityResult.lsl})`,
+                                    showarrow: false,
+                                    xanchor: 'center',
+                                    yanchor: 'bottom',
+                                    font: { size: 10, color: '#DC2626', family: 'IBM Plex Mono, monospace' },
+                                  },
+                                ]
+                              : []),
+                            ...(Number.isFinite(capabilityResult.target)
+                              ? [
+                                  {
+                                    x: capabilityResult.target,
+                                    y: 1.02,
+                                    yref: 'paper',
+                                    text: `Target (${capabilityResult.target})`,
+                                    showarrow: false,
+                                    xanchor: 'center',
+                                    yanchor: 'bottom',
+                                    font: { size: 10, color: '#15803D', family: 'IBM Plex Mono, monospace' },
+                                  },
+                                ]
+                              : []),
+                            ...(Number.isFinite(capabilityResult.usl)
+                              ? [
+                                  {
+                                    x: capabilityResult.usl,
+                                    y: 1.02,
+                                    yref: 'paper',
+                                    text: `USL (${capabilityResult.usl})`,
+                                    showarrow: false,
+                                    xanchor: 'center',
+                                    yanchor: 'bottom',
+                                    font: { size: 10, color: '#DC2626', family: 'IBM Plex Mono, monospace' },
+                                  },
+                                ]
+                              : []),
                           ],
                         }}
                       />
@@ -1469,10 +1621,10 @@ export const SPCStatsView: React.FC = () => {
                       <h3 className="mb-2.5 text-xs font-semibold text-piw-ink">Capability Indices</h3>
                       <dl className="space-y-1.5 font-mono tabular-nums text-[11px]">
                         {[
-                          ['Cp (Potential)', capabilityResult.cp.toFixed(3)],
-                          ['CPL / CPU', `${capabilityResult.cpl.toFixed(3)} / ${capabilityResult.cpu.toFixed(3)}`],
-                          ['Pp / Ppk (Overall)', `${capabilityResult.pp.toFixed(3)} / ${capabilityResult.ppk.toFixed(3)}`],
-                          ['Cpm (Taguchi Target)', capabilityResult.cpm.toFixed(3)],
+                          ['Cp (Potential)', fmtOptNum(capabilityResult.cp, 3)],
+                          ['CPL / CPU', `${fmtOptNum(capabilityResult.cpl, 3)} / ${fmtOptNum(capabilityResult.cpu, 3)}`],
+                          ['Pp / Ppk (Overall)', `${fmtOptNum(capabilityResult.pp, 3)} / ${fmtOptNum(capabilityResult.ppk, 3)}`],
+                          ['Cpm (Taguchi Target)', fmtOptNum(capabilityResult.cpm, 3)],
                         ].map(([k, v]) => (
                           <div key={k} className="flex justify-between border-b border-piw-border/60 pb-1 last:border-0">
                             <dt className="font-sans text-piw-inkMuted">{k}</dt>

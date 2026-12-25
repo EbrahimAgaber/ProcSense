@@ -452,6 +452,88 @@ function inferExperimentalRegion(
 }
 
 /**
+ * Check whether a coded factor vector lies inside the inferred experimental region
+ * (prevents spherical CCD / Box-Behnken surface grids from extrapolating to corners).
+ */
+function isInsideRegion(x: number[], region: ExperimentalRegion, tol = 1e-6): boolean {
+  const k = x.length;
+  if (region.kind === 'cuboidal') {
+    for (let j = 0; j < k; j++) {
+      if (Math.abs(x[j]) > region.boxBound + tol) return false;
+    }
+    return true;
+  }
+  let normSq = 0;
+  for (let j = 0; j < k; j++) {
+    if (region.kind === 'box_behnken' && Math.abs(x[j]) > region.boxBound + tol) {
+      return false;
+    }
+    normSq += x[j] * x[j];
+  }
+  return Math.sqrt(normSq) <= region.radius + tol;
+}
+
+/**
+ * Detect fractional-factorial defining relations (Resolution III / IV) and
+ * produce a human-readable aliasing / confounding warning.
+ */
+function detectAliasingNote(
+  validRuns: DOERunRow[],
+  factors: DOEFactorSpec[],
+  requestedOrder: RSMModelOrder | undefined,
+  fittedOrder: RSMModelOrder
+): string | undefined {
+  const k = factors.length;
+  if (k >= 3) {
+    const cornerSigns = new Map<string, number>();
+    let hasAxial = false;
+    for (const r of validRuns) {
+      let allUnit = true;
+      let nonZero = 0;
+      const keyParts: string[] = [];
+      let prod = 1;
+      for (const f of factors) {
+        const v = r.coded[f.id] ?? 0;
+        if (Math.abs(v) > 1e-3) nonZero++;
+        if (Math.abs(Math.abs(v) - 1) > 0.05) {
+          allUnit = false;
+        } else {
+          const s = v >= 0 ? 1 : -1;
+          prod *= s;
+          keyParts.push(s > 0 ? '+' : '-');
+        }
+      }
+      if (nonZero === 1) hasAxial = true;
+      if (allUnit) {
+        cornerSigns.set(keyParts.join(''), prod);
+      }
+    }
+
+    const fullCorners = 1 << k;
+    if (!hasAxial && cornerSigns.size > 0 && cornerSigns.size <= fullCorners / 2) {
+      const signs = new Set(cornerSigns.values());
+      if (signs.size === 1) {
+        const signChar = signs.has(1) ? '+' : '−';
+        const word = factors.map((f) => f.id).join('');
+        if (k === 3) {
+          const [a, b, c] = factors.map((f) => f.id);
+          return `Resolution III fractional factorial (2^(3−1), defining relation I = ${signChar}${word}): Main effects are aliased with two-factor interactions (${a} = ${signChar}${b}${c}, ${b} = ${signChar}${a}${c}, ${c} = ${signChar}${a}${b}). Augment to a full factorial or CCD before interpreting interactions.`;
+        }
+        if (k === 4) {
+          const [a, b, c, d] = factors.map((f) => f.id);
+          return `Resolution IV fractional factorial (2^(4−1), defining relation I = ${signChar}${word}): Main effects are clear of 2FI, but two-factor interactions are confounded in pairs (${a}${b} = ${signChar}${c}${d}, ${a}${c} = ${signChar}${b}${d}, ${a}${d} = ${signChar}${b}${c}).`;
+        }
+      }
+    }
+  }
+
+  if (requestedOrder && requestedOrder !== fittedOrder) {
+    return `Requested '${requestedOrder}' model was stepped down to '${fittedOrder}' because the experimental design lacks estimable degrees of freedom or has aliased/collinear higher-order terms.`;
+  }
+  return undefined;
+}
+
+/**
  * Exact Euclidean projection onto the inferred experimental region:
  *  - cuboidal: clamp each coordinate to [-boxBound, boxBound]
  *  - spherical: radial scale onto ||x||_2 <= radius
@@ -984,17 +1066,30 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     for (let ix = 0; ix < gridN; ix++) {
       const cx = -xBound + (2 * xBound * ix) / (gridN - 1);
       const pt = { ...holdCoded, [xFactor.id]: cx, [yFactor.id]: cy };
-      zRow.push(roundTo(predictCoded(pt), 3));
+      const ptVec = factors.map((f) => pt[f.id] ?? 0);
+      if (!isInsideRegion(ptVec, region)) {
+        zRow.push(null as unknown as number);
+      } else {
+        zRow.push(roundTo(predictCoded(pt), 3));
+      }
     }
     surfZ.push(zRow);
   }
 
-  const profilerSlices: RSMProfileSlice[] = factors.map((f) => {
-    const b = region.boxBound;
+  const profilerSlices: RSMProfileSlice[] = factors.map((f, fIdx) => {
+    let sliceBound = region.boxBound;
+    if (region.kind === 'spherical' || region.kind === 'box_behnken') {
+      let otherSq = 0;
+      for (let j = 0; j < k; j++) {
+        if (j !== fIdx) otherSq += bestVec[j] * bestVec[j];
+      }
+      const radialLimit = Math.sqrt(Math.max(0, region.radius * region.radius - otherSq));
+      sliceBound = Math.min(region.boxBound, radialLimit);
+    }
     const xs: number[] = [];
     const ys: number[] = [];
     for (let s = 0; s < 21; s++) {
-      const cv = -b + (2 * b * s) / 20;
+      const cv = -sliceBound + (2 * sliceBound * s) / 20;
       const pt = { ...bestCoded, [f.id]: cv };
       xs.push(codedToNatural(cv, f));
       ys.push(roundTo(predictCoded(pt), 3));
@@ -1008,6 +1103,8 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
       opt_natural: optNatural[f.id],
     };
   });
+
+  const aliasingNote = detectAliasingNote(validRuns, factors, req.model_order, modelOrder);
 
   return {
     response_name: responseName,
@@ -1037,6 +1134,7 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     surface_z: surfZ,
     optimization,
     profiler_slices: profilerSlices,
+    ...(aliasingNote ? { aliasing_note: aliasingNote } : {}),
   };
 }
 
@@ -1497,6 +1595,7 @@ export function analyzeMultiResponseRsm(
   }
 
   let feasibleCells = 0;
+  let inRegionCells = 0;
   for (let iy = 0; iy < gridN; iy++) {
     const cy = -bound + (2 * bound * iy) / (gridN - 1);
     surfY.push(codedToNatural(cy, yFactor));
@@ -1510,6 +1609,16 @@ export function analyzeMultiResponseRsm(
       const pt = holdVec.slice();
       pt[xIdx] = cx;
       pt[yIdx] = cy;
+      const inRegion = isInsideRegion(pt, region);
+      if (!inRegion) {
+        dRow.push(0);
+        fRow.push(false);
+        for (const m of fittedModels) {
+          respRows[m.spec.id].push(null as unknown as number);
+        }
+        continue;
+      }
+      inRegionCells++;
       const ev = evalComposite(pt);
       const isCellFeasible = ev.D > 1e-9;
       if (isCellFeasible) feasibleCells++;
@@ -1540,7 +1649,7 @@ export function analyzeMultiResponseRsm(
     surface_y_natural: surfY,
     desirability_grid: desirabilityGrid,
     feasible_mask: feasibleMask,
-    feasible_fraction: roundTo(feasibleCells / (gridN * gridN), 4),
+    feasible_fraction: inRegionCells > 0 ? roundTo(feasibleCells / inRegionCells, 4) : 0,
     response_grids: responseGrids,
   };
 }

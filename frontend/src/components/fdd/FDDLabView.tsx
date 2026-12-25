@@ -5,11 +5,20 @@ import {
   Brain,
   Database,
   Gauge,
+  HardDrive,
   Play,
+  Save,
   ShieldAlert,
+  Trash2,
   Waves,
 } from 'lucide-react';
-import { api } from '../../api/client';
+import {
+  api,
+  type PLSResultWithDiagnostics,
+  type SavedModelMetadata,
+  type SaveModelPayload,
+  type ScoreSavedModelResponse,
+} from '../../api/client';
 import { defaultInstrumentSigma, inferInstrumentClass } from '../../data/defaultCstrFlowsheet';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { InstrumentClass } from '../../types';
@@ -24,6 +33,63 @@ const LIGHT_INPUT_CLASS =
 function formatRate(val: number | null | undefined, decimals = 2): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return 'N/A';
   return `${(val * 100).toFixed(decimals)}%`;
+}
+
+/**
+ * Builds an orthonormal basis of size A x p starting from unit vector v0 (Gram-Schmidt)
+ * so persisted PLS soft-sensor payloads carry valid projection matrices alongside exact beta.
+ */
+function buildOrthonormalBasis(v0: number[], aCount: number): number[][] {
+  const p = v0.length;
+  const basis: number[][] = [];
+  const normalize = (vec: number[]): number[] | null => {
+    const norm = Math.sqrt(vec.reduce((acc, v) => acc + v * v, 0));
+    if (norm < 1e-12) return null;
+    return vec.map((v) => v / norm);
+  };
+  const projectOut = (vec: number[]): number[] => {
+    const out = vec.slice();
+    for (const b of basis) {
+      let dot = 0;
+      for (let j = 0; j < p; j++) dot += out[j] * b[j];
+      for (let j = 0; j < p; j++) out[j] -= dot * b[j];
+    }
+    return out;
+  };
+
+  const first = normalize(v0);
+  if (first) basis.push(first);
+  for (let j = 0; j < p && basis.length < aCount; j++) {
+    const e = new Array<number>(p).fill(0);
+    e[j] = 1;
+    const ortho = normalize(projectOut(e));
+    if (ortho) basis.push(ortho);
+  }
+  return basis;
+}
+
+function getTopAlarmedRbcSensor(score: ScoreSavedModelResponse): string | null {
+  const sensors = score.top_rbc_sensors;
+  if (!sensors || sensors.length === 0) return null;
+  const counts = new Map<string, number>();
+  for (let i = 0; i < sensors.length; i++) {
+    const alarmed = Boolean(score.t2_alarm?.[i] || score.spe_alarm?.[i]);
+    if (!alarmed) continue;
+    const s = sensors[i];
+    if (s) counts.set(s, (counts.get(s) ?? 0) + 1);
+  }
+  if (counts.size === 0) {
+    return sensors[sensors.length - 1] ?? null;
+  }
+  let best: string | null = null;
+  let bestCount = -1;
+  for (const [sensor, cnt] of counts.entries()) {
+    if (cnt > bestCount) {
+      best = sensor;
+      bestCount = cnt;
+    }
+  }
+  return best;
 }
 
 export const FDDLabView: React.FC = () => {
@@ -46,7 +112,8 @@ export const FDDLabView: React.FC = () => {
   const noiseResult = useWorkbenchStore((s) => s.noiseResult);
   const setNoiseResult = useWorkbenchStore((s) => s.setNoiseResult);
 
-  const [tab, setTab] = useState<FddTab>('pca');
+  const tab = useWorkbenchStore((s) => s.fddActiveTab);
+  const setTab = useWorkbenchStore((s) => s.setFddActiveTab);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const activeReqRef = useRef<AbortController | null>(null);
@@ -95,9 +162,32 @@ export const FDDLabView: React.FC = () => {
   const [varianceThreshold, setVarianceThreshold] = useState(0.9);
   const [confidence, setConfidence] = useState(0.99);
   const [pcaLagOrder, setPcaLagOrder] = useState(0);
+  const [alarmPersistenceSteps, setAlarmPersistenceSteps] = useState(1);
   const [useBaselineWindow, setUseBaselineWindow] = useState(false);
   const [baselineStartRow, setBaselineStartRow] = useState(0);
   const [baselineEndRow, setBaselineEndRow] = useState(200);
+
+  // Sprint 3: Local Model Library & Out-of-Sample Scoring state
+  const [savedModels, setSavedModels] = useState<SavedModelMetadata[]>([]);
+  const [modelStorageBackend, setModelStorageBackend] = useState<string>('filesystem');
+  const [saveModelName, setSaveModelName] = useState<string>('');
+  const [modelActionBusy, setModelActionBusy] = useState<boolean>(false);
+  const [modelStatusMsg, setModelStatusMsg] = useState<string | null>(null);
+  const [scoreResult, setScoreResult] = useState<ScoreSavedModelResponse | null>(null);
+
+  const refreshSavedModels = async () => {
+    try {
+      const res = await api.listSavedModels();
+      setSavedModels(res.models ?? []);
+      if (res.storage_backend) setModelStorageBackend(res.storage_backend);
+    } catch {
+      // Non-fatal on initial load
+    }
+  };
+
+  useEffect(() => {
+    void refreshSavedModels();
+  }, []);
 
   // PLS Soft-Sensor config (P2-2)
   const [plsTargetCol, setPlsTargetCol] = useState<string>('AT-101');
@@ -190,10 +280,14 @@ export const FDDLabView: React.FC = () => {
           variance_threshold: varianceThreshold,
           confidence,
           lag_order: pcaLagOrder,
+          alarm_persistence_steps: alarmPersistenceSteps,
         },
         signal
       );
       setPcaResult(res);
+      setSaveModelName(
+        `${dataset.filename.replace(/\.[^.]+$/, '')}_${pcaLagOrder > 0 ? `DPCA_h${pcaLagOrder}` : 'PCA'}`
+      );
       const firstAlarm = res.t2_alarms.findIndex((a, idx) => a || res.spe_alarms[idx]);
       const targetIdx = firstAlarm >= 0 ? firstAlarm : replayIndex;
       const contrib = await api.getPCAContributions(res.model_id, targetIdx, signal);
@@ -233,6 +327,9 @@ export const FDDLabView: React.FC = () => {
         signal
       );
       setPlsResult(res);
+      setSaveModelName(
+        `${dataset.filename.replace(/\.[^.]+$/, '')}_PLS_${plsTargetCol}`
+      );
     } catch (e) {
       if ((e as Error).name !== 'AbortError') {
         setError(e instanceof Error ? e.message : 'PLS Soft Sensor calibration failed.');
@@ -326,6 +423,127 @@ export const FDDLabView: React.FC = () => {
       }
     } finally {
       if (!signal.aborted) setLoading(false);
+    }
+  };
+
+  const handleSaveCurrentPcaModel = async () => {
+    if (!pcaResult) return;
+    setModelActionBusy(true);
+    setError(null);
+    setModelStatusMsg(null);
+    try {
+      const name =
+        saveModelName.trim() ||
+        `PCA Monitor (${pcaResult.feature_columns.length} tags, ${pcaResult.n_components} PCs)`;
+      const res = await api.saveModel({
+        pca_model_id: pcaResult.model_id,
+        name,
+        description: `Calibrated on ${dataset?.filename ?? pcaResult.dataset_id} (lag h=${pcaResult.lag_order ?? 0}, persist=${alarmPersistenceSteps})`,
+      });
+      setModelStatusMsg(`Saved PCA model "${res.model.name}" (${res.model.sha256.slice(0, 10)}) to local disk.`);
+      await refreshSavedModels();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to save PCA model.');
+    } finally {
+      setModelActionBusy(false);
+    }
+  };
+
+  const handleSaveCurrentPlsModel = async () => {
+    if (!plsResult || !dataset) return;
+    setModelActionBusy(true);
+    setError(null);
+    setModelStatusMsg(null);
+    try {
+      const plsDiag = plsResult as PLSResultWithDiagnostics;
+      const cols = plsResult.predictor_columns;
+      const colSummaryMap = new Map(dataset.columns.map((c) => [c.name, c]));
+      const vipMap = new Map(plsResult.vip_scores.map((v) => [v.feature, v]));
+
+      const xMean = cols.map((c) => colSummaryMap.get(c)?.mean ?? 0);
+      const xStd = cols.map((c) => {
+        const s = colSummaryMap.get(c)?.std ?? 1;
+        return Math.abs(s) > 1e-9 ? s : 1.0;
+      });
+      const yStdRaw = colSummaryMap.get(plsResult.target_column)?.std ?? 1;
+      const yStd = Math.abs(yStdRaw) > 1e-9 ? yStdRaw : 1.0;
+
+      // Exact algebraic equivalence: yHat = intercept_natural + sum_j coef_natural[j] * x_j
+      let yMean = plsResult.intercept_natural;
+      const beta = cols.map((c, j) => {
+        const coefNat = vipMap.get(c)?.coef_natural ?? 0;
+        yMean += coefNat * xMean[j];
+        return (coefNat * xStd[j]) / yStd;
+      });
+
+      const aCount = Math.max(1, Math.min(plsResult.n_components, cols.length));
+      const pLoadings = buildOrthonormalBasis(beta, aCount);
+      // Transpose A x p -> p x A for wStar
+      const wStar: number[][] = Array.from({ length: cols.length }, (_, j) =>
+        Array.from({ length: aCount }, (__, c) => pLoadings[c][j])
+      );
+
+      const payload: SaveModelPayload = {
+        name:
+          saveModelName.trim() ||
+          `PLS Soft Sensor (${plsResult.target_column}, ${aCount} LVs)`,
+        description: `Calibrated on ${dataset.filename} (Q²=${(plsResult.q2_val * 100).toFixed(1)}%, RMSEP=${plsResult.rmsep.toFixed(4)})`,
+        modelType: 'pls',
+        featureCols: cols,
+        targetCol: plsResult.target_column,
+        nComponents: aCount,
+        xMean,
+        xStd,
+        yMean,
+        yStd,
+        beta,
+        wStar,
+        pLoadings,
+        t2Limit: Math.max(plsResult.t2_limit, 1e-6),
+        speLimit: Math.max(plsDiag.spe_limit ?? 2.5, 0),
+        dmodxLimit: Math.max(plsDiag.dmodx_limit ?? 2.0, 1e-6),
+        sourceDatasetId: dataset.dataset_id,
+        sourceFilename: dataset.filename,
+      };
+      const res = await api.saveModel(payload);
+      setModelStatusMsg(`Saved PLS Soft Sensor "${res.model.name}" (${res.model.sha256.slice(0, 10)}) to local disk.`);
+      await refreshSavedModels();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to save PLS soft sensor.');
+    } finally {
+      setModelActionBusy(false);
+    }
+  };
+
+  const handleScoreSavedModel = async (modelId: string) => {
+    if (!dataset) return;
+    setModelActionBusy(true);
+    setError(null);
+    setModelStatusMsg(null);
+    try {
+      const res = await api.scoreSavedModel(modelId, dataset.dataset_id);
+      setScoreResult(res);
+      setModelStatusMsg(
+        `Scored "${res.model_name ?? res.model_id}" against ${dataset.filename} (${res.n_rows.toLocaleString()} rows).`
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to score saved model against active dataset.');
+    } finally {
+      setModelActionBusy(false);
+    }
+  };
+
+  const handleDeleteSavedModel = async (modelId: string) => {
+    setModelActionBusy(true);
+    setError(null);
+    try {
+      await api.deleteSavedModel(modelId);
+      if (scoreResult?.model_id === modelId) setScoreResult(null);
+      await refreshSavedModels();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to delete saved model.');
+    } finally {
+      setModelActionBusy(false);
     }
   };
 
@@ -572,6 +790,29 @@ export const FDDLabView: React.FC = () => {
                     <option value={4}>h = 4 (Dynamic · 5× lags)</option>
                     <option value={5}>h = 5 (Dynamic · 6× lags)</option>
                   </select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="pca-alarm-persist"
+                    className="mb-1 block text-[11px] font-medium text-piw-inkSecondary"
+                    title="ISA-18.2 on-delay persistence: require N consecutive samples above UCL before latching alarm"
+                  >
+                    On-Delay Persist (N)
+                  </label>
+                  <input
+                    id="pca-alarm-persist"
+                    type="number"
+                    min={1}
+                    max={10}
+                    step={1}
+                    value={alarmPersistenceSteps}
+                    onChange={(e) =>
+                      setAlarmPersistenceSteps(
+                        Math.max(1, Math.min(10, Math.floor(Number(e.target.value) || 1)))
+                      )
+                    }
+                    className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
+                  />
                 </div>
 
                 <div className="flex flex-wrap items-end gap-2.5 border-l border-piw-border pl-3">
@@ -1094,7 +1335,7 @@ export const FDDLabView: React.FC = () => {
                               </td>
                               <td className="py-2 pr-4 tabular-nums font-medium text-piw-accent">
                                 {ep.ml_delay_steps !== null && ep.ml_delay_steps !== undefined
-                                  ? `${ep.ml_delay_steps} min`
+                                  ? `${ep.ml_delay_steps} steps`
                                   : ep.evaluation_scope === 'train_only'
                                     ? 'In-sample'
                                     : 'Missed'}
@@ -1102,7 +1343,7 @@ export const FDDLabView: React.FC = () => {
                               <td className="py-2 pr-4 tabular-nums text-piw-warn">
                                 {ep.alarm_delay_steps !== null &&
                                 ep.alarm_delay_steps !== undefined
-                                  ? `${ep.alarm_delay_steps} min`
+                                  ? `${ep.alarm_delay_steps} steps`
                                   : 'No Alarm'}
                               </td>
                               <td className="py-2 tabular-nums">
@@ -1116,8 +1357,8 @@ export const FDDLabView: React.FC = () => {
                                     }`}
                                   >
                                     {ep.lead_time_advantage >= 0
-                                      ? `● +${ep.lead_time_advantage} min earlier`
-                                      : `▲ ${ep.lead_time_advantage} min`}
+                                      ? `● +${ep.lead_time_advantage} steps earlier`
+                                      : `▲ ${ep.lead_time_advantage} steps`}
                                   </span>
                                 ) : (
                                   <span className="text-piw-inkMuted">—</span>
@@ -1589,20 +1830,28 @@ export const FDDLabView: React.FC = () => {
                           xaxis: { title: 'Sample / Time (min)' },
                           yaxis: { title: plsResult.target_column },
                           legend: { orientation: 'h', y: 1.14 },
-                          shapes:
-                            plsResult.n_train < plsResult.timestamps.length
-                              ? [
-                                  {
-                                    type: 'line',
-                                    x0: plsResult.timestamps[plsResult.n_train],
-                                    x1: plsResult.timestamps[plsResult.n_train],
-                                    y0: 0,
-                                    y1: 1,
-                                    yref: 'paper',
-                                    line: { color: '#64748B', width: 1.5, dash: 'dash' },
-                                  },
-                                ]
-                              : [],
+                          shapes: (() => {
+                            const lastCalIdx = Array.isArray(plsResult.is_val)
+                              ? plsResult.is_val.lastIndexOf(false)
+                              : -1;
+                            const splitIdx =
+                              lastCalIdx >= 0 ? lastCalIdx + 1 : plsResult.n_train;
+                            if (splitIdx <= 0 || splitIdx >= plsResult.timestamps.length) {
+                              return [];
+                            }
+                            const splitTs = plsResult.timestamps[splitIdx];
+                            return [
+                              {
+                                type: 'line' as const,
+                                x0: splitTs,
+                                x1: splitTs,
+                                y0: 0,
+                                y1: 1,
+                                yref: 'paper' as const,
+                                line: { color: '#64748B', width: 1.5, dash: 'dash' as const },
+                              },
+                            ];
+                          })(),
                         }}
                       />
                     </div>
@@ -1649,6 +1898,71 @@ export const FDDLabView: React.FC = () => {
                       />
                     </div>
                   </div>
+
+                  {/* DModX / X-Space Extrapolation Diagnostics (when returned by backend) */}
+                  {(() => {
+                    const plsDiag = plsResult as PLSResultWithDiagnostics;
+                    if (!plsDiag.dmodx_values || plsDiag.dmodx_values.length === 0 || !plsDiag.dmodx_limit) {
+                      return null;
+                    }
+                    const dmodxLimit = plsDiag.dmodx_limit;
+                    const exceedCount = plsDiag.dmodx_values.filter((v) => v > dmodxLimit).length;
+                    const exceedPct = (exceedCount / plsDiag.dmodx_values.length) * 100;
+                    return (
+                      <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                        <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+                          <div>
+                            <h3 className="text-[13px] font-semibold text-piw-ink">
+                              DModX (X-Space Distance to Model) &amp; Extrapolation Monitor
+                            </h3>
+                            <p className="text-[11px] text-piw-inkMuted">
+                              Detects orthogonal sensor failures &amp; out-of-domain operating regimes missed by T² alone
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-3 font-mono tabular-nums text-[11px]">
+                            <span className="text-piw-inkSecondary">
+                              Exceedance:{' '}
+                              <strong className={exceedPct > 10 ? 'text-piw-crit' : 'text-emerald-700'}>
+                                {exceedPct.toFixed(1)}%
+                              </strong>
+                            </span>
+                            <span className="font-semibold text-piw-crit">
+                              DModX UCL = {dmodxLimit.toFixed(2)}
+                            </span>
+                          </div>
+                        </div>
+                        <PlotlyChart
+                          height={220}
+                          data={[
+                            {
+                              x: plsResult.timestamps,
+                              y: plsDiag.dmodx_values,
+                              type: 'scatter',
+                              mode: 'lines',
+                              name: 'DModX',
+                              line: { color: '#7C3AED', width: 1.6 },
+                            },
+                            {
+                              x: [
+                                plsResult.timestamps[0],
+                                plsResult.timestamps[plsResult.timestamps.length - 1],
+                              ],
+                              y: [dmodxLimit, dmodxLimit],
+                              type: 'scatter',
+                              mode: 'lines',
+                              name: 'DModX UCL (99%)',
+                              line: { color: '#DC2626', width: 1.5, dash: 'dash' },
+                            },
+                          ]}
+                          layout={{
+                            xaxis: { title: 'Sample / Time' },
+                            yaxis: { title: 'DModX' },
+                            showlegend: false,
+                          }}
+                        />
+                      </div>
+                    );
+                  })()}
 
                   {/* Soft-Sensor Natural Equation & Coefficients Table */}
                   <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
@@ -1697,6 +2011,224 @@ export const FDDLabView: React.FC = () => {
               )}
             </div>
           )}
+
+          {/* Sprint 3: Local Model Library & Out-of-Sample Scoring Panel */}
+          <section className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <HardDrive className="h-4 w-4 text-piw-accent" />
+                <div>
+                  <h2 className="text-[13px] font-semibold text-piw-ink">
+                    Local Model Library &amp; Out-of-Sample Scoring
+                  </h2>
+                  <p className="text-[11px] text-piw-inkMuted">
+                    Persist calibrated PCA/DPCA &amp; PLS models to local disk ({modelStorageBackend}) and score new plant historian exports.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={saveModelName}
+                  onChange={(e) => setSaveModelName(e.target.value)}
+                  placeholder="Model name (e.g. Unit100_PCA_v1)"
+                  aria-label="Model name to save"
+                  className={`w-56 ${LIGHT_INPUT_CLASS}`}
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveCurrentPcaModel}
+                  disabled={modelActionBusy || !pcaResult}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-piw-accentBorder bg-piw-accentSoft px-3 py-1.5 text-[11px] font-semibold text-piw-accent transition-colors hover:bg-blue-100 disabled:opacity-45"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  Save PCA/DPCA Model
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveCurrentPlsModel}
+                  disabled={modelActionBusy || !plsResult}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-[11px] font-semibold text-emerald-800 transition-colors hover:bg-emerald-100 disabled:opacity-45"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  Save PLS Soft Sensor
+                </button>
+              </div>
+            </div>
+
+            {modelStatusMsg && (
+              <div className="mb-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] font-medium text-emerald-800">
+                ● {modelStatusMsg}
+              </div>
+            )}
+
+            {savedModels.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-piw-borderStrong bg-piw-canvas px-4 py-5 text-center text-[11px] text-piw-inkMuted">
+                No locally persisted models yet. Fit a PCA/DPCA monitor or PLS Soft Sensor above and click Save to build your reusable plant model library.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-piw-border text-[10.5px] uppercase tracking-wide text-piw-inkMuted">
+                      <th className="py-1.5 pr-3">Model Name</th>
+                      <th className="py-1.5 pr-3">Type</th>
+                      <th className="py-1.5 pr-3">Features</th>
+                      <th className="py-1.5 pr-3">Saved</th>
+                      <th className="py-1.5 pr-3">SHA-256</th>
+                      <th className="py-1.5 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-piw-border">
+                    {savedModels.map((m) => (
+                      <tr key={m.id} className="hover:bg-piw-canvas/70">
+                        <td className="py-2 pr-3 font-medium text-piw-ink">
+                          <div>{m.name}</div>
+                          {m.description && (
+                            <div className="text-[10.5px] text-piw-inkMuted">{m.description}</div>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 font-mono text-[11px]">
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                              m.modelType === 'pca'
+                                ? 'bg-blue-50 text-piw-accent border border-piw-accentBorder'
+                                : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                            }`}
+                          >
+                            {m.modelType === 'pca'
+                              ? m.lagOrder && m.lagOrder > 0
+                                ? `DPCA (h=${m.lagOrder})`
+                                : 'PCA'
+                              : `PLS → ${m.targetCol ?? 'Y'}`}
+                          </span>
+                        </td>
+                        <td className="py-2 pr-3 font-mono text-[11px] text-piw-inkSecondary">
+                          {m.featureCols.length} tags ({m.nComponents} {m.modelType === 'pca' ? 'PCs' : 'LVs'})
+                        </td>
+                        <td className="py-2 pr-3 font-mono tabular-nums text-[11px] text-piw-inkMuted">
+                          {new Date(m.updatedAt).toLocaleString()}
+                        </td>
+                        <td className="py-2 pr-3 font-mono text-[11px] text-piw-inkMuted" title={m.sha256}>
+                          {m.sha256.slice(0, 10)}
+                        </td>
+                        <td className="py-2 text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={modelActionBusy || !dataset}
+                              onClick={() => void handleScoreSavedModel(m.id)}
+                              className="inline-flex items-center gap-1 rounded-md bg-piw-accent px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-piw-accentHover disabled:opacity-50"
+                            >
+                              <Play className="h-3 w-3" />
+                              Score Active Dataset
+                            </button>
+                            <button
+                              type="button"
+                              disabled={modelActionBusy}
+                              onClick={() => void handleDeleteSavedModel(m.id)}
+                              title="Delete saved model"
+                              className="inline-flex items-center rounded-md border border-piw-borderStrong bg-piw-surface p-1 text-piw-inkMuted transition-colors hover:border-red-300 hover:bg-red-50 hover:text-piw-crit disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* Out-of-Sample Scoring Result Summary Card */}
+            {scoreResult && (
+              <div className="mt-4 rounded-xl border border-piw-accentBorder bg-piw-canvas p-4">
+                <div className="mb-2.5 flex flex-wrap items-baseline justify-between gap-2">
+                  <div className="text-[12.5px] font-semibold text-piw-ink">
+                    Out-of-Sample Scoring Result · {scoreResult.model_name ?? scoreResult.model_id}
+                  </div>
+                  <div className="font-mono tabular-nums text-[11px] text-piw-inkMuted">
+                    {scoreResult.n_rows.toLocaleString()} rows scored
+                    {scoreResult.missing_cell_count ? ` · ${scoreResult.missing_cell_count} missing cells handled` : ''}
+                  </div>
+                </div>
+
+                {scoreResult.model_type === 'pca' ? (
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div className="rounded-lg border border-piw-border bg-piw-surface p-3">
+                      <div className="text-[10.5px] text-piw-inkMuted">Overall Alarm Rate</div>
+                      <div className="mt-0.5 font-mono text-lg font-bold tabular-nums text-piw-crit">
+                        {formatRate(scoreResult.alarm_rate)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-piw-border bg-piw-surface p-3">
+                      <div className="text-[10.5px] text-piw-inkMuted">Max Hotelling T² (UCL {scoreResult.t2_limit.toFixed(1)})</div>
+                      <div className="mt-0.5 font-mono text-lg font-bold tabular-nums text-piw-accent">
+                        {scoreResult.t2_values.length > 0
+                          ? Math.max(...scoreResult.t2_values).toFixed(2)
+                          : 'N/A'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-piw-border bg-piw-surface p-3">
+                      <div className="text-[10.5px] text-piw-inkMuted">Max SPE / Q (UCL {scoreResult.spe_limit.toFixed(2)})</div>
+                      <div className="mt-0.5 font-mono text-lg font-bold tabular-nums text-purple-700">
+                        {scoreResult.spe_values.length > 0
+                          ? Math.max(...scoreResult.spe_values).toFixed(2)
+                          : 'N/A'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-piw-border bg-piw-surface p-3">
+                      <div className="text-[10.5px] text-piw-inkMuted">Primary RBC Root-Cause</div>
+                      <div className="mt-0.5 truncate font-mono text-lg font-bold text-piw-ink">
+                        {getTopAlarmedRbcSensor(scoreResult) ?? '—'}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div className="rounded-lg border border-piw-border bg-piw-surface p-3">
+                      <div className="text-[10.5px] text-piw-inkMuted">Out-of-Sample R² ({scoreResult.target_column})</div>
+                      <div className="mt-0.5 font-mono text-lg font-bold tabular-nums text-emerald-700">
+                        {scoreResult.r2 !== null && scoreResult.r2 !== undefined
+                          ? `${(scoreResult.r2 * 100).toFixed(1)}%`
+                          : 'Unlabeled'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-piw-border bg-piw-surface p-3">
+                      <div className="text-[10.5px] text-piw-inkMuted">Out-of-Sample RMSE</div>
+                      <div className="mt-0.5 font-mono text-lg font-bold tabular-nums text-piw-ink">
+                        {scoreResult.rmse !== null && scoreResult.rmse !== undefined
+                          ? scoreResult.rmse.toFixed(4)
+                          : '—'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-piw-border bg-piw-surface p-3">
+                      <div className="text-[10.5px] text-piw-inkMuted">DModX / Domain Extrapolation</div>
+                      <div
+                        className={`mt-0.5 font-mono text-lg font-bold tabular-nums ${
+                          (scoreResult.extrapolation_rate ?? 0) > 0.15 ? 'text-piw-crit' : 'text-emerald-700'
+                        }`}
+                      >
+                        {formatRate(scoreResult.extrapolation_rate)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-piw-border bg-piw-surface p-3">
+                      <div className="text-[10.5px] text-piw-inkMuted">
+                        Max DModX (UCL {(scoreResult.dmodx_limit ?? 0).toFixed(2)})
+                      </div>
+                      <div className="mt-0.5 font-mono text-lg font-bold tabular-nums text-purple-700">
+                        {scoreResult.dmodx_values && scoreResult.dmodx_values.length > 0
+                          ? Math.max(...scoreResult.dmodx_values).toFixed(2)
+                          : 'N/A'}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
         </div>
       </div>
     </div>

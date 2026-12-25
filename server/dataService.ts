@@ -10,7 +10,7 @@ import type {
   TabularDataset,
 } from './types.ts';
 
-const MAX_ROWS = Math.max(50_000, Math.min(250_000, Number(process.env.MAX_ROWS) || 100_000));
+const MAX_ROWS = Math.max(50_000, Math.min(2_000_000, Number(process.env.MAX_ROWS) || 1_000_000));
 const MAX_COLS = 250;
 const MAX_ZIP_ENTRIES = 200;
 const MAX_ZIP_UNCOMPRESSED_BYTES = 150 * 1024 * 1024; // 150 MB
@@ -406,6 +406,158 @@ export function tableToRecords(
   limit = 200
 ): Record<string, CellValue>[] {
   return table.rows.slice(offset, offset + limit).map((row) => ({ ...row }));
+}
+
+export interface TableWindowQuery {
+  offset?: number;
+  limit?: number;
+  sortBy?: string;
+  sortDir?: 'asc' | 'desc';
+  search?: string;
+}
+
+export interface TableWindowResult {
+  total_rows: number;
+  filtered_rows: number;
+  offset: number;
+  limit: number;
+  rows: Record<string, CellValue>[];
+}
+
+export function queryTableWindow(
+  table: TabularDataset,
+  query: TableWindowQuery = {}
+): TableWindowResult {
+  const totalRows = table.rows.length;
+  const offset = Number.isFinite(query.offset) ? Math.max(0, Math.floor(query.offset!)) : 0;
+  const limit = Number.isFinite(query.limit)
+    ? Math.max(1, Math.min(5000, Math.floor(query.limit!)))
+    : 200;
+  const searchTerm = (query.search ?? '').trim().toLowerCase();
+  const sortBy =
+    query.sortBy && table.columns.includes(query.sortBy) ? query.sortBy : undefined;
+  const sortDir: 'asc' | 'desc' = query.sortDir === 'desc' ? 'desc' : 'asc';
+
+  // Fast path: no search and no sorting — slice directly in O(limit)
+  if (!searchTerm && !sortBy) {
+    return {
+      total_rows: totalRows,
+      filtered_rows: totalRows,
+      offset,
+      limit,
+      rows: table.rows.slice(offset, offset + limit).map((row) => ({ ...row })),
+    };
+  }
+
+  let matched = table.rows;
+  if (searchTerm) {
+    matched = table.rows.filter((row) => {
+      for (const col of table.columns) {
+        const v = row[col];
+        if (v !== null && v !== undefined && String(v).toLowerCase().includes(searchTerm)) {
+          return true;
+        }
+      }
+      return false;
+    });
+  }
+
+  const filteredRows = matched.length;
+  let ordered = matched;
+  if (sortBy) {
+    const dir = sortDir === 'desc' ? -1 : 1;
+    ordered = matched.slice().sort((a, b) => {
+      const av = a[sortBy];
+      const bv = b[sortBy];
+      const aNull = av === null || av === undefined || av === '';
+      const bNull = bv === null || bv === undefined || bv === '';
+      if (aNull && bNull) return 0;
+      if (aNull) return 1;
+      if (bNull) return -1;
+      if (typeof av === 'number' && typeof bv === 'number') {
+        return (av - bv) * dir;
+      }
+      return String(av).localeCompare(String(bv), undefined, { numeric: true }) * dir;
+    });
+  }
+
+  return {
+    total_rows: totalRows,
+    filtered_rows: filteredRows,
+    offset,
+    limit,
+    rows: ordered.slice(offset, offset + limit).map((row) => ({ ...row })),
+  };
+}
+
+/**
+ * M4 time-series downsampling (first, min, max, last per bucket).
+ * Preserves extreme peaks, valleys, and alarm excursions on large continuous plant trends.
+ */
+export function downsampleSeriesM4(
+  values: Array<number | null>,
+  targetPoints: number
+): { indices: number[]; values: Array<number | null> } {
+  const n = values.length;
+  const safeTarget = Math.max(4, Math.floor(targetPoints));
+  if (n <= safeTarget) {
+    return {
+      indices: Array.from({ length: n }, (_, i) => i),
+      values: values.slice(),
+    };
+  }
+
+  const buckets = Math.max(1, Math.floor(safeTarget / 4));
+  const outIndices: number[] = [];
+  const outValues: Array<number | null> = [];
+
+  for (let b = 0; b < buckets; b++) {
+    const start = Math.floor((b * n) / buckets);
+    const end = Math.min(n, Math.floor(((b + 1) * n) / buckets));
+    if (start >= end) continue;
+
+    let firstIdx = -1;
+    let lastIdx = -1;
+    let minIdx = -1;
+    let maxIdx = -1;
+    let minVal = Infinity;
+    let maxVal = -Infinity;
+
+    for (let i = start; i < end; i++) {
+      const v = values[i];
+      if (v !== null && Number.isFinite(v)) {
+        if (firstIdx === -1) firstIdx = i;
+        lastIdx = i;
+        if (v < minVal) {
+          minVal = v;
+          minIdx = i;
+        }
+        if (v > maxVal) {
+          maxVal = v;
+          maxIdx = i;
+        }
+      }
+    }
+
+    if (firstIdx === -1) {
+      // Bucket contains only nulls — emit bucket start as null placeholder
+      if (outIndices.length === 0 || outIndices[outIndices.length - 1] !== start) {
+        outIndices.push(start);
+        outValues.push(null);
+      }
+      continue;
+    }
+
+    const candidates = [firstIdx, minIdx, maxIdx, lastIdx].sort((a, bIdx) => a - bIdx);
+    for (const idx of candidates) {
+      if (idx >= 0 && (outIndices.length === 0 || outIndices[outIndices.length - 1] !== idx)) {
+        outIndices.push(idx);
+        outValues.push(values[idx]);
+      }
+    }
+  }
+
+  return { indices: outIndices, values: outValues };
 }
 
 export function buildUploadResponse(

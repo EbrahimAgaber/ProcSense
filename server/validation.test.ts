@@ -18,12 +18,14 @@ import { computePcaContributions, fitPcaMonitoring } from './fddService.ts';
 import {
   chi2Critical,
   chi2UpperPValue,
+  erfc,
   fInv,
   fUpperPValue,
   invertMatrix,
   jacobiEigenSymmetric,
   normCdf,
   normInv,
+  normSf,
   solveOlsQR,
   tCritical,
   tTwoTailedPValue,
@@ -278,14 +280,48 @@ test('Validation 3: PCA Hotelling T², Jackson-Mudholkar SPE UCL & Alcala-Qin Co
     assertRelClose(storedModel.speLimit, refSpeUcl99, 1e-8, 'PCA Jackson-Mudholkar SPE 99% UCL (full precision)');
     assertAbsClose(pca99.spe_limit, Number(refSpeUcl99.toFixed(4)), 1e-4, 'PCA Jackson-Mudholkar SPE 99% UCL (API rounded)');
 
-    // Alcala & Qin (2009) complete decomposition sum identities: sum(c_j^T2) == T2, sum(c_j^SPE) == SPE
+    // Alcala & Qin (2009) Reconstruction-Based Contributions (RBC):
+    // Verify exact formula RBC_j^{T^2} = (M_T2 x)_j^2 / (M_T2)_jj, RBC_j^{SPE} = e_j^2 / C_tilde_jj
+    // and Theorem 1 guaranteed non-smearing isolation on the isolated x3 spike.
     const contrib = computePcaContributions(pca99.model_id, nNorm, sessionId);
-    const sumT2Contrib = Object.values(contrib.t2_contributions).reduce((a, b) => a + b, 0);
-    const sumSpeContrib = Object.values(contrib.spe_contributions).reduce((a, b) => a + b, 0);
-    assertRelClose(sumT2Contrib, storedModel.t2Values[nNorm], 1e-3, 'Alcala-Qin T² contribution sum');
-    assertRelClose(sumSpeContrib, storedModel.speValues[nNorm], 1e-3, 'Alcala-Qin SPE contribution sum');
+    assert.equal(contrib.method, 'rbc');
     assert.equal(contrib.top_sensor, 'x3');
     assert.equal(contrib.is_alarmed, true);
+
+    const xFault = storedModel.xScaled[nNorm];
+    const P = storedModel.components;
+    const eigs = storedModel.eigenvalues;
+    const refT2Rbc: number[] = [];
+    const refSpeRbc: number[] = [];
+    for (let j = 0; j < 4; j++) {
+      let mT2x = 0;
+      let mT2Diag = 0;
+      let xHat = 0;
+      let pDiag = 0;
+      for (let c = 0; c < P.length; c++) {
+        let tc = 0;
+        for (let l = 0; l < 4; l++) tc += P[c][l] * xFault[l];
+        mT2x += (P[c][j] * tc) / eigs[c];
+        mT2Diag += (P[c][j] * P[c][j]) / eigs[c];
+        xHat += P[c][j] * tc;
+        pDiag += P[c][j] * P[c][j];
+      }
+      refT2Rbc.push((mT2x * mT2x) / mT2Diag);
+      const ej = xFault[j] - xHat;
+      refSpeRbc.push((ej * ej) / (1 - pDiag));
+    }
+    const colNames = ['x1', 'x2', 'x3', 'x4'];
+    for (let j = 0; j < 4; j++) {
+      assertRelClose(contrib.t2_contributions[colNames[j]], refT2Rbc[j], 1e-3, `RBC T² [${colNames[j]}]`);
+      assertRelClose(contrib.spe_contributions[colNames[j]], refSpeRbc[j], 1e-3, `RBC SPE [${colNames[j]}]`);
+    }
+    // Faulted x3 must strictly dominate every other sensor in SPE RBC
+    for (const other of ['x1', 'x2', 'x4']) {
+      assert.ok(
+        contrib.spe_contributions.x3 > contrib.spe_contributions[other],
+        `Expected RBC SPE(x3) > RBC SPE(${other})`
+      );
+    }
   } finally {
     store.clearSession(sessionId);
   }
@@ -497,4 +533,51 @@ test('Validation 5: NIST StRD Norris Certified OLS Regression & RSM PRESS/LOF/De
   assert.ok(pureErrRow, 'Pure Error ANOVA row missing');
   assert.equal(pureErrRow.df, 4);
   assertAbsClose(pureErrRow.ss, 0.1, 1e-4, 'RSM Pure Error SS');
+});
+
+test('Validation 6: Cody erfc Six-Sigma tail accuracy (~1e-15) & scale-invariant cyclic Jacobi convergence', () => {
+  // Exact Six-Sigma tail probabilities (scipy.stats.norm.sf):
+  // P(Z > 5.0) = 2.866515718791939e-7, P(Z > 6.0) = 9.86587645037698e-10
+  assertRelClose(normSf(5.0), 2.866515718791939e-7, 1e-12, 'normSf(5.0)');
+  assertRelClose(normSf(6.0), 9.86587645037698e-10, 1e-12, 'normSf(6.0)');
+  assertRelClose(normCdf(-6.0), 9.86587645037698e-10, 1e-12, 'normCdf(-6.0)');
+  assertRelClose(1 - normCdf(6.0), 9.86587645037698e-10, 1e-5, '1 - normCdf(6.0) Six-Sigma PPM');
+  assertRelClose(erfc(3.0), 2.209049699858544e-5, 1e-13, 'erfc(3.0)');
+
+  // Scale-invariant Jacobi on tiny (1e-14) and large (1e10) symmetric matrices
+  for (const scale of [1e-14, 1e10]) {
+    const M = [
+      [4 * scale, 1 * scale, 0.5 * scale],
+      [1 * scale, 3 * scale, -0.25 * scale],
+      [0.5 * scale, -0.25 * scale, 2 * scale],
+    ];
+    const { eigenvalues, eigenvectors } = jacobiEigenSymmetric(M);
+    // Reconstruct M = V^T Lambda V and check relative error <= 1e-12
+    let maxErr = 0;
+    for (let i = 0; i < 3; i++) {
+      for (let j = 0; j < 3; j++) {
+        let rec = 0;
+        for (let k = 0; k < 3; k++) rec += eigenvalues[k] * eigenvectors[k][i] * eigenvectors[k][j];
+        maxErr = Math.max(maxErr, Math.abs(rec - M[i][j]) / scale);
+      }
+    }
+    assert.ok(maxErr <= 1e-12, `Jacobi scale=${scale} reconstruction relErr=${maxErr} > 1e-12`);
+  }
+
+  // High-dimensional (n=60) symmetric matrix convergence (typical DPCA p=10, lag=5)
+  const n = 60;
+  const H: number[][] = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: n }, (__, j) => Math.exp(-Math.abs(i - j) / 4))
+  );
+  const { eigenvalues, eigenvectors } = jacobiEigenSymmetric(H);
+  assert.equal(eigenvalues.length, n);
+  let maxRecon = 0;
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n; j++) {
+      let rec = 0;
+      for (let k = 0; k < n; k++) rec += eigenvalues[k] * eigenvectors[k][i] * eigenvectors[k][j];
+      maxRecon = Math.max(maxRecon, Math.abs(rec - H[i][j]));
+    }
+  }
+  assert.ok(maxRecon <= 1e-10, `60x60 cyclic Jacobi reconstruction error ${maxRecon} > 1e-10`);
 });
