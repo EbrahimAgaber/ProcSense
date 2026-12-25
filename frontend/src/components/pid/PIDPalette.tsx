@@ -8,12 +8,15 @@ import {
   Fan,
   Filter,
   Flame,
+  FlaskConical,
   Gauge,
   GitBranch,
+  Microscope,
   Search,
   ShieldAlert,
   Shuffle,
   Sliders,
+  Syringe,
   ThermometerSun,
   TriangleAlert,
   Wind,
@@ -21,7 +24,7 @@ import {
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { PIDNodeKind } from '../../types';
 
-type PaletteGroup = 'Equipment' | 'Valves & Piping' | 'Instruments' | 'Safety' | 'PFD & Sheets';
+type PaletteGroup = 'Equipment' | 'Valves & Piping' | 'Instruments' | 'Safety' | 'Lab & Pilot Setup' | 'PFD & Sheets';
 
 const PALETTE_ITEMS: Array<{
   kind: PIDNodeKind;
@@ -54,6 +57,15 @@ const PALETTE_ITEMS: Array<{
   { kind: 'psv', label: 'Relief Valve', code: 'PSV-xxx', tip: 'Pressure safety relief valve', icon: <TriangleAlert className="h-4 w-4 text-red-600" />, group: 'Safety' },
   { kind: 'flare', label: 'Flare Stack', code: 'FL-xxx', tip: 'Relief / plant flare stack', icon: <Flame className="h-4 w-4 text-red-600" />, group: 'Safety' },
 
+  { kind: 'autoclave', label: 'Autoclave', code: 'AC-xxx', tip: 'High-pressure stirred batch autoclave', icon: <FlaskConical className="h-4 w-4 text-indigo-600" />, group: 'Lab & Pilot Setup' },
+  { kind: 'fixedBedReactor', label: 'Fixed-Bed', code: 'FBR-xxx', tip: 'Catalytic tubular fixed-bed reactor', icon: <Cylinder className="h-4 w-4 text-indigo-600" />, group: 'Lab & Pilot Setup' },
+  { kind: 'mfc', label: 'Mass Flow', code: 'MFC-xxx', tip: 'Thermal mass flow controller', icon: <Sliders className="h-4 w-4 text-emerald-600" />, group: 'Lab & Pilot Setup' },
+  { kind: 'syringePump', label: 'Syringe Pump', code: 'SP-xxx', tip: 'Precision syringe / HPLC metering pump', icon: <Syringe className="h-4 w-4 text-indigo-600" />, group: 'Lab & Pilot Setup' },
+  { kind: 'gcAnalyzer', label: 'GC / FTIR', code: 'AT-xxx', tip: 'Online GC / HPLC / FTIR process analyzer', icon: <Microscope className="h-4 w-4 text-emerald-600" />, group: 'Lab & Pilot Setup' },
+  { kind: 'tubeFurnace', label: 'Tube Furnace', code: 'FN-xxx', tip: 'Split electric tube furnace / oven', icon: <ThermometerSun className="h-4 w-4 text-amber-600" />, group: 'Lab & Pilot Setup' },
+  { kind: 'condenser', label: 'Condenser', code: 'CN-xxx', tip: 'Lab reflux condenser / cold trap', icon: <Activity className="h-4 w-4 text-sky-600" />, group: 'Lab & Pilot Setup' },
+  { kind: 'gasCylinder', label: 'Gas Cylinder', code: 'GC-xxx', tip: 'High-pressure gas cylinder & regulator', icon: <Container className="h-4 w-4 text-slate-600" />, group: 'Lab & Pilot Setup' },
+
   { kind: 'offPageConnector', label: 'Off-Page', code: 'OPC-xxx', tip: 'Cross-sheet connector (links sheets)', icon: <ArrowRightLeft className="h-4 w-4 text-amber-700" />, group: 'PFD & Sheets' },
   { kind: 'streamFlag', label: 'Stream Flag', code: 'S-xxx', tip: 'PFD stream number diamond', icon: <Diamond className="h-4 w-4 text-sky-700" />, group: 'PFD & Sheets' },
 ];
@@ -63,6 +75,7 @@ const GROUP_ORDER: PaletteGroup[] = [
   'Valves & Piping',
   'Instruments',
   'Safety',
+  'Lab & Pilot Setup',
   'PFD & Sheets',
 ];
 

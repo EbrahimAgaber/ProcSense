@@ -45,6 +45,7 @@ export class BinaryDistillationSimulator implements DynamicEquipmentSimulator {
   private lDrum = 52.0;
   private lSump = 54.0;
   private tcOp = 52.0;
+  private tcIntegral = 52.0;
   private purityTop = 98.3;
   private impurityBot = 2.8;
   private frozenTT202: number | null = null;
@@ -86,11 +87,20 @@ export class BinaryDistillationSimulator implements DynamicEquipmentSimulator {
     const feedHeavyShift = this.activeFault === 'Feed_Comp_Disturbance' ? 4.2 * ramp : 0.0;
     const floodingSeverity = this.activeFault === 'Column_Flooding' ? ramp : 0.0;
 
-    // PI Reboiler temperature controller targeting Bottoms Temp = 112.6 C
+    // PI Reboiler temperature controller (P + I with anti-windup) targeting Bottoms Temp = 112.6 C
     const errBot = 112.6 - this.tBot;
+    const kpBot = 1.6;
+    const kiBot = 0.55;
+    this.tcIntegral = Math.max(
+      12,
+      Math.min(
+        98,
+        this.tcIntegral + kiBot * errBot + (this.activeFault === 'Reboiler_Fouling' ? 1.4 * ramp : 0)
+      )
+    );
     this.tcOp = Math.max(
       12,
-      Math.min(98, this.tcOp + 0.55 * errBot + (this.activeFault === 'Reboiler_Fouling' ? 1.4 * ramp : 0) + this.rng.normal(0, 0.25))
+      Math.min(98, this.tcIntegral + kpBot * errBot + this.rng.normal(0, 0.25))
     );
     const reboilerSteam = Math.max(
       900,
@@ -211,6 +221,7 @@ export class ExothermicCstrLiveSimulator implements DynamicEquipmentSimulator {
   private tt102 = 316.8;
   private lt101 = 60.0;
   private tcOp = 50.0;
+  private tcIntegral = 50.0;
   private lcOp = 50.0;
   private levelBias = 0.0;
 
@@ -223,7 +234,10 @@ export class ExothermicCstrLiveSimulator implements DynamicEquipmentSimulator {
     if (clean !== this.activeFault) {
       this.activeFault = clean;
       this.faultAge = 0;
-      if (clean === 'Normal') this.levelBias = 0;
+      if (clean === 'Normal') {
+        this.levelBias = 0;
+        this.tcIntegral = 50.0;
+      }
     }
   }
 
@@ -244,10 +258,14 @@ export class ExothermicCstrLiveSimulator implements DynamicEquipmentSimulator {
     const ttTarget = 350.0 + 0.08 * (ft101 - 100) + feedDist + foulingHeat + valveStuckHeat;
     this.tt101 = 0.74 * this.tt101 + 0.26 * ttTarget + this.rng.normal(0, 0.28);
 
-    this.tcOp =
-      this.activeFault === 'Cooling_Valve_Stuck'
-        ? 44.0
-        : Math.max(10, Math.min(98, 50 + 2.6 * (this.tt101 - 350.0) + this.rng.normal(0, 0.35)));
+    // Direct-acting PI cooling controller: when TT-101 rises (including during Cooling_Valve_Stuck),
+    // controller output TC-101.OP winds UP toward 98% demanding maximum cooling while physical FT-102 stays stuck.
+    const errTemp = this.tt101 - 350.0;
+    this.tcIntegral = Math.max(10, Math.min(98, this.tcIntegral + 0.9 * errTemp));
+    this.tcOp = Math.max(
+      10,
+      Math.min(98, this.tcIntegral + 2.4 * errTemp + this.rng.normal(0, 0.35))
+    );
 
     const ft102 =
       this.activeFault === 'Cooling_Valve_Stuck'

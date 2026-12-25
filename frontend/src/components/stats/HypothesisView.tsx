@@ -7,6 +7,7 @@ import { PlotlyChart } from '../common/PlotlyChart';
 
 const TEST_OPTIONS: Array<{ id: HypothesisTestType; label: string; group: string }> = [
   { id: 'one_way_anova', label: 'One-Way ANOVA + Tukey HSD', group: 'ANOVA' },
+  { id: 'welch_anova', label: 'Welch One-Way ANOVA + Games-Howell (Unequal Var)', group: 'ANOVA' },
   { id: 'two_way_anova', label: 'Two-Way ANOVA (Interaction)', group: 'ANOVA' },
   { id: 'one_sample_t', label: 'One-Sample t-Test', group: 'Parametric' },
   { id: 'two_sample_t', label: 'Two-Sample t-Test (Welch / Student)', group: 'Parametric' },
@@ -67,6 +68,7 @@ export const HypothesisView: React.FC = () => {
   const needsGroup =
     testType === 'two_sample_t' ||
     testType === 'one_way_anova' ||
+    testType === 'welch_anova' ||
     testType === 'two_way_anova' ||
     testType === 'mann_whitney' ||
     testType === 'kruskal_wallis';
@@ -358,7 +360,7 @@ export const HypothesisView: React.FC = () => {
                             <th className="py-1.5 pr-2 text-right">N</th>
                             <th className="py-1.5 pr-2 text-right">Mean</th>
                             <th className="py-1.5 pr-2 text-right">Std Dev</th>
-                            <th className="py-1.5 text-right">95% CI</th>
+                            <th className="py-1.5 text-right">{Math.round((1 - result.alpha) * 100)}% CI</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 font-mono">
@@ -388,7 +390,7 @@ export const HypothesisView: React.FC = () => {
                         {
                           type: 'scatter',
                           mode: 'markers',
-                          name: 'Group Mean ± 95% CI',
+                          name: `Group Mean ± ${Math.round((1 - result.alpha) * 100)}% CI`,
                           x: result.groups.map((g) => g.group),
                           y: result.groups.map((g) => g.mean),
                           error_y: {
@@ -401,11 +403,74 @@ export const HypothesisView: React.FC = () => {
                         },
                       ]}
                       layout={{
-                        title: { text: 'Group Means & 95% Confidence Intervals', font: { size: 12 } },
+                        title: {
+                          text: `Group Means & ${Math.round((1 - result.alpha) * 100)}% Confidence Intervals`,
+                          font: { size: 12 },
+                        },
                         margin: { t: 32, r: 16, b: 42, l: 50 },
                         yaxis: { title: { text: valCol } },
                       }}
                     />
+                  </div>
+                </div>
+              )}
+
+              {/* Two-Way ANOVA Interaction Plot */}
+              {result.interaction_grid && (
+                <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5">
+                  <PlotlyChart
+                    height={260}
+                    data={result.interaction_grid.factor_b_levels.map((bLvl, bIdx) => ({
+                      type: 'scatter',
+                      mode: 'lines+markers',
+                      name: `${secondCol || 'Factor B'}: ${bLvl}`,
+                      x: result.interaction_grid!.factor_a_levels,
+                      y: result.interaction_grid!.means.map((row) => row[bIdx]),
+                    }))}
+                    layout={{
+                      title: { text: 'Two-Way Interaction Means Plot', font: { size: 12 } },
+                      xaxis: { title: { text: groupCol } },
+                      yaxis: { title: { text: valCol } },
+                      margin: { t: 32, r: 16, b: 42, l: 52 },
+                    }}
+                  />
+                </div>
+              )}
+
+              {/* Chi-Square Observed vs Expected Contingency Table */}
+              {result.contingency && (
+                <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5">
+                  <div className="mb-2 text-xs font-bold text-piw-ink">
+                    Contingency Table — Observed (Expected)
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="border-b border-piw-border text-[10px] uppercase text-piw-inkMuted">
+                        <tr>
+                          <th className="py-1.5 pr-2">{valCol} \ {secondCol}</th>
+                          {result.contingency.col_labels.map((cl) => (
+                            <th key={cl} className="py-1.5 px-2 text-right">{cl}</th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono">
+                        {result.contingency.row_labels.map((rl, rIdx) => (
+                          <tr key={rl}>
+                            <td className="py-1.5 pr-2 font-sans font-semibold text-piw-ink">{rl}</td>
+                            {result.contingency!.col_labels.map((cl, cIdx) => (
+                              <td key={cl} className="py-1.5 px-2 text-right">
+                                <span className="font-semibold text-piw-ink">
+                                  {result.contingency!.observed[rIdx]?.[cIdx] ?? 0}
+                                </span>{' '}
+                                <span className="text-[10px] text-piw-inkMuted">
+                                  ({(result.contingency!.expected[rIdx]?.[cIdx] ?? 0).toFixed(1)})
+                                </span>
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 </div>
               )}

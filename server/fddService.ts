@@ -36,33 +36,56 @@ import type {
   TagAlarmLimit,
 } from './types.ts';
 
-function prepareNumericMatrix(table: TabularDataset, columns: string[]): number[][] {
+function prepareNumericMatrix(
+  table: TabularDataset,
+  columns: string[],
+  leadingFallbackLimit?: number
+): number[][] {
   const n = table.rows.length;
   const p = columns.length;
   const colsData: number[][] = Array.from({ length: p }, () => new Array<number>(n).fill(NaN));
+  const maxFallbackIdx = Math.max(
+    0,
+    Math.min(n - 1, leadingFallbackLimit !== undefined ? leadingFallbackLimit : Math.floor(n * 0.7))
+  );
 
   for (let j = 0; j < p; j++) {
     const col = columns[j];
     const arr = colsData[j];
+    let finiteCount = 0;
+    let firstFiniteInPrefix = NaN;
     for (let i = 0; i < n; i++) {
       const v = table.rows[i][col];
       if (typeof v === 'number' && Number.isFinite(v)) {
         arr[i] = v;
+        finiteCount++;
+        if (i <= maxFallbackIdx && Number.isNaN(firstFiniteInPrefix)) {
+          firstFiniteInPrefix = v;
+        }
       } else if (typeof v === 'string' && v.trim() !== '') {
         const parsed = Number(v);
-        arr[i] = Number.isFinite(parsed) ? parsed : NaN;
+        if (Number.isFinite(parsed)) {
+          arr[i] = parsed;
+          finiteCount++;
+          if (i <= maxFallbackIdx && Number.isNaN(firstFiniteInPrefix)) {
+            firstFiniteInPrefix = parsed;
+          }
+        }
       }
     }
-    let last = NaN;
-    for (let i = 0; i < n; i++) {
-      if (!Number.isNaN(arr[i])) last = arr[i];
-      else if (!Number.isNaN(last)) arr[i] = last;
+    if (finiteCount === 0) {
+      throw new ValidationError(
+        `Feature column '${col}' contains no finite numeric observations and cannot be modeled.`
+      );
     }
-    let next = NaN;
-    for (let i = n - 1; i >= 0; i--) {
-      if (!Number.isNaN(arr[i])) next = arr[i];
-      else if (!Number.isNaN(next)) arr[i] = next;
-      else arr[i] = 0.0;
+    // Strictly causal forward-fill; leading NaNs use only the training/baseline prefix value (zero future test leakage)
+    let last = Number.isNaN(firstFiniteInPrefix) ? 0.0 : firstFiniteInPrefix;
+    for (let i = 0; i < n; i++) {
+      if (!Number.isNaN(arr[i])) {
+        last = arr[i];
+      } else {
+        arr[i] = last;
+      }
     }
   }
 

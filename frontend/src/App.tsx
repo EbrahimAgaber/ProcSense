@@ -235,11 +235,12 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [setActiveModule]);
 
-  // Unsaved-changes beforeunload guard when a dataset is loaded or P&ID has edits
+  // Unsaved-changes beforeunload guard when a custom dataset is uploaded or P&ID has edits
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       const st = useWorkbenchStore.getState();
-      if (st.dataset !== null || st.historyPast.length > 0) {
+      const hasCustomDataset = st.dataset !== null && st.dataset.dataset_id !== 'sample_cstr_v1';
+      if (hasCustomDataset || st.historyPast.length > 0) {
         e.preventDefault();
         e.returnValue = '';
       }

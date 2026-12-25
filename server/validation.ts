@@ -174,6 +174,7 @@ export const hypothesisRequestSchema = z.object({
     'two_sample_t',
     'paired_t',
     'one_way_anova',
+    'welch_anova',
     'two_way_anova',
     'mann_whitney',
     'kruskal_wallis',
@@ -206,6 +207,74 @@ export const gageRRSchema = z.object({
   measurement_column: z.string().trim().min(1).max(128),
   tolerance: finiteNumber.positive().nullable().optional(),
   alpha_pool: finiteNumber.gt(0.001).lt(0.99).optional().default(0.25),
+});
+
+export const reliabilityRequestSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100),
+  time_column: z.string().trim().min(1).max(128),
+  event_column: z.string().max(128).nullable().optional(),
+  censor_value: z.union([z.string().max(64), finiteNumber]).nullable().optional(),
+  alpha: finiteNumber.gt(0.001).lt(0.5).optional().default(0.05),
+});
+
+export const logisticRegressionSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100),
+  target_column: z.string().trim().min(1).max(128),
+  predictor_columns: z.array(z.string().trim().min(1).max(128)).min(1).max(30),
+  positive_label: z.union([z.string().max(128), finiteNumber]).nullable().optional(),
+});
+
+export const attributeAgreementSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100),
+  rater_columns: z.array(z.string().trim().min(1).max(128)).min(2).max(30),
+  reference_column: z.string().max(128).nullable().optional(),
+});
+
+export const batchMpcaSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100),
+  batch_id_column: z.string().trim().min(1).max(128),
+  feature_columns: z.array(z.string().trim().min(1).max(128)).min(1).max(40),
+  time_column: z.string().max(128).optional(),
+  n_time_slices: z.number().int().min(10).max(60).optional().default(25),
+  n_components: z.number().int().min(1).max(5).optional().default(2),
+  alpha: finiteNumber.gt(0.001).lt(0.2).optional().default(0.05),
+  reference_batches: z.array(z.string().trim().min(1).max(128)).max(500).optional(),
+});
+
+export const fopdtIdSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100),
+  mv_column: z.string().trim().min(1).max(128),
+  pv_column: z.string().trim().min(1).max(128),
+  time_column: z.string().max(128).nullable().optional(),
+  dt: finiteNumber.positive().max(3600).optional(),
+});
+
+export const pidSimulateSchema = z.object({
+  kp: finiteNumber.refine((v) => Math.abs(v) > 1e-6, 'Process gain Kp must be non-zero.'),
+  tau: finiteNumber.gt(0.05).max(10000),
+  theta: finiteNumber.min(0).max(5000),
+  kc: finiteNumber,
+  tau_i: finiteNumber.min(0).max(100000),
+  tau_d: finiteNumber.min(0).max(5000).optional().default(0),
+  sp_step: finiteNumber.optional().default(1),
+  disturbance_step: finiteNumber.optional().default(0),
+  disturbance_time: finiteNumber.min(0).optional(),
+  sim_duration: finiteNumber.gt(1).max(2000).optional(),
+  dt: finiteNumber.gt(0.01).max(100).optional(),
+  op_min: finiteNumber.optional().default(-100),
+  op_max: finiteNumber.optional().default(100),
+  valve_stiction_pct: finiteNumber.min(0).max(15).optional().default(0),
+});
+
+export const clpmSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100),
+  pv_column: z.string().trim().min(1).max(128),
+  sp_column: z.string().max(128).nullable().optional(),
+  sp_constant: finiteNumber.nullable().optional(),
+  op_column: z.string().max(128).nullable().optional(),
+  op_min: finiteNumber.optional().default(0),
+  op_max: finiteNumber.optional().default(100),
+  prediction_horizon: z.number().int().min(1).max(5).optional().default(1),
 });
 
 export const formulaColumnSchema = z.object({
@@ -248,11 +317,71 @@ const doeFactorsArraySchema = z
     'Duplicate DOE factor IDs are not allowed.'
   );
 
+export const customOptimalDoeSchema = z.object({
+  factors: doeFactorsArraySchema,
+  n_runs: z.number().int().min(4).max(120),
+  model_order: z.enum(['linear', '2fi', 'quadratic']).optional().default('quadratic'),
+  criterion: z.enum(['D', 'I']).optional().default('D'),
+  constraints: z
+    .array(
+      z.object({
+        coefficients: safeNumericRecordSchema,
+        rhs: finiteNumber,
+      })
+    )
+    .max(20)
+    .optional()
+    .default([]),
+  n_starts: z.number().int().min(1).max(20).optional().default(4),
+  seed: z.number().int().min(0).max(2_147_483_647).optional().default(42),
+});
+
+export const monteCarloRsmSchema = z.object({
+  factors: doeFactorsArraySchema,
+  terms: z
+    .array(
+      z.object({
+        term: z.string().trim().min(1).max(64),
+        coef: finiteNumber,
+      })
+    )
+    .min(1)
+    .max(120),
+  rmse: finiteNumber.min(0),
+  nominal_natural: safeNumericRecordSchema,
+  factor_noise_std_natural: safeNumericRecordSchema,
+  lsl: finiteNumber.nullable().optional(),
+  usl: finiteNumber.nullable().optional(),
+  n_samples: z.number().int().min(500).max(50_000).optional().default(10_000),
+  seed: z.number().int().min(0).max(2_147_483_647).optional().default(42),
+});
+
 const safeNullableNumericRecordSchema = z
   .record(z.string(), finiteNumber.nullable())
   .refine(
     (rec) => Object.keys(rec).every(assertSafeKey),
     'Object contains forbidden prototype key.'
+  );
+
+const safeStringRecordSchema = z
+  .record(z.string(), z.string())
+  .refine(
+    (rec) => Object.keys(rec).every(assertSafeKey),
+    'Object contains forbidden prototype key.'
+  );
+
+const safeUnknownRecordSchema = z
+  .record(z.string(), z.unknown())
+  .refine(
+    (rec) => Object.keys(rec).length <= 2000 && Object.keys(rec).every(assertSafeKey),
+    'Record contains forbidden prototype key or exceeds 2,000 entries.'
+  );
+
+const safeStringArrayRecordSchema = z
+  .record(z.string(), z.array(z.string()).max(200))
+  .refine(
+    (rec) => Object.keys(rec).length <= 500 && Object.keys(rec).every(assertSafeKey),
+    'Record contains forbidden prototype key or exceeds 500 entries.'
   );
 
 const doeRunRowSchema = z.object({
@@ -262,7 +391,7 @@ const doeRunRowSchema = z.object({
   block: z.number().int().min(1).max(10).optional(),
   coded: safeNumericRecordSchema,
   natural: safeNumericRecordSchema,
-  categorical: z.record(z.string(), z.string()).optional(),
+  categorical: safeStringRecordSchema.optional(),
   response: finiteNumber.nullable(),
   responses: safeNullableNumericRecordSchema.optional(),
 });
@@ -343,10 +472,20 @@ const safeProjectIdSchema = z
 
 const cellValueSchema = z.union([z.number(), z.string(), z.boolean(), z.null()]);
 
+const safeRowRecordSchema = z
+  .record(z.string(), cellValueSchema)
+  .refine(
+    (rec) => Object.keys(rec).every(assertSafeKey),
+    'Row contains forbidden prototype key.'
+  );
+
 const tabularDatasetSchema = z.object({
   columns: z.array(z.string().min(1).max(128).refine(assertSafeKey, 'Forbidden column name.')).max(250),
-  rows: z.array(z.record(z.string(), cellValueSchema)).max(250000),
-  badQualityCounts: z.record(z.string(), z.number().int().min(0)).optional(),
+  rows: z.array(safeRowRecordSchema).max(250000),
+  badQualityCounts: z
+    .record(z.string(), z.number().int().min(0))
+    .refine((rec) => Object.keys(rec).every(assertSafeKey), 'Forbidden key in badQualityCounts.')
+    .optional(),
 });
 
 const projectMetadataSchema = z.object({
@@ -364,8 +503,8 @@ export const projectSnapshotSchema = z.object({
   pid: z.object({
     nodes: z.array(z.unknown()).max(2000),
     edges: z.array(z.unknown()).max(5000),
-    tagRegistry: z.record(z.string(), z.unknown()),
-    faultNodeMap: z.record(z.string(), z.array(z.string())).optional(),
+    tagRegistry: safeUnknownRecordSchema,
+    faultNodeMap: safeStringArrayRecordSchema.optional(),
     theme: z.enum(['dark', 'light', 'blueprint']).optional(),
     sheets: z.array(z.unknown()).max(50).optional(),
     activeSheetId: z.string().max(100).optional(),
@@ -428,8 +567,8 @@ export const projectSaveRequestSchema = z.object({
   pid: z.object({
     nodes: z.array(z.unknown()).max(2000),
     edges: z.array(z.unknown()).max(5000),
-    tagRegistry: z.record(z.string(), z.unknown()),
-    faultNodeMap: z.record(z.string(), z.array(z.string())).optional(),
+    tagRegistry: safeUnknownRecordSchema,
+    faultNodeMap: safeStringArrayRecordSchema.optional(),
     theme: z.enum(['dark', 'light', 'blueprint']).optional(),
     sheets: z.array(z.unknown()).max(50).optional(),
     activeSheetId: z.string().max(100).optional(),

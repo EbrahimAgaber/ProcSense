@@ -215,6 +215,35 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
     }
   };
 
+  const readGzipStreamBounded = async (stream: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<string> => {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('This runtime does not support gzip decompression. Please unzip the file first.');
+    }
+    const MAX_DECOMPRESSED_BYTES = 100 * 1024 * 1024;
+    const reader = (stream.pipeThrough(new DecompressionStream('gzip')) as ReadableStream<Uint8Array>).getReader();
+    const decoder = new TextDecoder('utf-8');
+    const chunks: string[] = [];
+    let totalBytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_DECOMPRESSED_BYTES) {
+            await reader.cancel();
+            throw new Error('Decompressed project file exceeds the 100 MB safety limit.');
+          }
+          chunks.push(decoder.decode(value, { stream: true }));
+        }
+      }
+      chunks.push(decoder.decode());
+      return chunks.join('');
+    } finally {
+      reader.releaseLock();
+    }
+  };
+
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -224,11 +253,7 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
     try {
       let text: string;
       if (file.name.toLowerCase().endsWith('.gz')) {
-        if (typeof DecompressionStream === 'undefined') {
-          throw new Error('This browser does not support gzip decompression. Please unzip the file first.');
-        }
-        const decompressedStream = file.stream().pipeThrough(new DecompressionStream('gzip'));
-        text = await new Response(decompressedStream).text();
+        text = await readGzipStreamBounded(file.stream());
       } else {
         text = await file.text();
       }
@@ -291,12 +316,8 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
       const bytes = base64ToBytes(dialogRes.contentBase64);
       let text: string;
       if (dialogRes.isGzip) {
-        if (typeof DecompressionStream === 'undefined') {
-          throw new Error('Gzip decompression is unavailable in this runtime.');
-        }
         const blob = new Blob([bytes.buffer as ArrayBuffer]);
-        const decompressedStream = blob.stream().pipeThrough(new DecompressionStream('gzip'));
-        text = await new Response(decompressedStream).text();
+        text = await readGzipStreamBounded(blob.stream());
       } else {
         text = new TextDecoder('utf-8').decode(bytes);
       }

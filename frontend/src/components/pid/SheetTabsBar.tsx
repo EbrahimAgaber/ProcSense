@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
 import {
+  ClipboardCheck,
   Copy,
+  Download,
   Factory,
   FileSpreadsheet,
   FileText,
@@ -15,12 +17,20 @@ import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 interface SheetTabsBarProps {
   streamTableOpen: boolean;
   onToggleStreamTable: () => void;
+  engineeringDrawerOpen: boolean;
+  onToggleEngineeringDrawer: () => void;
+  onExportDxf: () => void;
+  onExportVectorSvg: () => void;
   onOpenPrintModal: () => void;
 }
 
 export const SheetTabsBar: React.FC<SheetTabsBarProps> = ({
   streamTableOpen,
   onToggleStreamTable,
+  engineeringDrawerOpen,
+  onToggleEngineeringDrawer,
+  onExportDxf,
+  onExportVectorSvg,
   onOpenPrintModal,
 }) => {
   const sheets = useWorkbenchStore((s) => s.sheets);
@@ -170,6 +180,18 @@ export const SheetTabsBar: React.FC<SheetTabsBarProps> = ({
             >
               P&amp;ID
             </button>
+            <button
+              type="button"
+              onClick={() => setSheetDiscipline(activeSheet.id, 'experimental')}
+              title="Experimental / Lab Setup mode for university & R&D rigs"
+              className={`rounded px-1.5 py-0.5 font-semibold ${
+                activeSheet.discipline === 'experimental'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Lab
+            </button>
           </div>
         )}
 
@@ -198,6 +220,20 @@ export const SheetTabsBar: React.FC<SheetTabsBarProps> = ({
 
         <button
           type="button"
+          onClick={onToggleEngineeringDrawer}
+          title="ISA-5.1 Design Rule Checker & Equipment / Instrument / Line Lists"
+          className={`inline-flex h-6 items-center gap-1 rounded border px-2 text-[10.5px] font-medium whitespace-nowrap ${
+            engineeringDrawerOpen
+              ? 'border-piw-accent bg-blue-50 text-piw-accent'
+              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <ClipboardCheck className="h-3 w-3" />
+          <span>Rules &amp; Lists</span>
+        </button>
+
+        <button
+          type="button"
           onClick={onToggleStreamTable}
           className={`inline-flex h-6 items-center gap-1 rounded border px-2 text-[10.5px] font-medium whitespace-nowrap ${
             streamTableOpen
@@ -207,6 +243,26 @@ export const SheetTabsBar: React.FC<SheetTabsBarProps> = ({
         >
           <FileSpreadsheet className="h-3 w-3" />
           <span>H&amp;MB Table</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onExportDxf}
+          title="Export active sheet as AutoCAD R12 DXF (.dxf)"
+          className="inline-flex h-6 items-center gap-1 rounded border border-slate-200 bg-white px-1.5 text-[10.5px] font-medium text-slate-700 hover:border-piw-accent hover:text-piw-accent whitespace-nowrap"
+        >
+          <Download className="h-3 w-3" />
+          <span>DXF</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onExportVectorSvg}
+          title="Export active sheet as pure geometric Vector SVG (.svg)"
+          className="inline-flex h-6 items-center gap-1 rounded border border-slate-200 bg-white px-1.5 text-[10.5px] font-medium text-slate-700 hover:border-piw-accent hover:text-piw-accent whitespace-nowrap"
+        >
+          <Download className="h-3 w-3" />
+          <span>SVG</span>
         </button>
 
         <button

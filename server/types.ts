@@ -444,6 +444,26 @@ export interface CapabilityResponse {
     pp_transformed: number | null;
     ppk_transformed: number | null;
   };
+  z_bench?: number | null;
+  confidence_intervals?: {
+    alpha: number;
+    cp: [number, number] | null;
+    cpk: [number, number] | null;
+    pp: [number, number] | null;
+    ppk: [number, number] | null;
+  };
+  distribution_id?: Array<{
+    distribution: 'Normal' | 'Lognormal' | 'Weibull' | 'Gamma' | 'Exponential';
+    parameters: Record<string, number>;
+    ad_statistic: number;
+    log_likelihood: number;
+    aic: number;
+    pp: number | null;
+    ppk: number | null;
+    ppm_expected: number;
+    z_bench: number | null;
+    is_best_fit: boolean;
+  }>;
 }
 
 export interface RegressionRequest {
@@ -493,11 +513,19 @@ export interface RegressionResponse {
   row_indices: number[];
   correlation_labels: string[];
   correlation_matrix: number[][];
+  cooks_d?: number[];
+  leverage?: number[];
+  pred_ci_low?: number[];
+  pred_ci_high?: number[];
   diagnostics?: {
     durbin_watson: number;
     autocorrelation_flag: 'positive' | 'negative' | 'none';
     outlier_count: number;
     outlier_indices: number[];
+    max_cooks_d?: number;
+    high_influence_count?: number;
+    high_influence_indices?: number[];
+    leverage_threshold?: number;
   };
 }
 

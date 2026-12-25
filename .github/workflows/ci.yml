@@ -1,0 +1,38 @@
+name: ProcSense CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies (reproducible lockfile)
+        run: npm ci --ignore-scripts
+
+      - name: Production dependency CVE audit
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Strict TypeScript typecheck (frontend + server + electron)
+        run: npm run lint
+
+      - name: Run automated backend, math, security & live-monitor tests
+        run: npm test
+
+      - name: Build production web bundle
+        run: npm run build
+
+      - name: Build Electron desktop & worker bundles
+        run: npm run build:electron

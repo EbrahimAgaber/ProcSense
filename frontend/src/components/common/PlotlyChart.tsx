@@ -9,7 +9,9 @@ interface PlotlyChartProps {
   config?: Record<string, unknown>;
   className?: string;
   height?: number;
+  enableSelection?: boolean;
   onPointClick?: (pointIndex: number, curveNumber: number, xVal: unknown, yVal: unknown) => void;
+  onSelected?: (points: Array<{ pointIndex: number; curveNumber: number; customdata?: unknown }>) => void;
 }
 
 const DEFAULT_AXIS_STYLE = {
@@ -26,7 +28,9 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
   config = {},
   className = '',
   height = 300,
+  enableSelection = false,
   onPointClick,
+  onSelected,
 }) => {
   const fontFamily = useWorkbenchStore((s) => s.appearance.fontFamily);
   const fontSize = useWorkbenchStore((s) => s.appearance.fontSize);
@@ -36,6 +40,8 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onClickRef = useRef(onPointClick);
   onClickRef.current = onPointClick;
+  const onSelectedRef = useRef(onSelected);
+  onSelectedRef.current = onSelected;
 
   // Mount-only ResizeObserver & unmount Plotly.purge
   useEffect(() => {
@@ -114,7 +120,7 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
     const mergedConfig = {
       responsive: true,
       displaylogo: false,
-      modeBarButtonsToRemove: ['lasso2d', 'select2d'],
+      modeBarButtonsToRemove: enableSelection ? [] : ['lasso2d', 'select2d'],
       ...config,
     };
 
@@ -124,6 +130,20 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
       const pt = evt.points?.[0];
       if (pt && onClickRef.current) {
         onClickRef.current(pt.pointIndex, pt.curveNumber, pt.x, pt.y);
+      }
+    };
+
+    const handleSelected = (evt?: {
+      points?: Array<{ pointIndex: number; curveNumber: number; customdata?: unknown }>;
+    }) => {
+      if (onSelectedRef.current) {
+        onSelectedRef.current(evt?.points ?? []);
+      }
+    };
+
+    const handleDeselect = () => {
+      if (onSelectedRef.current) {
+        onSelectedRef.current([]);
       }
     };
 
@@ -140,7 +160,7 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
       return trace;
     });
 
-    // Await Plotly.react so plotly_click listeners attach reliably after initial plot creation
+    // Await Plotly.react so listeners attach reliably after initial plot creation
     Promise.resolve(Plotly.react(el, optimizedData, mergedLayout, mergedConfig))
       .then(() => {
         if (cancelled) return;
@@ -148,9 +168,15 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
         const plotlyEl = el as any;
         if (plotlyEl.removeAllListeners) {
           plotlyEl.removeAllListeners('plotly_click');
+          plotlyEl.removeAllListeners('plotly_selected');
+          plotlyEl.removeAllListeners('plotly_deselect');
         }
         if (plotlyEl.on) {
           plotlyEl.on('plotly_click', handleClick);
+          if (enableSelection) {
+            plotlyEl.on('plotly_selected', handleSelected);
+            plotlyEl.on('plotly_deselect', handleDeselect);
+          }
         }
       })
       .catch(() => {
@@ -160,7 +186,7 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [data, layout, config, height, fontFamily, fontSize, textColor, numberDecimals]);
+  }, [data, layout, config, height, enableSelection, fontFamily, fontSize, textColor, numberDecimals]);
 
   return <div ref={containerRef} className={`w-full ${className}`} style={{ minHeight: height }} />;
 };

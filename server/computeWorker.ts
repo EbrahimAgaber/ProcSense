@@ -58,14 +58,47 @@ if (!isMainThread && parentPort) {
 const THIS_FILE = fileURLToPath(import.meta.url);
 
 function resolveWorkerEntryPath(): string {
+  // When bundled into dist-electron/server.mjs, spawn the dedicated worker.mjs bundle instead
+  let candidate = THIS_FILE;
+  if (candidate.endsWith('server.mjs')) {
+    const siblingWorker = candidate.slice(0, -'server.mjs'.length) + 'worker.mjs';
+    if (fs.existsSync(siblingWorker)) {
+      candidate = siblingWorker;
+    }
+  }
   // Packaged Electron cannot load ESM worker_threads from inside app.asar; prefer unpacked copy
-  if (THIS_FILE.includes('app.asar') && !THIS_FILE.includes('app.asar.unpacked')) {
-    const unpacked = THIS_FILE.replace('app.asar', 'app.asar.unpacked');
+  if (candidate.includes('app.asar') && !candidate.includes('app.asar.unpacked')) {
+    const unpacked = candidate.replace('app.asar', 'app.asar.unpacked');
     if (fs.existsSync(unpacked)) {
       return unpacked;
     }
   }
-  return THIS_FILE;
+  return candidate;
+}
+
+function getSafeWorkerExecArgv(entryPath: string): string[] {
+  // Pure JS .mjs bundles need no TypeScript loader flags (and Electron flags break Worker)
+  if (entryPath.endsWith('.mjs') || entryPath.endsWith('.js')) {
+    return [];
+  }
+  const safe: string[] = [];
+  for (let i = 0; i < process.execArgv.length; i++) {
+    const arg = process.execArgv[i];
+    if (arg === '--import' || arg === '--loader' || arg === '-r' || arg === '--require') {
+      safe.push(arg);
+      if (i + 1 < process.execArgv.length) {
+        safe.push(process.execArgv[++i]);
+      }
+    } else if (
+      arg.startsWith('--import=') ||
+      arg.startsWith('--loader=') ||
+      arg.startsWith('--conditions=') ||
+      arg.startsWith('--experimental-')
+    ) {
+      safe.push(arg);
+    }
+  }
+  return safe;
 }
 
 export function getDefaultTrainingTimeoutMs(): number {
@@ -86,9 +119,10 @@ function runInWorker<T>(task: WorkerTask, options: WorkerRunOptions = {}): Promi
       return;
     }
 
-    const worker = new Worker(resolveWorkerEntryPath(), {
+    const entryPath = resolveWorkerEntryPath();
+    const worker = new Worker(entryPath, {
       workerData: task,
-      execArgv: process.execArgv,
+      execArgv: getSafeWorkerExecArgv(entryPath),
     });
 
     let settled = false;

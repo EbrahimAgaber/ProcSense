@@ -17,6 +17,10 @@ import {
   tCritical,
   tTwoTailedPValue,
 } from './mathStats.ts';
+import {
+  computeCapabilityConfidenceIntervals,
+  runDistributionIdentification,
+} from './capabilityAdvanced.ts';
 import { ValidationError } from './errors.ts';
 import { store } from './store.ts';
 import type {
@@ -730,8 +734,17 @@ export function computeSpcChart(params: {
         : new Array<number>(values.length).fill(Math.max(1, Math.round(subgroupSize || 100)));
 
     const cleanCounts = values.map((v) => Math.max(0, v));
-    const totalDefects = cleanCounts.reduce((s, v) => s + v, 0);
-    const totalUnits = nArr.reduce((s, v) => s + v, 0);
+    const baseIndices: number[] = [];
+    if (useMaskedBaseline && baselineMask) {
+      for (let i = 0; i < cleanCounts.length; i++) {
+        if (baselineMask[i]) baseIndices.push(i);
+      }
+    }
+    const phase1Indices =
+      baseIndices.length >= 4 ? baseIndices : cleanCounts.map((_, i) => i);
+    const totalDefects = phase1Indices.reduce((s, idx) => s + cleanCounts[idx], 0);
+    const totalUnits = phase1Indices.reduce((s, idx) => s + nArr[idx], 0);
+    const phase1UnitsArr = phase1Indices.map((idx) => nArr[idx]);
 
     const plotted: number[] = [];
     const uclArr: number[] = [];
@@ -768,7 +781,7 @@ export function computeSpcChart(params: {
         }
       }
     } else if (chartType === 'np') {
-      const nFixed = Math.max(1, Math.round(calcMean(nArr)));
+      const nFixed = Math.max(1, Math.round(calcMean(phase1UnitsArr)));
       const pBar = Math.max(0, Math.min(1, totalDefects / Math.max(1, totalUnits)));
       cl = nFixed * pBar;
       yLabel = 'Count Nonconforming (np)';
@@ -795,7 +808,7 @@ export function computeSpcChart(params: {
         }
       }
     } else if (chartType === 'c') {
-      const cBar = totalDefects / Math.max(1, cleanCounts.length);
+      const cBar = totalDefects / Math.max(1, phase1Indices.length);
       cl = cBar;
       yLabel = 'Defects Count (c)';
       const sd = Math.sqrt(Math.max(1e-12, cBar));
@@ -853,7 +866,7 @@ export function computeSpcChart(params: {
       column,
       chart_type: chartType,
       n_points: plotted.length,
-      baseline_count: plotted.length,
+      baseline_count: phase1Indices.length,
       mean: roundTo(cl, 5),
       sigma_within: roundTo(calcSampleStd(plotted), 5),
       sigma_overall: roundTo(calcSampleStd(plotted), 5),
@@ -1036,7 +1049,10 @@ export function andersonDarlingNormality(values: number[]): {
   const a2Star = a2 * (1 + 0.75 / n + 2.25 / (n * n));
 
   let p: number;
-  if (a2Star >= 0.6) {
+  if (a2Star >= 13) {
+    // D'Agostino-Stephens quadratic approximation turns upward past a2Star ~ 13 (overflows at > 307)
+    p = 0;
+  } else if (a2Star >= 0.6) {
     p = Math.exp(1.2937 - 5.709 * a2Star + 0.0186 * a2Star * a2Star);
   } else if (a2Star >= 0.34) {
     p = Math.exp(0.9177 - 4.279 * a2Star - 1.38 * a2Star * a2Star);
@@ -1045,9 +1061,10 @@ export function andersonDarlingNormality(values: number[]): {
   } else {
     p = 1 - Math.exp(-13.436 + 101.14 * a2Star - 223.73 * a2Star * a2Star);
   }
+  const safeP = Number.isFinite(p) ? Math.max(0, Math.min(1, p)) : 0;
   return {
     statistic: roundTo(a2, 4),
-    pValue: roundTo(Math.max(0, Math.min(1, p)), 4),
+    pValue: roundTo(safeP, 4),
   };
 }
 
@@ -1199,7 +1216,7 @@ export function computeCapability(params: {
   // Box-Cox optimal power transformation capability (Minitab / JMP Non-Normal Capability)
   let boxCoxBlock: CapabilityResponseWithAcf['box_cox'] | undefined;
   try {
-    const bc = fitOptimalBoxCox(values);
+    const bc = fitOptimalBoxCox(values, hasLsl ? lsl : undefined);
     const adAfter = andersonDarlingNormality(bc.transformed);
     const bcMean = calcMean(bc.transformed);
     const bcStdOverall = Math.max(calcSampleStd(bc.transformed, bcMean), 1e-12);
@@ -1235,6 +1252,26 @@ export function computeCapability(params: {
     boxCoxBlock = undefined;
   }
 
+  const pTotalDefect = Math.max(1e-15, Math.min(1 - 1e-15, pBelow + pAbove));
+  const zBench = roundTo(normInv(1 - pTotalDefect), 3);
+  const dfWithinApprox = Math.max(2, Math.round(0.62 * (n - 1)));
+  const confidenceIntervals = computeCapabilityConfidenceIntervals({
+    n,
+    dfWithin: dfWithinApprox,
+    cp,
+    cpk,
+    pp,
+    ppk,
+    alpha: 0.05,
+  });
+  const distributionId = runDistributionIdentification({
+    values,
+    hasLsl,
+    lsl,
+    hasUsl,
+    usl,
+  });
+
   return {
     column,
     n,
@@ -1254,6 +1291,9 @@ export function computeCapability(params: {
     ppk: roundTo(ppk, 3),
     cpm: optRound(cpm, 3),
     sigma_level: roundTo(sigmaLevel, 2),
+    z_bench: zBench,
+    confidence_intervals: confidenceIntervals,
+    distribution_id: distributionId,
     ppm_below_lsl_expected: roundTo(ppmBelow, 1),
     ppm_above_usl_expected: roundTo(ppmAbove, 1),
     ppm_total_expected: roundTo(ppmBelow + ppmAbove, 1),
@@ -1435,6 +1475,39 @@ export function computeRegression(params: {
     allSeries.map((sB, j) => (i === j ? 1 : roundTo(pearsonCorr(sA, sB), 3)))
   );
 
+  // Compute exact Hat leverage h_ii = z_i^T (X^T X)^-1 z_i, Cook's Distance, and 95% Prediction Intervals
+  const hatDiag = new Float64Array(n);
+  const cooksAll = new Float64Array(n);
+  let maxCooksD = 0;
+  const cooksThreshold = Math.max(4 / n, 0.5);
+  const highInfluenceIndices: number[] = [];
+
+  for (let i = 0; i < n; i++) {
+    // z = [1, X[i][0], ..., X[i][k-1]]
+    let hii = 0;
+    for (let a = 0; a < p; a++) {
+      const za = a === 0 ? 1 : X[i][a - 1];
+      let rowDot = 0;
+      for (let b = 0; b < p; b++) {
+        const zb = b === 0 ? 1 : X[i][b - 1];
+        rowDot += XtXInv[a][b] * zb;
+      }
+      hii += za * rowDot;
+    }
+    const clampedH = Math.max(0, Math.min(0.999999, hii));
+    hatDiag[i] = clampedH;
+    const denom = Math.max(1e-12, 1 - clampedH);
+    const cd =
+      msErr > 1e-30
+        ? (residuals[i] * residuals[i] * clampedH) / (p * msErr * denom * denom)
+        : 0;
+    cooksAll[i] = cd;
+    if (cd > maxCooksD) maxCooksD = cd;
+    if (cd > cooksThreshold && highInfluenceIndices.length < 200) {
+      highInfluenceIndices.push(rowIndices[i]);
+    }
+  }
+
   // Downsample scatter arrays smoothly if > 600 rows to keep Plotly crisp
   const maxScatter = 600;
   const step = n > maxScatter ? Math.ceil(n / maxScatter) : 1;
@@ -1442,14 +1515,23 @@ export function computeRegression(params: {
   const fittedOut: number[] = [];
   const residualsOut: number[] = [];
   const rowIdxOut: number[] = [];
+  const cooksOut: number[] = [];
+  const leverageOut: number[] = [];
+  const predCiLowOut: number[] = [];
+  const predCiHighOut: number[] = [];
   for (let i = 0; i < n; i += step) {
     actualOut.push(roundTo(y[i], 5));
     fittedOut.push(roundTo(fitted[i], 5));
     residualsOut.push(roundTo(residuals[i], 5));
     rowIdxOut.push(rowIndices[i]);
+    cooksOut.push(roundTo(cooksAll[i], 5));
+    leverageOut.push(roundTo(hatDiag[i], 5));
+    const piHalf = tCrit * rmse * Math.sqrt(1 + hatDiag[i]);
+    predCiLowOut.push(roundTo(fitted[i] - piHalf, 5));
+    predCiHighOut.push(roundTo(fitted[i] + piHalf, 5));
   }
 
-  // Residual diagnostics: Durbin-Watson autocorrelation & standardized |z| > 3 outliers
+  // Residual diagnostics: Durbin-Watson autocorrelation & externally studentized |r_i| > 3 outliers
   let dwNum = 0;
   for (let i = 1; i < n; i++) {
     const diff = residuals[i] - residuals[i - 1];
@@ -1462,7 +1544,8 @@ export function computeRegression(params: {
   const outlierIndices: number[] = [];
   if (rmse > 1e-12) {
     for (let i = 0; i < n; i++) {
-      if (Math.abs(residuals[i] / rmse) > 3.0) {
+      const studSd = rmse * Math.sqrt(Math.max(1e-6, 1 - hatDiag[i]));
+      if (Math.abs(residuals[i] / studSd) > 3.0) {
         outlierIndices.push(rowIndices[i]);
       }
     }
@@ -1485,6 +1568,10 @@ export function computeRegression(params: {
     fitted: fittedOut,
     residuals: residualsOut,
     row_indices: rowIdxOut,
+    cooks_d: cooksOut,
+    leverage: leverageOut,
+    pred_ci_low: predCiLowOut,
+    pred_ci_high: predCiHighOut,
     correlation_labels: corrLabels,
     correlation_matrix: correlationMatrix,
     diagnostics: {
@@ -1492,6 +1579,10 @@ export function computeRegression(params: {
       autocorrelation_flag: autocorrelationFlag,
       outlier_count: outlierIndices.length,
       outlier_indices: outlierIndices,
+      max_cooks_d: roundTo(maxCooksD, 4),
+      high_influence_count: highInfluenceIndices.length,
+      high_influence_indices: highInfluenceIndices,
+      leverage_threshold: roundTo((2 * p) / n, 4),
     },
   };
 }

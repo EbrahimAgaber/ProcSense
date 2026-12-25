@@ -80,7 +80,12 @@ function tokenize(expr: string): Token[] {
       if (FORBIDDEN_IDENTIFIERS.has(ident)) {
         throw new ValidationError(`Forbidden identifier '${ident}' in formula.`);
       }
-      tokens.push({ type: 'ident', value: ident });
+      const lower = ident.toLowerCase();
+      if (lower === 'and' || lower === 'or' || lower === 'not') {
+        tokens.push({ type: 'op', value: lower });
+      } else {
+        tokens.push({ type: 'ident', value: ident });
+      }
       i = j;
       continue;
     }
@@ -105,6 +110,21 @@ function tokenize(expr: string): Token[] {
       i += 2;
       continue;
     }
+    if (two === '&&') {
+      tokens.push({ type: 'op', value: 'and' });
+      i += 2;
+      continue;
+    }
+    if (two === '||') {
+      tokens.push({ type: 'op', value: 'or' });
+      i += 2;
+      continue;
+    }
+    if (ch === '!') {
+      tokens.push({ type: 'op', value: 'not' });
+      i++;
+      continue;
+    }
     if ('+-*/^<>'.includes(ch)) {
       tokens.push({ type: 'op', value: ch });
       i++;
@@ -119,7 +139,7 @@ function tokenize(expr: string): Token[] {
 type AstNode =
   | { kind: 'num'; value: number }
   | { kind: 'col'; name: string }
-  | { kind: 'unary'; op: '-'; arg: AstNode }
+  | { kind: 'unary'; op: '-' | 'not'; arg: AstNode }
   | { kind: 'binary'; op: string; left: AstNode; right: AstNode }
   | { kind: 'call'; name: string; args: AstNode[] };
 
@@ -138,11 +158,39 @@ class FormulaParser {
   }
 
   parse(): AstNode {
-    const node = this.parseComparison();
+    const node = this.parseOr();
     if (this.peek().type !== 'eof') {
       throw new ValidationError(`Unexpected token '${this.peek().value}' in formula.`);
     }
     return node;
+  }
+
+  private parseOr(): AstNode {
+    let left = this.parseAnd();
+    while (this.peek().type === 'op' && this.peek().value === 'or') {
+      this.consume();
+      const right = this.parseAnd();
+      left = { kind: 'binary', op: 'or', left, right };
+    }
+    return left;
+  }
+
+  private parseAnd(): AstNode {
+    let left = this.parseNot();
+    while (this.peek().type === 'op' && this.peek().value === 'and') {
+      this.consume();
+      const right = this.parseNot();
+      left = { kind: 'binary', op: 'and', left, right };
+    }
+    return left;
+  }
+
+  private parseNot(): AstNode {
+    if (this.peek().type === 'op' && this.peek().value === 'not') {
+      this.consume();
+      return { kind: 'unary', op: 'not', arg: this.parseNot() };
+    }
+    return this.parseComparison();
   }
 
   private parseComparison(): AstNode {
@@ -169,23 +217,13 @@ class FormulaParser {
   }
 
   private parseMulDiv(): AstNode {
-    let left = this.parsePower();
+    let left = this.parseUnary();
     while (this.peek().type === 'op' && (this.peek().value === '*' || this.peek().value === '/')) {
       const op = this.consume().value;
-      const right = this.parsePower();
+      const right = this.parseUnary();
       left = { kind: 'binary', op, left, right };
     }
     return left;
-  }
-
-  private parsePower(): AstNode {
-    let base = this.parseUnary();
-    if (this.peek().type === 'op' && this.peek().value === '^') {
-      this.consume();
-      const exp = this.parsePower();
-      base = { kind: 'binary', op: '^', left: base, right: exp };
-    }
-    return base;
   }
 
   private parseUnary(): AstNode {
@@ -197,7 +235,17 @@ class FormulaParser {
       this.consume();
       return this.parseUnary();
     }
-    return this.parsePrimary();
+    return this.parsePower();
+  }
+
+  private parsePower(): AstNode {
+    let base = this.parsePrimary();
+    if (this.peek().type === 'op' && this.peek().value === '^') {
+      this.consume();
+      const exp = this.parseUnary();
+      base = { kind: 'binary', op: '^', left: base, right: exp };
+    }
+    return base;
   }
 
   private parsePrimary(): AstNode {
@@ -221,10 +269,10 @@ class FormulaParser {
           this.consume();
           const args: AstNode[] = [];
           if (this.peek().type !== 'rparen') {
-            args.push(this.parseComparison());
+            args.push(this.parseOr());
             while (this.peek().type === 'comma') {
               this.consume();
-              args.push(this.parseComparison());
+              args.push(this.parseOr());
             }
           }
           if (this.peek().type !== 'rparen') {
@@ -238,7 +286,7 @@ class FormulaParser {
       }
       if (tok.type === 'lparen') {
         this.consume();
-        const inner = this.parseComparison();
+        const inner = this.parseOr();
         if (this.peek().type !== 'rparen') {
           throw new ValidationError("Missing closing ')' in formula.");
         }
@@ -282,6 +330,9 @@ function evalVector(node: AstNode, table: TabularDataset, cache: Map<string, num
     }
     case 'unary': {
       const a = evalVector(node.arg, table, cache);
+      if (node.op === 'not') {
+        return a.map((v) => (Number.isFinite(v) ? (v === 0 ? 1 : 0) : NaN));
+      }
       return a.map((v) => -v);
     }
     case 'binary': {
@@ -307,6 +358,8 @@ function evalVector(node: AstNode, table: TabularDataset, cache: Map<string, num
           case '>=': out[i] = a >= b ? 1 : 0; break;
           case '==': out[i] = a === b ? 1 : 0; break;
           case '!=': out[i] = a !== b ? 1 : 0; break;
+          case 'and': out[i] = a !== 0 && b !== 0 ? 1 : 0; break;
+          case 'or': out[i] = a !== 0 || b !== 0 ? 1 : 0; break;
           default: out[i] = NaN;
         }
       }
@@ -338,16 +391,21 @@ function evalVector(node: AstNode, table: TabularDataset, cache: Map<string, num
         const series = evalVector(args[0], table, cache);
         const w = Math.max(1, Math.min(5000, Math.round(evalVector(args[1], table, cache)[0] ?? 5)));
         const out = new Array<number>(n);
+        // Exact O(n) sliding window using prefix sums (no O(n*w) DoS and zero cancellation drift on NaNs)
+        const prefixSum = new Float64Array(n + 1);
+        const prefixCnt = new Int32Array(n + 1);
         for (let i = 0; i < n; i++) {
-          let sum = 0;
-          let cnt = 0;
-          for (let j = Math.max(0, i - w + 1); j <= i; j++) {
-            if (Number.isFinite(series[j])) {
-              sum += series[j];
-              cnt++;
-            }
+          const v = series[i];
+          if (Number.isFinite(v)) {
+            prefixSum[i + 1] = prefixSum[i] + v;
+            prefixCnt[i + 1] = prefixCnt[i] + 1;
+          } else {
+            prefixSum[i + 1] = prefixSum[i];
+            prefixCnt[i + 1] = prefixCnt[i];
           }
-          out[i] = cnt > 0 ? sum / cnt : NaN;
+          const lo = Math.max(0, i - w + 1);
+          const cnt = prefixCnt[i + 1] - prefixCnt[lo];
+          out[i] = cnt > 0 ? (prefixSum[i + 1] - prefixSum[lo]) / cnt : NaN;
         }
         return out;
       }
@@ -429,9 +487,14 @@ export function applyFormulaColumn(
 
   const rows: Record<string, CellValue>[] = table.rows.map((row, idx) => {
     const val = computed[idx];
+    const formatted = !Number.isFinite(val)
+      ? null
+      : val !== 0 && Math.abs(val) < 1e-5
+        ? Number(val.toPrecision(6))
+        : Number(val.toFixed(6));
     return {
       ...row,
-      [cleanName]: Number.isFinite(val) ? Number(val.toFixed(6)) : null,
+      [cleanName]: formatted,
     };
   });
 

@@ -732,6 +732,120 @@ export const api = {
     });
   },
 
+  async runReliability(
+    payload: {
+      dataset_id: string;
+      time_column: string;
+      event_column?: string | null;
+      censor_value?: string | number | null;
+      alpha?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<import('../types').ReliabilityResult> {
+    return authFetch('/stats/reliability', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async runLogisticRegression(
+    payload: {
+      dataset_id: string;
+      target_column: string;
+      predictor_columns: string[];
+      positive_label?: string | number | null;
+    },
+    signal?: AbortSignal
+  ): Promise<import('../types').LogisticRegressionResult> {
+    return authFetch('/stats/logistic', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async runAttributeAgreement(
+    payload: {
+      dataset_id: string;
+      rater_columns: string[];
+      reference_column?: string | null;
+    },
+    signal?: AbortSignal
+  ): Promise<import('../types').AttributeAgreementResult> {
+    return authFetch('/stats/attribute-msa', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async generateCustomOptimalDoe(
+    payload: {
+      factors: import('../types').DOEFactorSpec[];
+      n_runs: number;
+      model_order?: RSMModelOrder;
+      criterion?: 'D' | 'I';
+      constraints?: Array<{ coefficients: Record<string, number>; rhs: number }>;
+      n_starts?: number;
+      seed?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<import('../types').CustomOptimalDoeResult> {
+    return authFetch('/doe/custom-optimal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async runMonteCarloRsm(
+    payload: {
+      factors: import('../types').DOEFactorSpec[];
+      terms: Array<{ term: string; coef: number }>;
+      rmse: number;
+      nominal_natural: Record<string, number>;
+      factor_noise_std_natural: Record<string, number>;
+      lsl?: number | null;
+      usl?: number | null;
+      n_samples?: number;
+      seed?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<import('../types').MonteCarloRsmResult> {
+    return authFetch('/doe/monte-carlo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async runBatchMpca(
+    payload: {
+      dataset_id: string;
+      batch_id_column: string;
+      feature_columns: string[];
+      time_column?: string;
+      n_time_slices?: number;
+      n_components?: number;
+      alpha?: number;
+      reference_batches?: string[];
+    },
+    signal?: AbortSignal
+  ): Promise<import('../types').BatchMpcaResult> {
+    return authFetch('/fdd/batch-mpca', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
   async listProjects(signal?: AbortSignal): Promise<{
     projects: import('../types').ProjectListItem[];
     storage_backend: 'filesystem' | 'memory';
@@ -984,6 +1098,81 @@ export const api = {
   ): Promise<{ deleted: boolean; stream_id: string }> {
     return authFetch(`/live/streams/${encodeURIComponent(streamId)}`, {
       method: 'DELETE',
+      signal,
+    });
+  },
+
+  async getAlarmRationalization(
+    streamId: string,
+    signal?: AbortSignal
+  ): Promise<import('../types').AlarmRationalizationReport> {
+    return authFetch(`/live/streams/${encodeURIComponent(streamId)}/alarm-rationalization`, {
+      signal,
+    });
+  },
+
+  async runFopdtId(
+    payload: {
+      dataset_id: string;
+      mv_column: string;
+      pv_column: string;
+      time_column?: string | null;
+      dt?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<import('../types').FopdtIdResult> {
+    return authFetch('/control/fopdt-id', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async simulatePid(
+    payload: {
+      kp: number;
+      tau: number;
+      theta: number;
+      kc: number;
+      tau_i: number;
+      tau_d?: number;
+      sp_step?: number;
+      disturbance_step?: number;
+      disturbance_time?: number;
+      sim_duration?: number;
+      dt?: number;
+      op_min?: number;
+      op_max?: number;
+      valve_stiction_pct?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<import('../types').PidSimulateResult> {
+    return authFetch('/control/pid-simulate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async runClpm(
+    payload: {
+      dataset_id: string;
+      pv_column: string;
+      sp_column?: string | null;
+      sp_constant?: number | null;
+      op_column?: string | null;
+      op_min?: number;
+      op_max?: number;
+      prediction_horizon?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<import('../types').ClpmResult> {
+    return authFetch('/control/clpm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       signal,
     });
   },

@@ -18,8 +18,11 @@ import {
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { PDFExportOptions, PIDNodeKind } from '../../types';
 import { validateFlowsheetPayload } from '../../utils/flowsheetValidation';
+import { exportFlowsheetToDxf, exportFlowsheetToVectorSvg } from '../../utils/pidCadExporter';
 import { exportPlantFlowsheetPdf } from '../../utils/pidPdfExporter';
 import { PID_NODE_TYPES } from './ISAEquipmentNodes';
+import { PID_EDGE_TYPES } from './OrthogonalJumpEdge';
+import { PIDEngineeringDrawer } from './PIDEngineeringDrawer';
 import { PIDExportModal } from './PIDExportModal';
 import { PIDPalette } from './PIDPalette';
 import { SheetTabsBar } from './SheetTabsBar';
@@ -52,6 +55,7 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
 
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [streamTableOpen, setStreamTableOpen] = useState(false);
+  const [engineeringDrawerOpen, setEngineeringDrawerOpen] = useState(false);
   const [pdfModalOpen, setPdfModalOpen] = useState(false);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -92,6 +96,7 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
 
         return {
           ...e,
+          type: 'orthogonalJump',
           hidden: isPfdMode && isSignal,
           label: computedLabel,
           labelStyle: { fontSize: 10, fontWeight: 700, fontFamily: 'monospace', fill: '#0f172a' },
@@ -371,6 +376,7 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
             nodes={displayNodes}
             edges={displayEdges}
             nodeTypes={PID_NODE_TYPES}
+            edgeTypes={PID_EDGE_TYPES}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
@@ -410,11 +416,49 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
           />
         )}
 
+        {/* Collapsible ISA-5.1 Engineering Rules & Schedules Drawer */}
+        {!compact && (
+          <PIDEngineeringDrawer
+            open={engineeringDrawerOpen}
+            onClose={() => setEngineeringDrawerOpen(false)}
+          />
+        )}
+
         {/* Multi-Sheet CAD Tabs Bar */}
         {!compact && (
           <SheetTabsBar
             streamTableOpen={streamTableOpen}
-            onToggleStreamTable={() => setStreamTableOpen((v) => !v)}
+            onToggleStreamTable={() => {
+              setStreamTableOpen((v) => !v);
+              setEngineeringDrawerOpen(false);
+            }}
+            engineeringDrawerOpen={engineeringDrawerOpen}
+            onToggleEngineeringDrawer={() => {
+              setEngineeringDrawerOpen((v) => !v);
+              setStreamTableOpen(false);
+            }}
+            onExportDxf={() => {
+              if (!activeSheet) return;
+              const dxf = exportFlowsheetToDxf(activeSheet, tagRegistry);
+              const blob = new Blob([dxf], { type: 'application/dxf;charset=utf-8;' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `${activeSheet.titleBlock.drawingNumber || 'flowsheet'}.dxf`;
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
+            onExportVectorSvg={() => {
+              if (!activeSheet) return;
+              const svg = exportFlowsheetToVectorSvg(activeSheet, tagRegistry);
+              const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8;' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `${activeSheet.titleBlock.drawingNumber || 'flowsheet'}_vector.svg`;
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
             onOpenPrintModal={() => setPdfModalOpen(true)}
           />
         )}

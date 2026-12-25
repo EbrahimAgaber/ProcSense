@@ -56,7 +56,14 @@ test('Phase 3: ExothermicCstrLiveSimulator responds to Cooling_Valve_Stuck with 
     Number(faultTick.tags['TT-101']) > normalTemp + 8,
     `Expected TT-101 rise under Cooling_Valve_Stuck, got ${faultTick.tags['TT-101']}`
   );
-  assert.equal(Number(faultTick.tags['TC-101.OP']), 44);
+  assert.ok(
+    Number(faultTick.tags['TC-101.OP']) > 75,
+    `Expected direct-acting PI controller TC-101.OP to wind up (>75%) during Cooling_Valve_Stuck, got ${faultTick.tags['TC-101.OP']}`
+  );
+  assert.ok(
+    Number(faultTick.tags['FT-102']) < 65,
+    `Expected stuck coolant flow FT-102 to stay low (<65) despite high TC-101.OP, got ${faultTick.tags['FT-102']}`
+  );
 });
 
 test('Phase 3: Live HTTP Push, X-Stream-Key auth, SSE delivery, online PCA scoring, ISA-18.2 alarms & Snapshot-to-Worksheet', async () => {

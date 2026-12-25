@@ -135,6 +135,7 @@ interface WorkbenchState {
   replayIndex: number;
   isPlaying: boolean;
   playbackSpeed: number;
+  brushedRowIndices: number[];
 
   // Runtime Phase 3 Live Monitoring State (non-persisted)
   monitorMode: 'replay' | 'live';
@@ -239,6 +240,8 @@ interface WorkbenchState {
   setReplayIndex: (idx: number) => void;
   setIsPlaying: (playing: boolean) => void;
   setPlaybackSpeed: (speed: number) => void;
+  setBrushedRowIndices: (indices: number[]) => void;
+  clearBrushedRows: () => void;
 
   setPcaResult: (res: PCAResult | null) => void;
   setPcaContribution: (c: PCAContribution | null) => void;
@@ -324,6 +327,14 @@ const KIND_PREFIX: Record<PIDNodeKind, string> = {
   boiler: 'B',
   flare: 'FL',
   streamFlag: 'S',
+  autoclave: 'AC',
+  fixedBedReactor: 'FBR',
+  mfc: 'MFC',
+  syringePump: 'SP',
+  gcAnalyzer: 'AT',
+  tubeFurnace: 'FN',
+  condenser: 'CN',
+  gasCylinder: 'GC',
 };
 
 const KIND_LABEL: Record<PIDNodeKind, string> = {
@@ -348,6 +359,14 @@ const KIND_LABEL: Record<PIDNodeKind, string> = {
   boiler: 'Steam Boiler',
   flare: 'Flare Stack',
   streamFlag: 'Stream Flag',
+  autoclave: 'Batch Autoclave',
+  fixedBedReactor: 'Fixed-Bed Reactor',
+  mfc: 'Mass Flow Controller',
+  syringePump: 'Syringe / HPLC Pump',
+  gcAnalyzer: 'Online GC / FTIR',
+  tubeFurnace: 'Split Tube Furnace',
+  condenser: 'Reflux Condenser',
+  gasCylinder: 'Gas Cylinder & Reg',
 };
 
 const EDGE_STREAM_STYLES: Record<
@@ -395,6 +414,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       replayIndex: 0,
       isPlaying: false,
       playbackSpeed: 2,
+      brushedRowIndices: [],
 
       monitorMode: 'replay',
       liveDrawerOpen: false,
@@ -616,7 +636,12 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           const clonedNodes: PIDNode[] = src.nodes.map((n) => {
             const newNodeId = `${n.id}-${suffix}`;
             idMap.set(n.id, newNodeId);
-            const newTagId = `${n.data.tagId}-${synced.length + 1}`;
+            let copyNum = synced.length + 1;
+            let newTagId = `${n.data.tagId}-${copyNum}`;
+            while (nextRegistry[newTagId]) {
+              copyNum += 1;
+              newTagId = `${n.data.tagId}-${copyNum}`;
+            }
             const origSpec = state.tagRegistry[n.data.tagId];
             if (origSpec) {
               nextRegistry[newTagId] = {
@@ -854,8 +879,15 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       addNode: (kind, position) =>
         set((state) => {
           const prefix = KIND_PREFIX[kind];
+          const existingNodeIds = new Set<string>(state.nodes.map((n) => n.id));
+          for (const sh of state.sheets) {
+            for (const n of sh.nodes) existingNodeIds.add(n.id);
+          }
           let num = 101;
-          while (state.tagRegistry[`${prefix}-${num}`]) {
+          while (
+            state.tagRegistry[`${prefix}-${num}`] ||
+            existingNodeIds.has(`${prefix}-${num}`.toLowerCase())
+          ) {
             num += 1;
           }
           const tagId = `${prefix}-${num}`;
@@ -1122,11 +1154,14 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           capabilityResult: null,
           regressionResult: null,
           focusedSpcColumn: null,
+          brushedRowIndices: [],
         }),
 
       setReplayIndex: (replayIndex) => set({ replayIndex }),
       setIsPlaying: (isPlaying) => set({ isPlaying }),
       setPlaybackSpeed: (playbackSpeed) => set({ playbackSpeed }),
+      setBrushedRowIndices: (brushedRowIndices) => set({ brushedRowIndices }),
+      clearBrushedRows: () => set({ brushedRowIndices: [] }),
 
       setPcaResult: (pcaResult) => set({ pcaResult }),
       setPcaContribution: (pcaContribution) => set({ pcaContribution }),
@@ -1220,8 +1255,6 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       partialize: (state) => ({
         sheets: state.sheets,
         activeSheetId: state.activeSheetId,
-        nodes: state.nodes,
-        edges: state.edges,
         tagRegistry: state.tagRegistry,
         faultNodeMap: state.faultNodeMap,
         canvasTheme: state.canvasTheme,

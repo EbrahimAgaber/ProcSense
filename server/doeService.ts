@@ -280,13 +280,25 @@ export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse 
         rawPoints.push({ point_type: 'Axial', vec });
       }
     }
-    // Ternary centroids (1/3, 1/3, 1/3) when k >= 3
+    // Ternary centroids (1/3, 1/3, 1/3) and axial check blends
     if (k === 3) {
       // Axial check blends (2/3, 1/6, 1/6) for lack-of-fit estimation
       for (let i = 0; i < 3; i++) {
         const vec = [1 / 6, 1 / 6, 1 / 6];
         vec[i] = 2 / 3;
         rawPoints.push({ point_type: 'Axial', vec });
+      }
+    } else if (k >= 4) {
+      for (let i = 0; i < k; i++) {
+        for (let j = i + 1; j < k; j++) {
+          for (let l = j + 1; l < k; l++) {
+            const vec = new Array<number>(k).fill(0);
+            vec[i] = 1 / 3;
+            vec[j] = 1 / 3;
+            vec[l] = 1 / 3;
+            rawPoints.push({ point_type: 'Axial', vec });
+          }
+        }
       }
     }
     // Overall centroid (1/k, ..., 1/k) replicated nCenter times
@@ -570,10 +582,11 @@ function buildModelTerms(factors: DOEFactorSpec[], order: RSMModelOrder): TermDe
     });
   }
 
-  // Quadratic (square) terms
+  // Quadratic (square) terms (continuous factors only — binary categorical ±1 squared is constant 1)
   if (order === 'quadratic') {
     for (let i = 0; i < factors.length; i++) {
       const f = factors[i];
+      if (f.type === 'categorical') continue;
       const idx = i;
       terms.push({
         term: `${f.id}²`,
@@ -981,23 +994,52 @@ function optimizeRsmResponse(params: {
       }
     }
 
-    // 3. Deterministic coarse grid seeds inside feasible region (fast: <= 5^4 = 625 points)
-    const gridSteps = k <= 2 ? 9 : k === 3 ? 7 : 5;
+    // 3. Deterministic seeds inside feasible region: exact coarse grid for k <= 4,
+    //    stratified Latin Hypercube Sampling (LHS) for k >= 5 to avoid exponential 5^8 blowup.
     const gridBound = region.boxBound;
     const gridCandidates: Array<{ x: number[]; obj: number }> = [];
-    const cur = new Array<number>(k).fill(0);
-    const walk = (dim: number) => {
-      if (dim === k) {
-        const proj = projectToRegion(cur, region);
+    if (k <= 4) {
+      const gridSteps = k <= 2 ? 9 : k === 3 ? 7 : 5;
+      const cur = new Array<number>(k).fill(0);
+      const walk = (dim: number) => {
+        if (dim === k) {
+          const proj = projectToRegion(cur, region);
+          gridCandidates.push({ x: proj, obj: evalObj(proj) });
+          return;
+        }
+        for (let s = 0; s < gridSteps; s++) {
+          cur[dim] = -gridBound + (2 * gridBound * s) / (gridSteps - 1);
+          walk(dim + 1);
+        }
+      };
+      walk(0);
+    } else {
+      const nLhs = 512;
+      const rng = new SeededRandom(1337 + k * 97);
+      const perms: number[][] = Array.from({ length: k }, () => {
+        const idx = Array.from({ length: nLhs }, (_, i) => i);
+        rng.shuffle(idx);
+        return idx;
+      });
+      for (let i = 0; i < nLhs; i++) {
+        const pt = new Array<number>(k);
+        for (let d = 0; d < k; d++) {
+          const u = (perms[d][i] + rng.next()) / nLhs;
+          pt[d] = -gridBound + 2 * gridBound * u;
+        }
+        const proj = projectToRegion(pt, region);
         gridCandidates.push({ x: proj, obj: evalObj(proj) });
-        return;
       }
-      for (let s = 0; s < gridSteps; s++) {
-        cur[dim] = -gridBound + (2 * gridBound * s) / (gridSteps - 1);
-        walk(dim + 1);
+      // Also evaluate axial poles ±gridBound along every axis
+      for (let d = 0; d < k; d++) {
+        for (const sgn of [-1, 1]) {
+          const ax = new Array<number>(k).fill(0);
+          ax[d] = sgn * gridBound;
+          const proj = projectToRegion(ax, region);
+          gridCandidates.push({ x: proj, obj: evalObj(proj) });
+        }
       }
-    };
-    walk(0);
+    }
     gridCandidates.sort((a, b) => b.obj - a.obj);
     for (let i = 0; i < Math.min(8, gridCandidates.length); i++) {
       starts.push(gridCandidates[i].x);
@@ -1816,7 +1858,6 @@ export function analyzeMultiResponseRsm(
     pushSeed(factors.map((f) => m.rsm.optimization.optimal_coded[f.id] ?? 0));
   }
 
-  const gridSteps = k <= 2 ? 19 : k === 3 ? 11 : 7;
   const bound = region.boxBound;
   const cur = new Array<number>(k).fill(0);
   if (isMixture) {
@@ -1831,7 +1872,7 @@ export function analyzeMultiResponseRsm(
         pushSeed(edge);
       }
     }
-    const mixSteps = k <= 3 ? 10 : 6;
+    const mixSteps = k <= 3 ? 10 : k === 4 ? 6 : 4;
     const walkMix = (dim: number, remaining: number) => {
       if (dim === k - 1) {
         cur[dim] = remaining;
@@ -1845,7 +1886,8 @@ export function analyzeMultiResponseRsm(
       }
     };
     walkMix(0, 1);
-  } else {
+  } else if (k <= 4) {
+    const gridSteps = k <= 2 ? 19 : k === 3 ? 11 : 5;
     const walk = (dim: number) => {
       if (dim === k) {
         pushSeed(cur);
@@ -1857,6 +1899,30 @@ export function analyzeMultiResponseRsm(
       }
     };
     walk(0);
+  } else {
+    // Deterministic 1,024-point Latin Hypercube Sampling for 5–8 factors (eliminates 7^8 = 5.76M OOM)
+    const nLhs = 1024;
+    const rng = new SeededRandom(9001 + k * 131);
+    const perms: number[][] = Array.from({ length: k }, () => {
+      const idx = Array.from({ length: nLhs }, (_, i) => i);
+      rng.shuffle(idx);
+      return idx;
+    });
+    for (let i = 0; i < nLhs; i++) {
+      const pt = new Array<number>(k);
+      for (let d = 0; d < k; d++) {
+        const u = (perms[d][i] + rng.next()) / nLhs;
+        pt[d] = -bound + 2 * bound * u;
+      }
+      pushSeed(pt);
+    }
+    for (let d = 0; d < k; d++) {
+      for (const sgn of [-1, 1]) {
+        const ax = new Array<number>(k).fill(0);
+        ax[d] = sgn * bound;
+        pushSeed(ax);
+      }
+    }
   }
 
   // Rank seeds: feasible points by highest D first, otherwise by lowest constraint violation
