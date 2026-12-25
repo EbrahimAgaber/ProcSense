@@ -55,6 +55,16 @@ export function createApiApp(options: ApiRouterOptions = {}): Express & { stopLi
         message: { detail: 'Rate limit exceeded. Please try again shortly.' },
       })
     );
+    app.use(
+      '/api/live/streams/:streamId/ingest',
+      rateLimit({
+        windowMs: 60_000,
+        limit: 600,
+        standardHeaders: true,
+        legacyHeaders: false,
+        message: { detail: 'Live telemetry ingest rate limit exceeded (max 600 req/min).' },
+      })
+    );
   }
 
   const maxJsonMb = Math.max(5, Math.min(200, Number(process.env.MAX_UPLOAD_MB) || 50));
@@ -95,7 +105,14 @@ export async function startApiServer(
   const host = options.host ?? HOST;
   const requestedPort = options.port !== undefined ? options.port : PORT;
 
-  const distDir = path.resolve(__dirname, 'dist');
+  // Support both root execution (server.ts -> ./dist) and bundled Electron (dist-electron/server.mjs -> ../dist)
+  const candidateDistDirs = [
+    path.resolve(__dirname, 'dist'),
+    path.resolve(__dirname, '..', 'dist'),
+  ];
+  const distDir =
+    candidateDistDirs.find((dir) => fs.existsSync(path.join(dir, 'index.html'))) ??
+    candidateDistDirs[0];
   const hasDist = fs.existsSync(path.join(distDir, 'index.html'));
   const shouldServeStatic =
     options.serveStaticDist !== undefined

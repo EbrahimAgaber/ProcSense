@@ -112,8 +112,9 @@ export const PIDExportModal: React.FC<PIDExportModalProps> = ({
                     <span className="mb-0.5 block text-[10px] font-medium text-slate-500">Width</span>
                     <input
                       type="number"
-                      min={100}
-                      max={2000}
+                      min={opts.unit === 'in' ? 4 : 100}
+                      max={opts.unit === 'in' ? 78.7 : 2000}
+                      step={opts.unit === 'in' ? 0.5 : 1}
                       value={opts.customWidth}
                       onChange={(e) => update('customWidth', Number(e.target.value))}
                       className="w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-xs focus:border-piw-accent focus:outline-none"
@@ -123,8 +124,9 @@ export const PIDExportModal: React.FC<PIDExportModalProps> = ({
                     <span className="mb-0.5 block text-[10px] font-medium text-slate-500">Height</span>
                     <input
                       type="number"
-                      min={100}
-                      max={2000}
+                      min={opts.unit === 'in' ? 4 : 100}
+                      max={opts.unit === 'in' ? 78.7 : 2000}
+                      step={opts.unit === 'in' ? 0.5 : 1}
                       value={opts.customHeight}
                       onChange={(e) => update('customHeight', Number(e.target.value))}
                       className="w-full rounded-md border border-slate-300 px-2 py-1 font-mono text-xs focus:border-piw-accent focus:outline-none"
@@ -134,7 +136,22 @@ export const PIDExportModal: React.FC<PIDExportModalProps> = ({
                     <span className="mb-0.5 block text-[10px] font-medium text-slate-500">Units</span>
                     <select
                       value={opts.unit}
-                      onChange={(e) => update('unit', e.target.value as 'mm' | 'in')}
+                      onChange={(e) => {
+                        const nextUnit = e.target.value as 'mm' | 'in';
+                        setOpts((prev) => {
+                          if (prev.unit === nextUnit) return prev;
+                          const convert = (val: number) =>
+                            nextUnit === 'in'
+                              ? Number(Math.max(4, Math.min(78.7, val / 25.4)).toFixed(2))
+                              : Math.round(Math.max(100, Math.min(2000, val * 25.4)));
+                          return {
+                            ...prev,
+                            unit: nextUnit,
+                            customWidth: convert(prev.customWidth),
+                            customHeight: convert(prev.customHeight),
+                          };
+                        });
+                      }}
                       className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs focus:border-piw-accent focus:outline-none"
                     >
                       <option value="mm">mm</option>

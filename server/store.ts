@@ -5,6 +5,7 @@ import { NotFoundError, PayloadTooLargeError } from './errors.ts';
 import type {
   DatasetEntry,
   PCAModelEntry,
+  PLSModelEntry,
   SupervisedModelEntry,
   TabularDataset,
 } from './types.ts';
@@ -17,6 +18,7 @@ const DEFAULT_SESSION_ID = 'local_default';
 const MAX_SESSIONS = 100;
 const MAX_DATASETS_PER_SESSION = 15;
 const MAX_PCA_MODELS_PER_SESSION = 20;
+const MAX_PLS_MODELS_PER_SESSION = 20;
 const MAX_SUPERVISED_MODELS_PER_SESSION = 20;
 const MAX_SESSION_BYTES = 150 * 1024 * 1024; // 150 MB per session
 const MAX_GLOBAL_BYTES = 500 * 1024 * 1024; // 500 MB global budget
@@ -34,6 +36,11 @@ interface StoredPcaModel {
   lastAccess: number;
 }
 
+interface StoredPlsModel {
+  entry: PLSModelEntry;
+  lastAccess: number;
+}
+
 interface StoredSupervisedModel {
   entry: SupervisedModelEntry;
   lastAccess: number;
@@ -43,6 +50,7 @@ interface SessionBucket {
   sessionId: string;
   datasets: Map<string, StoredDataset>;
   pcaModels: Map<string, StoredPcaModel>;
+  plsModels: Map<string, StoredPlsModel>;
   supervisedModels: Map<string, StoredSupervisedModel>;
   totalBytes: number;
   lastAccess: number;
@@ -106,6 +114,7 @@ export class SessionStore {
       sessionId,
       datasets: new Map(),
       pcaModels: new Map(),
+      plsModels: new Map(),
       supervisedModels: new Map(),
       totalBytes: 0,
       lastAccess: Date.now(),
@@ -121,12 +130,17 @@ export class SessionStore {
     bucket.totalBytes = Math.max(0, bucket.totalBytes - existing.bytes);
     this.globalBytes = Math.max(0, this.globalBytes - existing.bytes);
 
-    // Cascade delete dependent PCA and supervised models
+    // Cascade delete dependent PCA, PLS, and supervised models
     for (const [modelId, stored] of bucket.pcaModels.entries()) {
       if (stored.entry.datasetId === datasetId) {
         bucket.pcaModels.delete(modelId);
         bucket.totalBytes = Math.max(0, bucket.totalBytes - stored.bytes);
         this.globalBytes = Math.max(0, this.globalBytes - stored.bytes);
+      }
+    }
+    for (const [modelId, stored] of bucket.plsModels.entries()) {
+      if (stored.entry.datasetId === datasetId) {
+        bucket.plsModels.delete(modelId);
       }
     }
     for (const [modelId, stored] of bucket.supervisedModels.entries()) {
@@ -287,6 +301,35 @@ export class SessionStore {
     const stored = bucket?.pcaModels.get(modelId);
     if (!stored || !bucket) {
       throw new NotFoundError(`PCA model '${modelId}' not found in your session.`);
+    }
+    stored.lastAccess = Date.now();
+    bucket.lastAccess = Date.now();
+    return stored.entry;
+  }
+
+  putPlsModel(entry: PLSModelEntry, sessionId = DEFAULT_SESSION_ID): PLSModelEntry {
+    const bucket = this.getOrCreateBucket(sessionId);
+    if (bucket.plsModels.size >= MAX_PLS_MODELS_PER_SESSION && !bucket.plsModels.has(entry.modelId)) {
+      let oldestId: string | null = null;
+      let oldestTime = Infinity;
+      for (const [mid, item] of bucket.plsModels.entries()) {
+        if (item.lastAccess < oldestTime) {
+          oldestTime = item.lastAccess;
+          oldestId = mid;
+        }
+      }
+      if (oldestId) bucket.plsModels.delete(oldestId);
+    }
+    bucket.plsModels.set(entry.modelId, { entry, lastAccess: Date.now() });
+    return entry;
+  }
+
+  getPlsModel(modelId: string, sessionId = DEFAULT_SESSION_ID): PLSModelEntry {
+    this.pruneExpired();
+    const bucket = this.sessions.get(sessionId);
+    const stored = bucket?.plsModels.get(modelId);
+    if (!stored || !bucket) {
+      throw new NotFoundError(`PLS model '${modelId}' not found in your session.`);
     }
     stored.lastAccess = Date.now();
     bucket.lastAccess = Date.now();

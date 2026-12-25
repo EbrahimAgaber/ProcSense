@@ -255,6 +255,7 @@ export interface PLSVipItem {
 }
 
 export interface PLSResponse {
+  model_id?: string;
   dataset_id: string;
   target_column: string;
   predictor_columns: string[];
@@ -288,6 +289,26 @@ export interface PLSResponse {
   extrapolation_rate_val: number;
   equation_summary: string;
   warning: string | null;
+}
+
+export interface PLSModelEntry {
+  modelId: string;
+  datasetId: string;
+  featureColumns: string[];
+  targetColumn: string;
+  nComponents: number;
+  xMean: number[];
+  xStd: number[];
+  yMean: number;
+  yStd: number;
+  beta: number[];
+  wStar: number[][];
+  pLoadings: number[][];
+  scoreVar: number[];
+  s0: number;
+  t2Limit: number;
+  speLimit: number;
+  dmodxLimit: number;
 }
 
 export interface SupervisedModelEntry {

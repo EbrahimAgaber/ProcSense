@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, type SavedModelMetadata } from '../../api/client';
+import { SHEET_2_ID } from '../../data/defaultPlantFlowsheet';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { LiveAlarmRecord, LiveStreamKind, LiveTickEvent } from '../../types';
 
@@ -193,11 +194,11 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
         // For Binary Distillation Column, ensure the 2-sheet plant template is loaded and focus Sheet 2 (T-201)
         if (kind === 'simulator_column') {
           const sheets = useWorkbenchStore.getState().sheets;
-          const colSheet = sheets.find((s) => s.id === 'sheet-2-distillation');
+          const colSheet = sheets.find((s) => s.id === SHEET_2_ID);
           if (!colSheet) {
             loadTwoSheetPlantTemplate();
           }
-          setActiveSheet('sheet-2-distillation');
+          setActiveSheet(SHEET_2_ID);
         } else if (kind === 'simulator_cstr') {
           const sheets = useWorkbenchStore.getState().sheets;
           if (sheets.length > 0) setActiveSheet(sheets[0].id);
@@ -315,10 +316,10 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
     try {
       await api.ingestLiveSamples(liveStream.streamId, {
         tags: {
-          'TT-101': +(350 + (Math.random() - 0.5) * 4).toFixed(2),
-          'PT-201': +(0.24 + (Math.random() - 0.5) * 0.04).toFixed(3),
-          'TT-201': +(78.4 + (Math.random() - 0.5) * 0.8).toFixed(2),
-          'AT-201': +(96.5 + (Math.random() - 0.5) * 0.6).toFixed(2),
+          'TT-101': +(350.0 + (Math.random() - 0.5) * 3.0).toFixed(2),
+          'PT-201': +(22.4 + (Math.random() - 0.5) * 2.0).toFixed(2),
+          'TT-201': +(68.5 + (Math.random() - 0.5) * 1.2).toFixed(2),
+          'AT-201': +(98.3 + (Math.random() - 0.5) * 0.4).toFixed(2),
         },
       });
     } catch (err) {

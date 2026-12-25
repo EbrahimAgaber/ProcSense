@@ -61,6 +61,47 @@ test('Phase 2: Studentized Range p-value, One-Way ANOVA, Tukey HSD, Connecting L
   );
   assert.equal(tw.reject_null, true);
   assert.ok(tw.p_value < 0.0001, 'Interaction should be highly significant');
+
+  // Unbalanced 2x2 Two-Way ANOVA (unequal cell sizes: 2, 5, 6, 3) must use exact Type III Adjusted SS
+  const unbalRows: TabularDataset['rows'] = [];
+  const unbalCells: Array<[string, string, number[]]> = [
+    ['Low', 'A', [10.0, 10.4]],
+    ['Low', 'B', [12.0, 12.2, 11.9, 12.1, 12.3]],
+    ['High', 'A', [15.0, 15.1, 14.8, 15.2, 15.0, 14.9]],
+    ['High', 'B', [24.0, 24.3, 23.9]],
+  ];
+  for (const [fa, fb, ys] of unbalCells) {
+    for (const y of ys) unbalRows.push({ temp: fa, cat: fb, y });
+  }
+  const twUnbal = runHypothesisTestCore(
+    { columns: ['temp', 'cat', 'y'], rows: unbalRows },
+    { test_type: 'two_way_anova', value_column: 'y', group_column: 'temp', second_column: 'cat' }
+  );
+  assert.equal(twUnbal.reject_null, true);
+  assert.ok(twUnbal.p_value < 1e-6, `Unbalanced Type III interaction must be significant, got p=${twUnbal.p_value}`);
+  const anovaRows = twUnbal.anova_table ?? [];
+  assert.ok(
+    anovaRows.every((r) => r.ss >= 0),
+    'All Type III SS terms must be non-negative on unbalanced designs'
+  );
+  const abRow = anovaRows.find((r) => r.source.includes('×'));
+  assert.ok(abRow && abRow.df === 1 && abRow.ss > 0, 'Unbalanced Type III interaction must have df=1 and positive SS');
+
+  // Missing-cell 2x2 design: interaction is unestimable -> must fall back cleanly to additive Type II model
+  const missingCellRows = unbalRows.filter((r) => !(r.temp === 'High' && r.cat === 'B'));
+  const twMissing = runHypothesisTestCore(
+    { columns: ['temp', 'cat', 'y'], rows: missingCellRows },
+    { test_type: 'two_way_anova', value_column: 'y', group_column: 'temp', second_column: 'cat' }
+  );
+  assert.ok(
+    twMissing.summary_text.toLowerCase().includes('missing cell'),
+    'Missing-cell Two-Way ANOVA should report additive fallback'
+  );
+  assert.equal(
+    twMissing.anova_table?.some((r) => r.source.includes('×')),
+    false,
+    'Missing-cell additive model must not fabricate an interaction row'
+  );
 });
 
 test('Phase 2: Parametric t-tests, Mann-Whitney U, Wilcoxon, Chi-Square & Power/Sample Size', () => {

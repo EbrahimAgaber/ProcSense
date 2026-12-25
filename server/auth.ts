@@ -1,13 +1,36 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
 import { UnauthorizedError } from './errors.ts';
 
-const SECRET_KEY =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
-    ? process.env.SESSION_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
+function resolveSessionSecret(): string {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  const dataDir = (process.env.DATA_DIR ?? '').trim();
+  if (dataDir && dataDir !== ':memory:') {
+    try {
+      const secretPath = path.resolve(dataDir, '.session_secret');
+      if (fs.existsSync(secretPath)) {
+        const stored = fs.readFileSync(secretPath, 'utf8').trim();
+        if (stored.length >= 16) return stored;
+      }
+      fs.mkdirSync(path.dirname(secretPath), { recursive: true });
+      const generated = crypto.randomBytes(32).toString('hex');
+      fs.writeFileSync(secretPath, generated, { encoding: 'utf8', mode: 0o600 });
+      return generated;
+    } catch {
+      // Fallback to ephemeral secret if DATA_DIR is read-only
+    }
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SECRET_KEY = resolveSessionSecret();
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const LOCAL_WORKSTATION_SESSION_ID = 'sess_local_workstation';
 
 export interface AuthenticatedRequest extends Request {
   sessionId?: string;
@@ -18,7 +41,10 @@ function signPayload(payloadB64: string): string {
 }
 
 export function createSessionToken(): { token: string; sessionId: string; expiresAt: number } {
-  const sessionId = `sess_${crypto.randomBytes(12).toString('hex')}`;
+  const isSingleTenant = process.env.PROCSENSE_SINGLE_TENANT === '1';
+  const sessionId = isSingleTenant
+    ? LOCAL_WORKSTATION_SESSION_ID
+    : `sess_${crypto.randomBytes(12).toString('hex')}`;
   const expiresAt = Date.now() + SESSION_TTL_MS;
   const payloadB64 = Buffer.from(JSON.stringify({ sid: sessionId, exp: expiresAt })).toString('base64url');
   const sig = signPayload(payloadB64);

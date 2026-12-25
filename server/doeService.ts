@@ -16,6 +16,7 @@ import {
   invertMatrix,
   roundTo,
   SeededRandom,
+  solveOlsNoInterceptQR,
   solveOlsQR,
   tCritical,
   tTwoTailedPValue,
@@ -453,6 +454,99 @@ interface TermDef {
   evalVec: (x: number[]) => number;
 }
 
+function codedToNaturalForDesign(
+  codedVal: number,
+  factor: DOEFactorSpec,
+  isMixture: boolean
+): number {
+  if (isMixture) {
+    return roundTo(factor.low + codedVal * (factor.high - factor.low), 4);
+  }
+  return codedToNatural(codedVal, factor);
+}
+
+/**
+ * Detect whether a DOE run matrix is a Simplex Mixture Design
+ * (k >= 3 components, each in [0, 1], with row sums ~= 1).
+ */
+function isSimplexMixtureDesign(
+  validRuns: DOERunRow[],
+  factors: DOEFactorSpec[]
+): boolean {
+  if (factors.length < 3 || validRuns.length < factors.length) return false;
+  for (const r of validRuns) {
+    let sum = 0;
+    for (const f of factors) {
+      const v = r.coded[f.id] ?? 0;
+      if (v < -1e-3 || v > 1 + 1e-3) return false;
+      sum += v;
+    }
+    if (Math.abs(sum - 1) > 0.02) return false;
+  }
+  return true;
+}
+
+/**
+ * Scheffé canonical mixture model terms (no intercept, no pure squares x_i^2):
+ *  - Linear: sum_i b_i * x_i
+ *  - Quadratic / 2FI: sum_i b_i * x_i + sum_{i<j} b_ij * x_i * x_j
+ */
+function buildScheffeModelTerms(factors: DOEFactorSpec[], order: RSMModelOrder): TermDef[] {
+  const terms: TermDef[] = [];
+  for (let i = 0; i < factors.length; i++) {
+    const f = factors[i];
+    const idx = i;
+    terms.push({
+      term: f.id,
+      label: f.name,
+      kind: 'linear',
+      i: idx,
+      evalVec: (x) => x[idx] ?? 0,
+    });
+  }
+  if (order === '2fi' || order === 'quadratic') {
+    for (let i = 0; i < factors.length; i++) {
+      for (let j = i + 1; j < factors.length; j++) {
+        const fi = factors[i];
+        const fj = factors[j];
+        const ii = i;
+        const jj = j;
+        terms.push({
+          term: `${fi.id}·${fj.id}`,
+          label: `${fi.name} × ${fj.name}`,
+          kind: 'interaction',
+          i: ii,
+          j: jj,
+          evalVec: (x) => (x[ii] ?? 0) * (x[jj] ?? 0),
+        });
+      }
+    }
+  }
+  return terms;
+}
+
+/**
+ * Exact Euclidean projection onto the probability simplex { u >= 0 : sum(u) = 1 }
+ * (Duchi et al., 2008).
+ */
+function projectToSimplex(x: number[]): number[] {
+  const k = x.length;
+  const sorted = x.slice().sort((a, b) => b - a);
+  let cumSum = 0;
+  let rho = 0;
+  for (let i = 0; i < k; i++) {
+    cumSum += sorted[i];
+    const t = (cumSum - 1) / (i + 1);
+    if (sorted[i] - t > 0) {
+      rho = i;
+    }
+  }
+  let sumRho = 0;
+  for (let i = 0; i <= rho; i++) sumRho += sorted[i];
+  const theta = (sumRho - 1) / (rho + 1);
+  return x.map((v) => Math.max(0, v - theta));
+}
+
 function buildModelTerms(factors: DOEFactorSpec[], order: RSMModelOrder): TermDef[] {
   const terms: TermDef[] = [
     {
@@ -543,13 +637,14 @@ function computeDesirability(
 }
 
 interface ExperimentalRegion {
-  kind: 'spherical' | 'box_behnken' | 'cuboidal';
+  kind: 'spherical' | 'box_behnken' | 'cuboidal' | 'simplex';
   radius: number;
   boxBound: number;
 }
 
 /**
  * Infer the true experimental region from the design points:
+ *  - Simplex Mixture (x_j >= 0, sum x_j = 1): Probability simplex
  *  - Rotatable CCD (axial points beyond ±1): Spherical ball ||x||_2 <= alpha (no artificial 1.5 clip)
  *  - Box-Behnken (k >= 3, edge midpoints with ||x|| <= sqrt(2) and at least one zero coord per run):
  *      Intersection of ball ||x||_2 <= sqrt(2) and cube [-1, 1]^k (never extrapolates to cube corners)
@@ -559,6 +654,14 @@ function inferExperimentalRegion(
   validRuns: DOERunRow[],
   factors: DOEFactorSpec[]
 ): ExperimentalRegion {
+  if (isSimplexMixtureDesign(validRuns, factors)) {
+    return {
+      kind: 'simplex',
+      radius: 1.0,
+      boxBound: 1.0,
+    };
+  }
+
   const k = factors.length;
   let maxCoordAbs = 0;
   let maxAxialAbs = 0;
@@ -620,6 +723,14 @@ function inferExperimentalRegion(
  */
 function isInsideRegion(x: number[], region: ExperimentalRegion, tol = 1e-6): boolean {
   const k = x.length;
+  if (region.kind === 'simplex') {
+    let sum = 0;
+    for (let j = 0; j < k; j++) {
+      if (x[j] < -tol || x[j] > 1 + tol) return false;
+      sum += x[j];
+    }
+    return Math.abs(sum - 1) <= 1e-3;
+  }
   if (region.kind === 'cuboidal') {
     for (let j = 0; j < k; j++) {
       if (Math.abs(x[j]) > region.boxBound + tol) return false;
@@ -698,11 +809,15 @@ function detectAliasingNote(
 
 /**
  * Exact Euclidean projection onto the inferred experimental region:
+ *  - simplex: exact Euclidean projection onto { u >= 0, sum(u) = 1 }
  *  - cuboidal: clamp each coordinate to [-boxBound, boxBound]
  *  - spherical: radial scale onto ||x||_2 <= radius
  *  - box_behnken: exact KKT projection onto B_2(radius) ∩ [-1, 1]^k via Lagrange bisection
  */
 function projectToRegion(x: number[], region: ExperimentalRegion): number[] {
+  if (region.kind === 'simplex') {
+    return projectToSimplex(x);
+  }
   const k = x.length;
   if (region.kind === 'cuboidal') {
     const b = region.boxBound;
@@ -755,7 +870,7 @@ function projectToRegion(x: number[], region: ExperimentalRegion): number[] {
 
 /**
  * Multi-start Projected Gradient Ascent with Armijo backtracking line search
- * using the exact analytical gradient of the fitted RSM quadratic model.
+ * using the exact analytical gradient of the fitted RSM quadratic or Scheffé mixture model.
  */
 function optimizeRsmResponse(params: {
   k: number;
@@ -768,10 +883,11 @@ function optimizeRsmResponse(params: {
   const { k, beta, termDefs, goal, targetVal, region } = params;
 
   // Assemble exact quadratic representation: y(x) = b0 + b^T x + x^T B x
-  const b0 = beta[0];
+  const hasIntercept = termDefs[0]?.kind === 'intercept';
+  const b0 = hasIntercept ? beta[0] : 0;
   const bVec = new Array<number>(k).fill(0);
   const BMat: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
-  for (let t = 1; t < termDefs.length; t++) {
+  for (let t = hasIntercept ? 1 : 0; t < termDefs.length; t++) {
     const td = termDefs[t];
     if (td.kind === 'linear' && td.i !== undefined) {
       bVec[td.i] = beta[t];
@@ -821,54 +937,71 @@ function optimizeRsmResponse(params: {
   };
 
   // Multi-start initial seeds (all projected into feasible region)
-  const starts: number[][] = [new Array<number>(k).fill(0)];
-
-  // 1. Unconstrained stationary point x* = -0.5 * B^{-1} b (for quadratic / 2FI surfaces)
-  try {
-    const twoB = BMat.map((row) => row.map((v) => 2 * v));
-    const invTwoB = invertMatrix(twoB, 1e-8);
-    const statPt = new Array<number>(k).fill(0);
+  const starts: number[][] = [];
+  if (region.kind === 'simplex') {
+    starts.push(new Array<number>(k).fill(1 / k));
     for (let i = 0; i < k; i++) {
-      let s = 0;
-      for (let j = 0; j < k; j++) s -= invTwoB[i][j] * bVec[j];
-      statPt[i] = s;
+      const v = new Array<number>(k).fill(0);
+      v[i] = 1;
+      starts.push(v);
     }
-    if (statPt.every(Number.isFinite)) {
-      starts.push(projectToRegion(statPt, region));
+    for (let i = 0; i < k; i++) {
+      for (let j = i + 1; j < k; j++) {
+        const v = new Array<number>(k).fill(0);
+        v[i] = 0.5;
+        v[j] = 0.5;
+        starts.push(v);
+      }
     }
-  } catch {
-    // Singular Hessian (e.g., linear model) — skip stationary seed
-  }
+  } else {
+    starts.push(new Array<number>(k).fill(0));
+    // 1. Unconstrained stationary point x* = -0.5 * B^{-1} b (for quadratic / 2FI surfaces)
+    try {
+      const twoB = BMat.map((row) => row.map((v) => 2 * v));
+      const invTwoB = invertMatrix(twoB, 1e-8);
+      const statPt = new Array<number>(k).fill(0);
+      for (let i = 0; i < k; i++) {
+        let s = 0;
+        for (let j = 0; j < k; j++) s -= invTwoB[i][j] * bVec[j];
+        statPt[i] = s;
+      }
+      if (statPt.every(Number.isFinite)) {
+        starts.push(projectToRegion(statPt, region));
+      }
+    } catch {
+      // Singular Hessian (e.g., linear model) — skip stationary seed
+    }
 
-  // 2. Steepest ascent/descent rays along linear gradient bVec
-  const bNorm = Math.sqrt(bVec.reduce((s, v) => s + v * v, 0));
-  if (bNorm > 1e-12) {
-    for (const sign of [1, -1]) {
-      const ray = bVec.map((v) => (sign * region.radius * v) / bNorm);
-      starts.push(projectToRegion(ray, region));
+    // 2. Steepest ascent/descent rays along linear gradient bVec
+    const bNorm = Math.sqrt(bVec.reduce((s, v) => s + v * v, 0));
+    if (bNorm > 1e-12) {
+      for (const sign of [1, -1]) {
+        const ray = bVec.map((v) => (sign * region.radius * v) / bNorm);
+        starts.push(projectToRegion(ray, region));
+      }
     }
-  }
 
-  // 3. Deterministic coarse grid seeds inside feasible region (fast: <= 5^4 = 625 points)
-  const gridSteps = k <= 2 ? 9 : k === 3 ? 7 : 5;
-  const gridBound = region.boxBound;
-  const gridCandidates: Array<{ x: number[]; obj: number }> = [];
-  const cur = new Array<number>(k).fill(0);
-  const walk = (dim: number) => {
-    if (dim === k) {
-      const proj = projectToRegion(cur, region);
-      gridCandidates.push({ x: proj, obj: evalObj(proj) });
-      return;
+    // 3. Deterministic coarse grid seeds inside feasible region (fast: <= 5^4 = 625 points)
+    const gridSteps = k <= 2 ? 9 : k === 3 ? 7 : 5;
+    const gridBound = region.boxBound;
+    const gridCandidates: Array<{ x: number[]; obj: number }> = [];
+    const cur = new Array<number>(k).fill(0);
+    const walk = (dim: number) => {
+      if (dim === k) {
+        const proj = projectToRegion(cur, region);
+        gridCandidates.push({ x: proj, obj: evalObj(proj) });
+        return;
+      }
+      for (let s = 0; s < gridSteps; s++) {
+        cur[dim] = -gridBound + (2 * gridBound * s) / (gridSteps - 1);
+        walk(dim + 1);
+      }
+    };
+    walk(0);
+    gridCandidates.sort((a, b) => b.obj - a.obj);
+    for (let i = 0; i < Math.min(8, gridCandidates.length); i++) {
+      starts.push(gridCandidates[i].x);
     }
-    for (let s = 0; s < gridSteps; s++) {
-      cur[dim] = -gridBound + (2 * gridBound * s) / (gridSteps - 1);
-      walk(dim + 1);
-    }
-  };
-  walk(0);
-  gridCandidates.sort((a, b) => b.obj - a.obj);
-  for (let i = 0; i < Math.min(8, gridCandidates.length); i++) {
-    starts.push(gridCandidates[i].x);
   }
 
   // Projected Gradient Ascent with Armijo backtracking from each seed
@@ -965,20 +1098,29 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
   const n = validRuns.length;
   const y: number[] = validRuns.map((r) => Number(r.response));
   const codedVecs: number[][] = validRuns.map((r) => factors.map((f) => r.coded[f.id] ?? 0));
+  const isMixture = isSimplexMixtureDesign(validRuns, factors);
 
   let modelOrder: RSMModelOrder = 'linear';
   let termDefs: TermDef[] = [];
   let olsResult: ReturnType<typeof solveOlsQR> | null = null;
 
   for (const ord of candidateOrders) {
-    const defs = buildModelTerms(factors, ord);
+    const defs = isMixture ? buildScheffeModelTerms(factors, ord) : buildModelTerms(factors, ord);
     const pCand = defs.length;
     if (n <= pCand) continue;
 
-    // Non-intercept design matrix for QR OLS
-    const Xcand: number[][] = codedVecs.map((xv) => defs.slice(1).map((t) => t.evalVec(xv)));
     try {
-      const ols = solveOlsQR(Xcand, y, 1e-6);
+      const ols = isMixture
+        ? solveOlsNoInterceptQR(
+            codedVecs.map((xv) => defs.map((t) => t.evalVec(xv))),
+            y,
+            1e-6
+          )
+        : solveOlsQR(
+            codedVecs.map((xv) => defs.slice(1).map((t) => t.evalVec(xv))),
+            y,
+            1e-6
+          );
       if (ols.conditionNumber < 1e6) {
         modelOrder = ord;
         termDefs = defs;
@@ -1001,7 +1143,7 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
 
   const evalPredictors = (coded: Record<string, number>): number[] => {
     const xv = factors.map((f) => coded[f.id] ?? 0);
-    return termDefs.slice(1).map((t) => t.evalVec(xv));
+    return (isMixture ? termDefs : termDefs.slice(1)).map((t) => t.evalVec(xv));
   };
 
   const predictCoded = (coded: Record<string, number>): number =>
@@ -1065,7 +1207,7 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     lofP = fUpperPValue(lofF, dfLof, dfPure);
   }
 
-  // Only linear and interaction terms have a 2*coef factorial effect; square terms have null effect
+  // Only linear and interaction terms in two-level coded RSM have a 2*coef factorial effect
   const terms: RSMTermResult[] = termDefs.map((td, idx) => {
     const coef = beta[idx];
     const se = Math.sqrt(Math.max(0, msErr * XtXInv[idx][idx]));
@@ -1076,7 +1218,7 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
       label: td.label,
       kind: td.kind,
       coef: roundTo(coef, 4),
-      effect: td.kind === 'intercept' || td.kind === 'square' ? null : roundTo(2 * coef, 4),
+      effect: isMixture || td.kind === 'intercept' || td.kind === 'square' ? null : roundTo(2 * coef, 4),
       std_error: roundTo(se, 4),
       t_stat: roundTo(tStat, 3),
       p_value: roundTo(pVal, 5),
@@ -1131,7 +1273,9 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     p_value: null,
   });
 
-  const eqParts = [`${responseName} = ${roundTo(beta[0], 3)}`];
+  const eqParts = isMixture
+    ? [`${responseName} = ${roundTo(beta[0], 3)}·${termDefs[0].term}`]
+    : [`${responseName} = ${roundTo(beta[0], 3)}`];
   for (let a = 1; a < p; a++) {
     const b = roundTo(beta[a], 3);
     const sign = b >= 0 ? ' + ' : ' − ';
@@ -1151,7 +1295,7 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
       factor_id: f.id,
       factor_name: f.name,
       levels_coded: sortedCoded,
-      levels_natural: sortedCoded.map((cv) => codedToNatural(cv, f)),
+      levels_natural: sortedCoded.map((cv) => codedToNaturalForDesign(cv, f, isMixture)),
       means: sortedCoded.map((cv) => {
         const arr = buckets.get(cv)!;
         return roundTo(arr.reduce((s, v) => s + v, 0) / arr.length, 3);
@@ -1185,7 +1329,7 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     const f = factors[j];
     bestCoded[f.id] = bestVec[j];
     optCodedRounded[f.id] = roundTo(bestVec[j], 3);
-    optNatural[f.id] = codedToNatural(bestVec[j], f);
+    optNatural[f.id] = codedToNaturalForDesign(bestVec[j], f, isMixture);
   }
   const optPred = predictCoded(bestCoded);
   const optSeMean = Math.sqrt(Math.max(0, msErr * predictVarianceFactor(bestCoded)));
@@ -1218,44 +1362,96 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
   const surfY: number[] = [];
   const surfZ: number[][] = [];
 
-  for (let ix = 0; ix < gridN; ix++) {
-    const cx = -xBound + (2 * xBound * ix) / (gridN - 1);
-    surfX.push(codedToNatural(cx, xFactor));
-  }
-  for (let iy = 0; iy < gridN; iy++) {
-    const cy = -yBound + (2 * yBound * iy) / (gridN - 1);
-    surfY.push(codedToNatural(cy, yFactor));
-    const zRow: number[] = [];
+  if (isMixture) {
+    const otherFactors = factors.filter((f) => f.id !== xFactor.id && f.id !== yFactor.id);
+    const otherHoldSum = otherFactors.reduce((acc, f) => acc + Math.max(0, holdCoded[f.id] ?? 0), 0);
+
     for (let ix = 0; ix < gridN; ix++) {
-      const cx = -xBound + (2 * xBound * ix) / (gridN - 1);
-      const pt = { ...holdCoded, [xFactor.id]: cx, [yFactor.id]: cy };
-      const ptVec = factors.map((f) => pt[f.id] ?? 0);
-      if (!isInsideRegion(ptVec, region)) {
-        zRow.push(null as unknown as number);
-      } else {
+      const cx = ix / (gridN - 1);
+      surfX.push(codedToNaturalForDesign(cx, xFactor, true));
+    }
+    for (let iy = 0; iy < gridN; iy++) {
+      const cy = iy / (gridN - 1);
+      surfY.push(codedToNaturalForDesign(cy, yFactor, true));
+      const zRow: number[] = [];
+      for (let ix = 0; ix < gridN; ix++) {
+        const cx = ix / (gridN - 1);
+        const rem = 1 - cx - cy;
+        if (rem < -1e-6) {
+          zRow.push(null as unknown as number);
+          continue;
+        }
+        const remClamped = Math.max(0, rem);
+        const pt: Record<string, number> = { [xFactor.id]: cx, [yFactor.id]: cy };
+        for (const ofac of otherFactors) {
+          pt[ofac.id] =
+            otherHoldSum > 1e-9
+              ? remClamped * (Math.max(0, holdCoded[ofac.id] ?? 0) / otherHoldSum)
+              : remClamped / otherFactors.length;
+        }
         zRow.push(roundTo(predictCoded(pt), 3));
       }
+      surfZ.push(zRow);
     }
-    surfZ.push(zRow);
+  } else {
+    for (let ix = 0; ix < gridN; ix++) {
+      const cx = -xBound + (2 * xBound * ix) / (gridN - 1);
+      surfX.push(codedToNaturalForDesign(cx, xFactor, false));
+    }
+    for (let iy = 0; iy < gridN; iy++) {
+      const cy = -yBound + (2 * yBound * iy) / (gridN - 1);
+      surfY.push(codedToNaturalForDesign(cy, yFactor, false));
+      const zRow: number[] = [];
+      for (let ix = 0; ix < gridN; ix++) {
+        const cx = -xBound + (2 * xBound * ix) / (gridN - 1);
+        const pt = { ...holdCoded, [xFactor.id]: cx, [yFactor.id]: cy };
+        const ptVec = factors.map((f) => pt[f.id] ?? 0);
+        if (!isInsideRegion(ptVec, region)) {
+          zRow.push(null as unknown as number);
+        } else {
+          zRow.push(roundTo(predictCoded(pt), 3));
+        }
+      }
+      surfZ.push(zRow);
+    }
   }
 
   const profilerSlices: RSMProfileSlice[] = factors.map((f, fIdx) => {
-    let sliceBound = region.boxBound;
-    if (region.kind === 'spherical' || region.kind === 'box_behnken') {
-      let otherSq = 0;
-      for (let j = 0; j < k; j++) {
-        if (j !== fIdx) otherSq += bestVec[j] * bestVec[j];
-      }
-      const radialLimit = Math.sqrt(Math.max(0, region.radius * region.radius - otherSq));
-      sliceBound = Math.min(region.boxBound, radialLimit);
-    }
     const xs: number[] = [];
     const ys: number[] = [];
-    for (let s = 0; s < 21; s++) {
-      const cv = -sliceBound + (2 * sliceBound * s) / 20;
-      const pt = { ...bestCoded, [f.id]: cv };
-      xs.push(codedToNatural(cv, f));
-      ys.push(roundTo(predictCoded(pt), 3));
+    if (isMixture) {
+      let otherSum = 0;
+      for (let j = 0; j < k; j++) {
+        if (j !== fIdx) otherSum += Math.max(0, bestVec[j]);
+      }
+      for (let s = 0; s < 21; s++) {
+        const cv = s / 20;
+        const rem = 1 - cv;
+        const pt: Record<string, number> = { [f.id]: cv };
+        for (let j = 0; j < k; j++) {
+          if (j === fIdx) continue;
+          pt[factors[j].id] =
+            otherSum > 1e-9 ? rem * (Math.max(0, bestVec[j]) / otherSum) : rem / (k - 1);
+        }
+        xs.push(codedToNaturalForDesign(cv, f, true));
+        ys.push(roundTo(predictCoded(pt), 3));
+      }
+    } else {
+      let sliceBound = region.boxBound;
+      if (region.kind === 'spherical' || region.kind === 'box_behnken') {
+        let otherSq = 0;
+        for (let j = 0; j < k; j++) {
+          if (j !== fIdx) otherSq += bestVec[j] * bestVec[j];
+        }
+        const radialLimit = Math.sqrt(Math.max(0, region.radius * region.radius - otherSq));
+        sliceBound = Math.min(region.boxBound, radialLimit);
+      }
+      for (let s = 0; s < 21; s++) {
+        const cv = -sliceBound + (2 * sliceBound * s) / 20;
+        const pt = { ...bestCoded, [f.id]: cv };
+        xs.push(codedToNaturalForDesign(cv, f, false));
+        ys.push(roundTo(predictCoded(pt), 3));
+      }
     }
     return {
       factor_id: f.id,
@@ -1267,7 +1463,9 @@ export function analyzeRsmModel(req: RSMAnalyzeRequest): RSMAnalyzeResponse {
     };
   });
 
-  const aliasingNote = detectAliasingNote(validRuns, factors, req.model_order, modelOrder);
+  const aliasingNote = isMixture
+    ? undefined
+    : detectAliasingNote(validRuns, factors, req.model_order, modelOrder);
 
   return {
     response_name: responseName,
@@ -1551,11 +1749,23 @@ export function analyzeMultiResponseRsm(
     const validRuns = mappedRuns.filter(
       (r) => r.response !== null && r.response !== undefined && Number.isFinite(Number(r.response))
     );
-    const termDefs = buildModelTerms(factors, rsm.model_order);
+    const runIsMixture = isSimplexMixtureDesign(validRuns, factors);
+    const termDefs = runIsMixture
+      ? buildScheffeModelTerms(factors, rsm.model_order)
+      : buildModelTerms(factors, rsm.model_order);
     const codedVecs = validRuns.map((r) => factors.map((f) => r.coded[f.id] ?? 0));
-    const Xmat = codedVecs.map((xv) => termDefs.slice(1).map((td) => td.evalVec(xv)));
     const yVec = validRuns.map((r) => Number(r.response));
-    const ols = solveOlsQR(Xmat, yVec, 1e-6);
+    const ols = runIsMixture
+      ? solveOlsNoInterceptQR(
+          codedVecs.map((xv) => termDefs.map((td) => td.evalVec(xv))),
+          yVec,
+          1e-6
+        )
+      : solveOlsQR(
+          codedVecs.map((xv) => termDefs.slice(1).map((td) => td.evalVec(xv))),
+          yVec,
+          1e-6
+        );
     const dfErr = Math.max(1, validRuns.length - termDefs.length);
     const sse = ols.residuals.reduce((acc, e) => acc + e * e, 0);
     const msErr = sse / dfErr;
@@ -1568,13 +1778,17 @@ export function analyzeMultiResponseRsm(
       ols,
       msErr,
       tCrit,
-      predictVec: (x: number[]) => ols.predict(termDefs.slice(1).map((td) => td.evalVec(x))),
+      predictVec: (x: number[]) =>
+        ols.predict((runIsMixture ? termDefs : termDefs.slice(1)).map((td) => td.evalVec(x))),
       varianceFactorVec: (x: number[]) =>
-        ols.predictVarianceFactor(termDefs.slice(1).map((td) => td.evalVec(x))),
+        ols.predictVarianceFactor(
+          (runIsMixture ? termDefs : termDefs.slice(1)).map((td) => td.evalVec(x))
+        ),
     });
   }
 
   const region = inferExperimentalRegion(req.runs, factors);
+  const isMixture = region.kind === 'simplex';
   const weights = fittedModels.map((m) => Math.max(1e-6, m.spec.weight ?? 1.0));
 
   const evalComposite = (x: number[]): { D: number; dVals: number[]; preds: number[]; violation: number } => {
@@ -1597,7 +1811,7 @@ export function analyzeMultiResponseRsm(
     seeds.push({ x, D: res.D, violation: res.violation });
   };
 
-  pushSeed(new Array<number>(k).fill(0));
+  pushSeed(isMixture ? new Array<number>(k).fill(1 / k) : new Array<number>(k).fill(0));
   for (const m of fittedModels) {
     pushSeed(factors.map((f) => m.rsm.optimization.optimal_coded[f.id] ?? 0));
   }
@@ -1605,17 +1819,45 @@ export function analyzeMultiResponseRsm(
   const gridSteps = k <= 2 ? 19 : k === 3 ? 11 : 7;
   const bound = region.boxBound;
   const cur = new Array<number>(k).fill(0);
-  const walk = (dim: number) => {
-    if (dim === k) {
-      pushSeed(cur);
-      return;
+  if (isMixture) {
+    for (let i = 0; i < k; i++) {
+      const v = new Array<number>(k).fill(0);
+      v[i] = 1;
+      pushSeed(v);
+      for (let j = i + 1; j < k; j++) {
+        const edge = new Array<number>(k).fill(0);
+        edge[i] = 0.5;
+        edge[j] = 0.5;
+        pushSeed(edge);
+      }
     }
-    for (let s = 0; s < gridSteps; s++) {
-      cur[dim] = -bound + (2 * bound * s) / (gridSteps - 1);
-      walk(dim + 1);
-    }
-  };
-  walk(0);
+    const mixSteps = k <= 3 ? 10 : 6;
+    const walkMix = (dim: number, remaining: number) => {
+      if (dim === k - 1) {
+        cur[dim] = remaining;
+        pushSeed(cur);
+        return;
+      }
+      for (let s = 0; s <= mixSteps; s++) {
+        const val = (remaining * s) / mixSteps;
+        cur[dim] = val;
+        walkMix(dim + 1, remaining - val);
+      }
+    };
+    walkMix(0, 1);
+  } else {
+    const walk = (dim: number) => {
+      if (dim === k) {
+        pushSeed(cur);
+        return;
+      }
+      for (let s = 0; s < gridSteps; s++) {
+        cur[dim] = -bound + (2 * bound * s) / (gridSteps - 1);
+        walk(dim + 1);
+      }
+    };
+    walk(0);
+  }
 
   // Rank seeds: feasible points by highest D first, otherwise by lowest constraint violation
   const compareScore = (a: { D: number; violation: number }, b: { D: number; violation: number }) => {
@@ -1674,7 +1916,7 @@ export function analyzeMultiResponseRsm(
   const optNatural: Record<string, number> = {};
   for (let j = 0; j < k; j++) {
     optCoded[factors[j].id] = roundTo(bestX[j], 3);
-    optNatural[factors[j].id] = codedToNatural(bestX[j], factors[j]);
+    optNatural[factors[j].id] = codedToNaturalForDesign(bestX[j], factors[j], isMixture);
   }
 
   let feasibilityMessage: string | null = null;
@@ -1753,26 +1995,50 @@ export function analyzeMultiResponseRsm(
   for (const m of fittedModels) responseGrids[m.spec.id] = [];
 
   for (let ix = 0; ix < gridN; ix++) {
-    const cx = -bound + (2 * bound * ix) / (gridN - 1);
-    surfX.push(codedToNatural(cx, xFactor));
+    const cx = isMixture ? ix / (gridN - 1) : -bound + (2 * bound * ix) / (gridN - 1);
+    surfX.push(codedToNaturalForDesign(cx, xFactor, isMixture));
   }
+
+  const otherIndices = factors
+    .map((_, idx) => idx)
+    .filter((idx) => idx !== xIdx && idx !== yIdx);
+  const otherHoldSum = otherIndices.reduce((acc, idx) => acc + Math.max(0, holdVec[idx]), 0);
 
   let feasibleCells = 0;
   let inRegionCells = 0;
   for (let iy = 0; iy < gridN; iy++) {
-    const cy = -bound + (2 * bound * iy) / (gridN - 1);
-    surfY.push(codedToNatural(cy, yFactor));
+    const cy = isMixture ? iy / (gridN - 1) : -bound + (2 * bound * iy) / (gridN - 1);
+    surfY.push(codedToNaturalForDesign(cy, yFactor, isMixture));
     const dRow: number[] = [];
     const fRow: boolean[] = [];
     const respRows: Record<string, number[]> = {};
     for (const m of fittedModels) respRows[m.spec.id] = [];
 
     for (let ix = 0; ix < gridN; ix++) {
-      const cx = -bound + (2 * bound * ix) / (gridN - 1);
+      const cx = isMixture ? ix / (gridN - 1) : -bound + (2 * bound * ix) / (gridN - 1);
       const pt = holdVec.slice();
       pt[xIdx] = cx;
       pt[yIdx] = cy;
-      const inRegion = isInsideRegion(pt, region);
+
+      let inRegion: boolean;
+      if (isMixture) {
+        const rem = 1 - cx - cy;
+        if (rem < -1e-6) {
+          inRegion = false;
+        } else {
+          const remClamped = Math.max(0, rem);
+          for (const oIdx of otherIndices) {
+            pt[oIdx] =
+              otherHoldSum > 1e-9
+                ? remClamped * (Math.max(0, holdVec[oIdx]) / otherHoldSum)
+                : remClamped / otherIndices.length;
+          }
+          inRegion = true;
+        }
+      } else {
+        inRegion = isInsideRegion(pt, region);
+      }
+
       if (!inRegion) {
         dRow.push(0);
         fRow.push(false);

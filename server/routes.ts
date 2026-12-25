@@ -501,10 +501,10 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
     }
   });
 
-  // --- Sprint 2: Persistent Local Model Registry & Out-of-Sample Scoring ---
-  router.get('/fdd/models', async (_req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  // --- Sprint 2: Persistent Local Model Registry & Out-of-Sample Scoring (Session-Isolated) ---
+  router.get('/fdd/models', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
-      const models = await modelRegistry.listModels();
+      const models = await modelRegistry.listModels(req.sessionId);
       res.json({ models, storage_backend: modelRegistry.backendName });
     } catch (err) {
       next(err);
@@ -540,10 +540,41 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
           sourceDatasetId: pcaEntry.datasetId,
           sourceFilename,
         });
+      } else if (raw && typeof raw.pls_model_id === 'string' && raw.pls_model_id.trim().length > 0 && !raw.pLoadings) {
+        const plsEntry = store.getPlsModel(raw.pls_model_id.trim(), req.sessionId);
+        let sourceFilename: string | null = null;
+        try {
+          sourceFilename = store.getDataset(plsEntry.datasetId, req.sessionId).filename;
+        } catch {
+          sourceFilename = null;
+        }
+        payload = parseOrThrow(saveModelPayloadSchema, {
+          id: typeof raw.id === 'string' ? raw.id : undefined,
+          name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : `PLS Soft Sensor (${plsEntry.targetColumn})`,
+          description: typeof raw.description === 'string' ? raw.description : '',
+          modelType: 'pls',
+          featureCols: plsEntry.featureColumns,
+          targetCol: plsEntry.targetColumn,
+          nComponents: plsEntry.nComponents,
+          xMean: plsEntry.xMean,
+          xStd: plsEntry.xStd,
+          yMean: plsEntry.yMean,
+          yStd: plsEntry.yStd,
+          beta: plsEntry.beta,
+          wStar: plsEntry.wStar,
+          pLoadings: plsEntry.pLoadings,
+          scoreVar: plsEntry.scoreVar,
+          s0: plsEntry.s0,
+          t2Limit: plsEntry.t2Limit,
+          speLimit: plsEntry.speLimit,
+          dmodxLimit: plsEntry.dmodxLimit,
+          sourceDatasetId: plsEntry.datasetId,
+          sourceFilename,
+        });
       } else {
         payload = parseOrThrow(saveModelPayloadSchema, req.body);
       }
-      const saved = await modelRegistry.saveModel(payload);
+      const saved = await modelRegistry.saveModel(payload, req.sessionId);
       res.json({ model: saved, storage_backend: modelRegistry.backendName });
     } catch (err) {
       next(err);
@@ -553,7 +584,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
   router.delete('/fdd/models/:modelId', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       const modelId = String(req.params.modelId);
-      await modelRegistry.deleteModel(modelId);
+      await modelRegistry.deleteModel(modelId, req.sessionId);
       res.json({ deleted: true, id: modelId });
     } catch (err) {
       next(err);
@@ -565,7 +596,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
       const modelId = String(req.params.modelId);
       const body = parseOrThrow(scoreModelRequestSchema, req.body);
       const ds = store.getDataset(body.dataset_id, req.sessionId);
-      const model = await modelRegistry.getModel(modelId);
+      const model = await modelRegistry.getModel(modelId, req.sessionId);
       const result =
         model.modelType === 'pca'
           ? scorePcaModel(model, ds.table, ds.datasetId)

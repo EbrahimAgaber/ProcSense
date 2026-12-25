@@ -259,6 +259,8 @@ async function createMainWindow(): Promise<void> {
 async function bootstrap(): Promise<void> {
   activeDataDir = path.join(app.getPath('userData'), 'procsense_data');
   fs.mkdirSync(activeDataDir, { recursive: true });
+  process.env.DATA_DIR = activeDataDir;
+  process.env.PROCSENSE_SINGLE_TENANT = '1';
 
   const startApiServer = await loadStartApiServer();
   const isDevUrl = Boolean(process.env.PROCSENSE_DEV_URL?.trim());

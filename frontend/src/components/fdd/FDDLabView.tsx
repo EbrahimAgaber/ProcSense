@@ -35,39 +35,6 @@ function formatRate(val: number | null | undefined, decimals = 2): string {
   return `${(val * 100).toFixed(decimals)}%`;
 }
 
-/**
- * Builds an orthonormal basis of size A x p starting from unit vector v0 (Gram-Schmidt)
- * so persisted PLS soft-sensor payloads carry valid projection matrices alongside exact beta.
- */
-function buildOrthonormalBasis(v0: number[], aCount: number): number[][] {
-  const p = v0.length;
-  const basis: number[][] = [];
-  const normalize = (vec: number[]): number[] | null => {
-    const norm = Math.sqrt(vec.reduce((acc, v) => acc + v * v, 0));
-    if (norm < 1e-12) return null;
-    return vec.map((v) => v / norm);
-  };
-  const projectOut = (vec: number[]): number[] => {
-    const out = vec.slice();
-    for (const b of basis) {
-      let dot = 0;
-      for (let j = 0; j < p; j++) dot += out[j] * b[j];
-      for (let j = 0; j < p; j++) out[j] -= dot * b[j];
-    }
-    return out;
-  };
-
-  const first = normalize(v0);
-  if (first) basis.push(first);
-  for (let j = 0; j < p && basis.length < aCount; j++) {
-    const e = new Array<number>(p).fill(0);
-    e[j] = 1;
-    const ortho = normalize(projectOut(e));
-    if (ortho) basis.push(ortho);
-  }
-  return basis;
-}
-
 function getTopAlarmedRbcSensor(score: ScoreSavedModelResponse): string | null {
   const sensors = score.top_rbc_sensors;
   if (!sensors || sensors.length === 0) return null;
@@ -451,59 +418,21 @@ export const FDDLabView: React.FC = () => {
 
   const handleSaveCurrentPlsModel = async () => {
     if (!plsResult || !dataset) return;
+    if (!plsResult.model_id) {
+      setError('Re-run PLS calibration before saving so exact NIPALS loadings and DModX limits are persisted.');
+      return;
+    }
     setModelActionBusy(true);
     setError(null);
     setModelStatusMsg(null);
     try {
-      const plsDiag = plsResult as PLSResultWithDiagnostics;
-      const cols = plsResult.predictor_columns;
-      const colSummaryMap = new Map(dataset.columns.map((c) => [c.name, c]));
-      const vipMap = new Map(plsResult.vip_scores.map((v) => [v.feature, v]));
-
-      const xMean = cols.map((c) => colSummaryMap.get(c)?.mean ?? 0);
-      const xStd = cols.map((c) => {
-        const s = colSummaryMap.get(c)?.std ?? 1;
-        return Math.abs(s) > 1e-9 ? s : 1.0;
-      });
-      const yStdRaw = colSummaryMap.get(plsResult.target_column)?.std ?? 1;
-      const yStd = Math.abs(yStdRaw) > 1e-9 ? yStdRaw : 1.0;
-
-      // Exact algebraic equivalence: yHat = intercept_natural + sum_j coef_natural[j] * x_j
-      let yMean = plsResult.intercept_natural;
-      const beta = cols.map((c, j) => {
-        const coefNat = vipMap.get(c)?.coef_natural ?? 0;
-        yMean += coefNat * xMean[j];
-        return (coefNat * xStd[j]) / yStd;
-      });
-
-      const aCount = Math.max(1, Math.min(plsResult.n_components, cols.length));
-      const pLoadings = buildOrthonormalBasis(beta, aCount);
-      // Transpose A x p -> p x A for wStar
-      const wStar: number[][] = Array.from({ length: cols.length }, (_, j) =>
-        Array.from({ length: aCount }, (__, c) => pLoadings[c][j])
-      );
-
+      const aCount = Math.max(1, Math.min(plsResult.n_components, plsResult.predictor_columns.length));
       const payload: SaveModelPayload = {
+        pls_model_id: plsResult.model_id,
         name:
           saveModelName.trim() ||
           `PLS Soft Sensor (${plsResult.target_column}, ${aCount} LVs)`,
         description: `Calibrated on ${dataset.filename} (Q²=${(plsResult.q2_val * 100).toFixed(1)}%, RMSEP=${plsResult.rmsep.toFixed(4)})`,
-        modelType: 'pls',
-        featureCols: cols,
-        targetCol: plsResult.target_column,
-        nComponents: aCount,
-        xMean,
-        xStd,
-        yMean,
-        yStd,
-        beta,
-        wStar,
-        pLoadings,
-        t2Limit: Math.max(plsResult.t2_limit, 1e-6),
-        speLimit: Math.max(plsDiag.spe_limit ?? 2.5, 0),
-        dmodxLimit: Math.max(plsDiag.dmodx_limit ?? 2.0, 1e-6),
-        sourceDatasetId: dataset.dataset_id,
-        sourceFilename: dataset.filename,
       };
       const res = await api.saveModel(payload);
       setModelStatusMsg(`Saved PLS Soft Sensor "${res.model.name}" (${res.model.sha256.slice(0, 10)}) to local disk.`);

@@ -359,6 +359,83 @@ test('HTTP API /api/fdd/models CRUD and out-of-sample scoring endpoints work end
       body: JSON.stringify({ dataset_id: sample.dataset_id }),
     });
     assert.equal(scoreAfterDel.status, 404);
+
+    // 8. Fit real NIPALS PLS soft sensor, persist via pls_model_id, and verify exact scoring parity + session isolation
+    const plsFitRes = await fetch(`${baseUrl}/api/fdd/pls`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        dataset_id: sample.dataset_id,
+        predictor_columns: ['TT-101', 'TT-102', 'LT-101', 'FT-101', 'FT-102', 'PT-101'],
+        target_column: 'AT-101',
+        n_components: 3,
+        label_column: 'fault_label',
+        normal_label: 'Normal',
+      }),
+    });
+    assert.equal(plsFitRes.status, 200);
+    const plsFit = (await plsFitRes.json()) as {
+      model_id?: string;
+      predicted: number[];
+      dmodx_values?: number[];
+      dmodx_limit?: number;
+    };
+    assert.ok(plsFit.model_id, 'PLS fit must return an in-session model_id');
+
+    const saveNipalsRes = await fetch(`${baseUrl}/api/fdd/models`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        pls_model_id: plsFit.model_id,
+        name: 'Exact NIPALS AT-101 Soft Sensor',
+      }),
+    });
+    assert.equal(saveNipalsRes.status, 200);
+    const savedNipals = (await saveNipalsRes.json()) as {
+      model: { id: string; modelType: string };
+    };
+    assert.equal(savedNipals.model.modelType, 'pls');
+
+    const scoreNipalsRes = await fetch(`${baseUrl}/api/fdd/models/${savedNipals.model.id}/score`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ dataset_id: sample.dataset_id }),
+    });
+    assert.equal(scoreNipalsRes.status, 200);
+    const scoreNipals = (await scoreNipalsRes.json()) as {
+      y_pred: number[];
+      dmodx_values: number[];
+      dmodx_limit: number;
+    };
+    assert.equal(scoreNipals.y_pred.length, plsFit.predicted.length);
+    const fitDmodx = plsFit.dmodx_values ?? [];
+    assert.equal(fitDmodx.length, plsFit.predicted.length);
+    let maxPredDiff = 0;
+    let maxDmodxDiff = 0;
+    for (let i = 0; i < plsFit.predicted.length; i++) {
+      maxPredDiff = Math.max(maxPredDiff, Math.abs(scoreNipals.y_pred[i] - plsFit.predicted[i]));
+      maxDmodxDiff = Math.max(maxDmodxDiff, Math.abs(scoreNipals.dmodx_values[i] - fitDmodx[i]));
+    }
+    assert.ok(maxPredDiff < 1e-3, `Saved PLS predictions must match NIPALS fit (maxDiff=${maxPredDiff})`);
+    assert.ok(maxDmodxDiff < 1e-2, `Saved PLS DModX must match NIPALS fit (maxDiff=${maxDmodxDiff})`);
+
+    // Cross-session isolation: second session must NOT see or score session 1's models
+    const sess2Res = await fetch(`${baseUrl}/api/session`, { method: 'POST' });
+    const { token: token2 } = (await sess2Res.json()) as { token: string };
+    const headers2 = {
+      Authorization: `Bearer ${token2}`,
+      'Content-Type': 'application/json',
+    };
+    const list2Res = await fetch(`${baseUrl}/api/fdd/models`, { headers: headers2 });
+    assert.equal(list2Res.status, 200);
+    const list2 = (await list2Res.json()) as { models: unknown[] };
+    assert.equal(list2.models.length, 0, 'Session 2 must not see Session 1 saved models');
+
+    const del2Res = await fetch(`${baseUrl}/api/fdd/models/${savedNipals.model.id}`, {
+      method: 'DELETE',
+      headers: headers2,
+    });
+    assert.equal(del2Res.status, 404, 'Session 2 must not be able to delete Session 1 models');
   } finally {
     await new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve())));
     fs.rmSync(tmpDir, { recursive: true, force: true });

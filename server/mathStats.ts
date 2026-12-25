@@ -921,6 +921,176 @@ export function solveOlsQR(
 }
 
 /**
+ * Numerically stable Householder QR OLS WITHOUT an intercept column
+ * (used for Scheffé canonical mixture models where sum_i x_i = 1 spans the constant).
+ */
+export function solveOlsNoInterceptQR(
+  X: number[][],
+  y: number[],
+  rankTol = 1e-9
+): OlsQrResult {
+  const n = y.length;
+  const p = X[0]?.length ?? 0;
+  if (p < 1) {
+    throw new ValidationError('No-intercept OLS requires at least 1 model term.');
+  }
+  if (n <= p) {
+    throw new ValidationError(`Not enough observations (${n}) for ${p} model terms.`);
+  }
+
+  // Column-norm scaling for conditioning
+  const scales = new Float64Array(p);
+  const XsCols: Float64Array[] = Array.from({ length: p }, () => new Float64Array(n));
+  for (let j = 0; j < p; j++) {
+    let ss = 0;
+    for (let i = 0; i < n; i++) {
+      const v = X[i][j];
+      ss += v * v;
+    }
+    const norm = Math.sqrt(ss);
+    if (!Number.isFinite(norm) || norm <= 1e-15) {
+      throw new ValidationError('Design matrix contains a zero-norm column.');
+    }
+    scales[j] = norm;
+    const col = XsCols[j];
+    for (let i = 0; i < n; i++) col[i] = X[i][j] / norm;
+  }
+
+  const workCols: Float64Array[] = XsCols.map((c) => c.slice());
+  const qty = new Float64Array(n);
+  for (let i = 0; i < n; i++) qty[i] = y[i];
+
+  for (let j = 0; j < p; j++) {
+    const col = workCols[j];
+    let normSq = 0;
+    for (let i = j; i < n; i++) normSq += col[i] * col[i];
+    const norm = Math.sqrt(normSq);
+    if (!Number.isFinite(norm) || norm === 0) {
+      throw new ValidationError('Design matrix is linearly dependent (rank-deficient).');
+    }
+    const sign = col[j] >= 0 ? 1 : -1;
+    const u0 = col[j] + sign * norm;
+    const v = new Float64Array(n - j);
+    v[0] = u0;
+    let vNormSq = u0 * u0;
+    for (let i = j + 1; i < n; i++) {
+      v[i - j] = col[i];
+      vNormSq += col[i] * col[i];
+    }
+    const betaH = 2 / vNormSq;
+    col[j] = -sign * norm;
+    for (let i = j + 1; i < n; i++) col[i] = 0;
+
+    for (let c = j + 1; c < p; c++) {
+      const target = workCols[c];
+      let dot = 0;
+      for (let i = j; i < n; i++) dot += v[i - j] * target[i];
+      const factor = betaH * dot;
+      for (let i = j; i < n; i++) target[i] -= factor * v[i - j];
+    }
+
+    let dotY = 0;
+    for (let i = j; i < n; i++) dotY += v[i - j] * qty[i];
+    const factorY = betaH * dotY;
+    for (let i = j; i < n; i++) qty[i] -= factorY * v[i - j];
+  }
+
+  const R: number[][] = Array.from({ length: p }, (_, r) =>
+    Array.from({ length: p }, (__, c) => (c >= r ? workCols[c][r] : 0))
+  );
+
+  let maxDiag = 0;
+  let minDiag = Infinity;
+  for (let j = 0; j < p; j++) {
+    const d = Math.abs(R[j][j]);
+    if (d > maxDiag) maxDiag = d;
+    if (d < minDiag) minDiag = d;
+  }
+  if (!Number.isFinite(minDiag) || maxDiag <= 0 || minDiag <= rankTol * maxDiag) {
+    throw new ValidationError('No-intercept design matrix is collinear or rank-deficient.');
+  }
+  const conditionNumber = maxDiag / minDiag;
+
+  const gamma = new Float64Array(p);
+  for (let i = p - 1; i >= 0; i--) {
+    let sum = qty[i];
+    for (let c = i + 1; c < p; c++) sum -= R[i][c] * gamma[c];
+    gamma[i] = sum / R[i][i];
+  }
+
+  const RInv: number[][] = Array.from({ length: p }, () => new Array<number>(p).fill(0));
+  for (let col = 0; col < p; col++) {
+    for (let row = col; row >= 0; row--) {
+      let sum = row === col ? 1 : 0;
+      for (let m = row + 1; m <= col; m++) sum -= R[row][m] * RInv[m][col];
+      RInv[row][col] = sum / R[row][row];
+    }
+  }
+
+  const beta = new Array<number>(p);
+  for (let j = 0; j < p; j++) beta[j] = gamma[j] / scales[j];
+
+  const XtXInv: number[][] = Array.from({ length: p }, () => new Array<number>(p).fill(0));
+  for (let a = 0; a < p; a++) {
+    for (let b = a; b < p; b++) {
+      let dot = 0;
+      const start = Math.max(a, b);
+      for (let m = start; m < p; m++) dot += RInv[a][m] * RInv[b][m];
+      const val = dot / (scales[a] * scales[b]);
+      XtXInv[a][b] = val;
+      XtXInv[b][a] = val;
+    }
+  }
+
+  const fitted = new Array<number>(n);
+  const residuals = new Array<number>(n);
+  const hatDiag = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    let yhat = 0;
+    for (let j = 0; j < p; j++) yhat += XsCols[j][i] * gamma[j];
+    fitted[i] = yhat;
+    residuals[i] = y[i] - yhat;
+
+    let hQuad = 0;
+    for (let m = 0; m < p; m++) {
+      let s = 0;
+      for (let j = 0; j <= m; j++) s += RInv[j][m] * XsCols[j][i];
+      hQuad += s * s;
+    }
+    hatDiag[i] = hQuad;
+  }
+
+  const predict = (x: number[]): number => {
+    let yhat = 0;
+    for (let j = 0; j < p; j++) yhat += x[j] * beta[j];
+    return yhat;
+  };
+
+  const predictVarianceFactor = (x: number[]): number => {
+    const xs = new Float64Array(p);
+    for (let j = 0; j < p; j++) xs[j] = x[j] / scales[j];
+    let q = 0;
+    for (let m = 0; m < p; m++) {
+      let s = 0;
+      for (let j = 0; j <= m; j++) s += RInv[j][m] * xs[j];
+      q += s * s;
+    }
+    return q;
+  };
+
+  return {
+    beta,
+    XtXInv,
+    fitted,
+    residuals,
+    hatDiag,
+    conditionNumber,
+    predict,
+    predictVarianceFactor,
+  };
+}
+
+/**
  * Exact unbiased standard deviation correction constant c4(n) = sqrt(2/(n-1)) * Gamma(n/2) / Gamma((n-1)/2)
  * for Xbar-S control charts (n >= 2).
  */

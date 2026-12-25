@@ -103,3 +103,56 @@ test('Phase 2 DOE: Simplex-Centroid Mixture Design sums to 1.0 on every blend & 
   assert.ok(catDesign.runs.every((r) => r.block === 1 || r.block === 2));
   assert.ok(catDesign.runs.every((r) => r.categorical?.B === 'Vendor_X' || r.categorical?.B === 'Vendor_Y'));
 });
+
+test('Phase 2 DOE: Simplex Mixture RSM fits Scheffé canonical model without intercept and optimizes strictly on the simplex', () => {
+  const mixFactors: DOEFactorSpec[] = [
+    { id: 'A', name: 'Solvent A', units: 'frac', low: 0, high: 1 },
+    { id: 'B', name: 'Solvent B', units: 'frac', low: 0, high: 1 },
+    { id: 'C', name: 'Solvent C', units: 'frac', low: 0, high: 1 },
+  ];
+  const mix = generateDoeDesign({
+    design_type: 'mixture_simplex',
+    factors: mixFactors,
+    center_points: 3,
+    randomize: false,
+  });
+
+  // True quadratic Scheffé polynomial with strong A*B synergy:
+  // y = 60*A + 70*B + 65*C + 80*A*B + 10*A*C + 10*B*C
+  // Analytical maximum on simplex: C = 0, A = 7/16 = 0.4375, B = 9/16 = 0.5625 -> y* = 85.3125
+  const populated = mix.runs.map((r) => {
+    const a = r.coded.A;
+    const b = r.coded.B;
+    const c = r.coded.C;
+    return {
+      ...r,
+      response: 60 * a + 70 * b + 65 * c + 80 * a * b + 10 * a * c + 10 * b * c,
+    };
+  });
+
+  const fit = analyzeRsmModel({
+    factors: mixFactors,
+    runs: populated,
+    model_order: 'quadratic',
+    goal: 'maximize',
+  });
+
+  assert.equal(fit.terms.find((t) => t.kind === 'intercept'), undefined, 'Scheffé model must omit intercept');
+  assert.ok(fit.r_squared > 0.9999, `Expected R² > 0.9999, got ${fit.r_squared}`);
+  const coefA = fit.terms.find((t) => t.term === 'A')?.coef ?? 0;
+  const coefB = fit.terms.find((t) => t.term === 'B')?.coef ?? 0;
+  const coefC = fit.terms.find((t) => t.term === 'C')?.coef ?? 0;
+  const coefAB = fit.terms.find((t) => t.term === 'A·B')?.coef ?? 0;
+  assert.ok(Math.abs(coefA - 60) < 0.1, `Expected b_A ≈ 60, got ${coefA}`);
+  assert.ok(Math.abs(coefB - 70) < 0.1, `Expected b_B ≈ 70, got ${coefB}`);
+  assert.ok(Math.abs(coefC - 65) < 0.1, `Expected b_C ≈ 65, got ${coefC}`);
+  assert.ok(Math.abs(coefAB - 80) < 0.2, `Expected b_AB ≈ 80, got ${coefAB}`);
+
+  const opt = fit.optimization.optimal_coded;
+  const optSum = opt.A + opt.B + opt.C;
+  assert.ok(opt.A >= -1e-3 && opt.B >= -1e-3 && opt.C >= -1e-3, 'Mixture optimum must be non-negative');
+  assert.ok(Math.abs(optSum - 1.0) < 0.005, `Mixture optimum must sum to 1.0, got ${optSum}`);
+  assert.ok(Math.abs(opt.A - 0.4375) < 0.02, `Expected optimal A ≈ 0.4375, got ${opt.A}`);
+  assert.ok(Math.abs(opt.B - 0.5625) < 0.02, `Expected optimal B ≈ 0.5625, got ${opt.B}`);
+  assert.ok(Math.abs(fit.optimization.predicted_response - 85.3125) < 0.2);
+});

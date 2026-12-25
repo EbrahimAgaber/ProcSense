@@ -364,6 +364,7 @@ const EDGE_STREAM_STYLES: Record<
 const INITIAL_DEFAULT_SHEET = buildDefaultSingleCstrSheet();
 
 let nextPidCommandId = 1;
+let lastStreamEdit = { edgeId: '', ts: 0 };
 
 export const useWorkbenchStore = create<WorkbenchState>()(
   persist(
@@ -731,8 +732,12 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           );
           const nextEdges =
             targetSheetId === state.activeSheetId ? state.edges.map(mapEdge) : state.edges;
+          const now = Date.now();
+          const shouldSnapshot =
+            lastStreamEdit.edgeId !== edgeId || now - lastStreamEdit.ts > 1500;
+          lastStreamEdit = { edgeId, ts: now };
           return {
-            ...withHistory(state),
+            ...(shouldSnapshot ? withHistory(state) : {}),
             sheets: nextSheets,
             edges: nextEdges,
           };
@@ -777,11 +782,29 @@ export const useWorkbenchStore = create<WorkbenchState>()(
 
       onNodesChange: (changes) =>
         set((state) => {
-          const hasRemoval = changes.some((c) => c.type === 'remove');
+          const removedIds = new Set(
+            changes
+              .filter((c): c is Extract<NodeChange<PIDNode>, { type: 'remove' }> => c.type === 'remove')
+              .map((c) => c.id)
+          );
+          const hasRemoval = removedIds.size > 0;
           const nextNodes = applyNodeChanges(changes, state.nodes);
+          let nextRegistry = state.tagRegistry;
+          if (hasRemoval) {
+            nextRegistry = { ...state.tagRegistry };
+            for (const [k, v] of Object.entries(nextRegistry)) {
+              if (removedIds.has(v.nodeId)) delete nextRegistry[k];
+            }
+          }
+          const nextSelected =
+            state.selectedNodeId && removedIds.has(state.selectedNodeId)
+              ? null
+              : state.selectedNodeId;
           return {
             ...(hasRemoval ? withHistory(state) : {}),
             nodes: nextNodes,
+            tagRegistry: nextRegistry,
+            selectedNodeId: nextSelected,
             sheets: syncActiveSheet(state.sheets, state.activeSheetId, nextNodes, state.edges),
           };
         }),

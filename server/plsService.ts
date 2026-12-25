@@ -9,6 +9,7 @@
  * - Computes latent-space Hotelling's T² and 99% UCL to flag out-of-domain soft-sensor extrapolation
  */
 
+import crypto from 'node:crypto';
 import { ValidationError } from './errors.ts';
 import { chi2Critical, fInv, invertMatrix, quantileSorted, roundTo } from './mathStats.ts';
 import { store } from './store.ts';
@@ -235,6 +236,20 @@ export interface PLSMatrixFitResult {
   dmodxLimit: number;
   extrapolationRateVal: number;
   constantPredictors: string[];
+  calibrationParams: {
+    xMean: number[];
+    xStd: number[];
+    yMean: number;
+    yStd: number;
+    beta: number[];
+    wStar: number[][]; // p x A
+    pLoadings: number[][]; // A x p
+    scoreVar: number[];
+    s0: number;
+    t2LimitRaw: number;
+    speLimitRaw: number;
+    dmodxLimitRaw: number;
+  };
 }
 
 /**
@@ -586,6 +601,17 @@ export function fitPlsMatrix(
     }))
     .sort((a, b) => b.vip - a.vip);
 
+  // Expand active-column projection R (pActive x A) and loadings P (A x pActive) back to full p columns
+  const wStarFull: number[][] = Array.from({ length: p }, () => new Array<number>(A).fill(0));
+  const pLoadingsFull: number[][] = Array.from({ length: A }, () => new Array<number>(p).fill(0));
+  for (let k = 0; k < pActive; k++) {
+    const j = activeCols[k];
+    for (let c = 0; c < A; c++) {
+      wStarFull[j][c] = chosenCore.R[k][c];
+      pLoadingsFull[c][j] = chosenCore.P[c][k];
+    }
+  }
+
   return {
     nComponents: A,
     r2Cal: roundTo(evalRes.r2Cal, 4),
@@ -610,6 +636,20 @@ export function fitPlsMatrix(
     dmodxLimit: roundTo(dmodxLimit, 4),
     extrapolationRateVal: roundTo(extrapolationRateVal, 4),
     constantPredictors,
+    calibrationParams: {
+      xMean,
+      xStd,
+      yMean,
+      yStd,
+      beta: evalRes.betaFullStd,
+      wStar: wStarFull,
+      pLoadings: pLoadingsFull,
+      scoreVar: chosenCore.scoreVar,
+      s0,
+      t2LimitRaw: t2Limit,
+      speLimitRaw: speLimit,
+      dmodxLimitRaw: dmodxLimit,
+    },
   };
 }
 
@@ -702,6 +742,30 @@ export function fitPlsSoftSensor(req: PLSRequest, sessionId?: string): PLSRespon
 
   const fit = fitPlsMatrix(xAll, yAll, trainIdx, valIdx, predictors, req.n_components);
 
+  const modelId = `pls_${crypto.randomBytes(5).toString('hex')}`;
+  store.putPlsModel(
+    {
+      modelId,
+      datasetId: req.dataset_id,
+      featureColumns: predictors,
+      targetColumn: req.target_column,
+      nComponents: fit.nComponents,
+      xMean: fit.calibrationParams.xMean,
+      xStd: fit.calibrationParams.xStd,
+      yMean: fit.calibrationParams.yMean,
+      yStd: fit.calibrationParams.yStd,
+      beta: fit.calibrationParams.beta,
+      wStar: fit.calibrationParams.wStar,
+      pLoadings: fit.calibrationParams.pLoadings,
+      scoreVar: fit.calibrationParams.scoreVar,
+      s0: fit.calibrationParams.s0,
+      t2Limit: fit.calibrationParams.t2LimitRaw,
+      speLimit: fit.calibrationParams.speLimitRaw,
+      dmodxLimit: fit.calibrationParams.dmodxLimitRaw,
+    },
+    sessionId
+  );
+
   if (fit.constantPredictors.length > 0) {
     const msg = `Zero-variance predictor(s) excluded from PLS weights: ${fit.constantPredictors.join(', ')}.`;
     warning = warning ? `${warning} ${msg}` : msg;
@@ -724,6 +788,7 @@ export function fitPlsSoftSensor(req: PLSRequest, sessionId?: string): PLSRespon
     : Array.from({ length: nTotal }, (_, i) => i);
 
   return {
+    model_id: modelId,
     dataset_id: req.dataset_id,
     target_column: req.target_column,
     predictor_columns: predictors,

@@ -326,44 +326,60 @@ function buildSavedRecord(payload: SaveModelPayload, existingCreatedAt?: string)
 
 export interface IModelRegistry {
   readonly backendName: 'filesystem' | 'memory';
-  saveModel(payload: SaveModelPayload): Promise<SavedModelMetadata>;
-  listModels(): Promise<SavedModelMetadata[]>;
-  getModel(modelId: string): Promise<SavedModelRecord>;
-  deleteModel(modelId: string): Promise<void>;
+  saveModel(payload: SaveModelPayload, sessionId?: string): Promise<SavedModelMetadata>;
+  listModels(sessionId?: string): Promise<SavedModelMetadata[]>;
+  getModel(modelId: string, sessionId?: string): Promise<SavedModelRecord>;
+  deleteModel(modelId: string, sessionId?: string): Promise<void>;
 }
+
+const SHARED_SCOPE = '__shared__';
 
 /**
  * In-memory model registry used for unit/integration tests (`:memory:`).
  */
 export class InMemoryModelRegistry implements IModelRegistry {
   readonly backendName = 'memory' as const;
-  private records = new Map<string, SavedModelRecord>();
+  private buckets = new Map<string, Map<string, SavedModelRecord>>();
 
-  async saveModel(payload: SaveModelPayload): Promise<SavedModelMetadata> {
-    const existing = payload.id ? this.records.get(payload.id) : undefined;
+  private getBucket(sessionId?: string, create = false): Map<string, SavedModelRecord> | undefined {
+    const scope = sessionId ? assertValidModelId(sessionId) : SHARED_SCOPE;
+    let bucket = this.buckets.get(scope);
+    if (!bucket && create) {
+      bucket = new Map();
+      this.buckets.set(scope, bucket);
+    }
+    return bucket;
+  }
+
+  async saveModel(payload: SaveModelPayload, sessionId?: string): Promise<SavedModelMetadata> {
+    const bucket = this.getBucket(sessionId, true)!;
+    const existing = payload.id ? bucket.get(payload.id) : undefined;
     const record = buildSavedRecord(payload, existing?.createdAt);
-    this.records.set(record.id, structuredClone(record));
+    bucket.set(record.id, structuredClone(record));
     return toMetadata(record);
   }
 
-  async listModels(): Promise<SavedModelMetadata[]> {
-    return Array.from(this.records.values())
+  async listModels(sessionId?: string): Promise<SavedModelMetadata[]> {
+    const bucket = this.getBucket(sessionId, false);
+    if (!bucket) return [];
+    return Array.from(bucket.values())
       .map(toMetadata)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async getModel(modelId: string): Promise<SavedModelRecord> {
+  async getModel(modelId: string, sessionId?: string): Promise<SavedModelRecord> {
     const id = assertValidModelId(modelId);
-    const rec = this.records.get(id);
+    const rec = this.getBucket(sessionId, false)?.get(id);
     if (!rec) {
       throw new NotFoundError(`Saved model '${id}' not found.`);
     }
     return structuredClone(rec);
   }
 
-  async deleteModel(modelId: string): Promise<void> {
+  async deleteModel(modelId: string, sessionId?: string): Promise<void> {
     const id = assertValidModelId(modelId);
-    if (!this.records.delete(id)) {
+    const bucket = this.getBucket(sessionId, false);
+    if (!bucket || !bucket.delete(id)) {
       throw new NotFoundError(`Saved model '${id}' not found.`);
     }
   }
@@ -371,7 +387,7 @@ export class InMemoryModelRegistry implements IModelRegistry {
 
 /**
  * Durable local-disk JSON model registry with atomic temp-file writes and
- * strict path-traversal confinement under `<dataDir>/models/`.
+ * strict path-traversal confinement under `<dataDir>/models/[<sessionId>/]`.
  */
 export class LocalFileModelRegistry implements IModelRegistry {
   readonly backendName = 'filesystem' as const;
@@ -382,19 +398,30 @@ export class LocalFileModelRegistry implements IModelRegistry {
     fs.mkdirSync(this.modelsDir, { recursive: true });
   }
 
-  private resolveSafePath(modelId: string): string {
+  private resolveScopeDir(sessionId?: string): string {
+    if (!sessionId) return this.modelsDir;
+    const safeSession = assertValidModelId(sessionId);
+    const scopeDir = path.resolve(this.modelsDir, safeSession);
+    if (!scopeDir.startsWith(this.modelsDir + path.sep)) {
+      throw new ValidationError('Invalid model session storage path.');
+    }
+    return scopeDir;
+  }
+
+  private resolveSafePath(modelId: string, sessionId?: string): string {
+    const scopeDir = this.resolveScopeDir(sessionId);
     const safeId = assertValidModelId(modelId);
-    const filePath = path.resolve(this.modelsDir, `${safeId}.model.json`);
-    if (!filePath.startsWith(this.modelsDir + path.sep)) {
+    const filePath = path.resolve(scopeDir, `${safeId}.model.json`);
+    if (!filePath.startsWith(scopeDir + path.sep)) {
       throw new ValidationError('Invalid model storage path.');
     }
     return filePath;
   }
 
-  async saveModel(payload: SaveModelPayload): Promise<SavedModelMetadata> {
+  async saveModel(payload: SaveModelPayload, sessionId?: string): Promise<SavedModelMetadata> {
     let existingCreatedAt: string | undefined;
     if (payload.id) {
-      const existingPath = this.resolveSafePath(payload.id);
+      const existingPath = this.resolveSafePath(payload.id, sessionId);
       if (fs.existsSync(existingPath)) {
         try {
           const prev = JSON.parse(fs.readFileSync(existingPath, 'utf8')) as SavedModelRecord;
@@ -406,8 +433,8 @@ export class LocalFileModelRegistry implements IModelRegistry {
     }
 
     const record = buildSavedRecord(payload, existingCreatedAt);
-    const filePath = this.resolveSafePath(record.id);
-    fs.mkdirSync(this.modelsDir, { recursive: true });
+    const filePath = this.resolveSafePath(record.id, sessionId);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
 
     const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(record), 'utf8');
@@ -415,13 +442,14 @@ export class LocalFileModelRegistry implements IModelRegistry {
     return toMetadata(record);
   }
 
-  async listModels(): Promise<SavedModelMetadata[]> {
-    if (!fs.existsSync(this.modelsDir)) return [];
+  async listModels(sessionId?: string): Promise<SavedModelMetadata[]> {
+    const scopeDir = this.resolveScopeDir(sessionId);
+    if (!fs.existsSync(scopeDir)) return [];
     const items: SavedModelMetadata[] = [];
-    for (const name of fs.readdirSync(this.modelsDir)) {
+    for (const name of fs.readdirSync(scopeDir)) {
       if (!name.endsWith('.model.json')) continue;
-      const fullPath = path.resolve(this.modelsDir, name);
-      if (!fullPath.startsWith(this.modelsDir + path.sep)) continue;
+      const fullPath = path.resolve(scopeDir, name);
+      if (!fullPath.startsWith(scopeDir + path.sep)) continue;
       try {
         const raw = JSON.parse(fs.readFileSync(fullPath, 'utf8')) as SavedModelRecord;
         if (raw?.id && (raw.modelType === 'pca' || raw.modelType === 'pls')) {
@@ -434,8 +462,8 @@ export class LocalFileModelRegistry implements IModelRegistry {
     return items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
-  async getModel(modelId: string): Promise<SavedModelRecord> {
-    const filePath = this.resolveSafePath(modelId);
+  async getModel(modelId: string, sessionId?: string): Promise<SavedModelRecord> {
+    const filePath = this.resolveSafePath(modelId, sessionId);
     if (!fs.existsSync(filePath)) {
       throw new NotFoundError(`Saved model '${modelId}' not found.`);
     }
@@ -451,8 +479,8 @@ export class LocalFileModelRegistry implements IModelRegistry {
     }
   }
 
-  async deleteModel(modelId: string): Promise<void> {
-    const filePath = this.resolveSafePath(modelId);
+  async deleteModel(modelId: string, sessionId?: string): Promise<void> {
+    const filePath = this.resolveSafePath(modelId, sessionId);
     if (!fs.existsSync(filePath)) {
       throw new NotFoundError(`Saved model '${modelId}' not found.`);
     }

@@ -245,6 +245,7 @@ export interface PLSVipItem {
 }
 
 export interface PLSResult {
+  model_id?: string;
   dataset_id: string;
   target_column: string;
   predictor_columns: string[];

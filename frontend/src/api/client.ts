@@ -83,6 +83,7 @@ export interface SaveModelPayload {
   name: string;
   description?: string;
   pca_model_id?: string;
+  pls_model_id?: string;
   modelType?: 'pca' | 'pls';
   [key: string]: unknown;
 }

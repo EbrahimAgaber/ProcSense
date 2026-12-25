@@ -18,13 +18,12 @@ export {
   type TileSlice,
 };
 
-async function captureFullSheetPng(
-  viewportEl: HTMLElement,
-  sheet: FlowsheetSheet,
-  targetWidthPx: number,
-  targetHeightPx: number
-): Promise<{ dataUrl: string; width: number; height: number }> {
-  const { toPng } = await import('html-to-image');
+function computeSheetContentBounds(sheet: FlowsheetSheet): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+} {
   const nodes = sheet.nodes;
   const bounds =
     nodes.length > 0
@@ -32,12 +31,22 @@ async function captureFullSheetPng(
       : { x: 0, y: 0, width: 900, height: 550 };
 
   const pad = 70;
-  const contentBounds = {
+  return {
     x: bounds.x - pad,
     y: bounds.y - pad,
     width: Math.max(400, bounds.width + pad * 2),
     height: Math.max(300, bounds.height + pad * 2),
   };
+}
+
+async function captureFullSheetPng(
+  viewportEl: HTMLElement,
+  sheet: FlowsheetSheet,
+  targetWidthPx: number,
+  targetHeightPx: number
+): Promise<{ dataUrl: string; width: number; height: number }> {
+  const { toPng } = await import('html-to-image');
+  const contentBounds = computeSheetContentBounds(sheet);
 
   // Cap raster dimensions safely within browser canvas limits (<= 4096 px)
   const maxDim = 3600;
@@ -63,28 +72,27 @@ async function captureFullSheetPng(
   return { dataUrl, width: captureW, height: captureH };
 }
 
-async function sliceImageDataUrl(
-  dataUrl: string,
+/**
+ * Render a single poster tile directly from the vector DOM at full per-tile DPI
+ * using a shared uniform poster transform so adjacent tiles align at identical scale.
+ */
+async function capturePosterTilePng(
+  viewportEl: HTMLElement,
+  posterViewport: { x: number; y: number; zoom: number },
   slice: TileSlice
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => {
-      const canvas = document.createElement('canvas');
-      canvas.width = slice.srcW;
-      canvas.height = slice.srcH;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        reject(new Error('Canvas 2D context unavailable for PDF tiling.'));
-        return;
-      }
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, slice.srcW, slice.srcH);
-      ctx.drawImage(img, slice.srcX, slice.srcY, slice.srcW, slice.srcH, 0, 0, slice.srcW, slice.srcH);
-      resolve(canvas.toDataURL('image/png'));
-    };
-    img.onerror = () => reject(new Error('Failed to decode captured flowsheet image for tiling.'));
-    img.src = dataUrl;
+  const { toPng } = await import('html-to-image');
+  return toPng(viewportEl, {
+    backgroundColor: '#ffffff',
+    width: slice.srcW,
+    height: slice.srcH,
+    pixelRatio: 1,
+    style: {
+      width: `${slice.srcW}px`,
+      height: `${slice.srcH}px`,
+      transform: `translate(${posterViewport.x - slice.srcX}px, ${posterViewport.y - slice.srcY}px) scale(${posterViewport.zoom})`,
+      transformOrigin: '0 0',
+    },
   });
 }
 
@@ -524,14 +532,31 @@ export async function exportPlantFlowsheetPdf(params: ExportPlantPdfParams): Pro
     if (!vpEl) throw new Error('Flowsheet canvas viewport is not mounted.');
 
     if (options.mode === 'tiled-poster') {
-      const totalPxW = Math.round(pageSize.widthMm * options.tileCols * pxPerMm);
-      const totalPxH = Math.round(pageSize.heightMm * options.tileRows * pxPerMm);
-      const captured = await captureFullSheetPng(vpEl, sheet, totalPxW, totalPxH);
+      const contentBounds = computeSheetContentBounds(sheet);
+      const safeCols = Math.max(1, Math.min(6, Math.floor(options.tileCols)));
+      const safeRows = Math.max(1, Math.min(6, Math.floor(options.tileRows)));
+      // Cap each individual tile (not the combined poster) safely under browser canvas limits
+      const rawTileW = Math.round(pageSize.widthMm * pxPerMm);
+      const rawTileH = Math.round(pageSize.heightMm * pxPerMm);
+      const perTileScale = Math.min(1, 3200 / Math.max(rawTileW, rawTileH));
+      const tilePxW = Math.max(800, Math.round(rawTileW * perTileScale));
+      const tilePxH = Math.max(560, Math.round(rawTileH * perTileScale));
+      const virtualPosterW = tilePxW * safeCols;
+      const virtualPosterH = tilePxH * safeRows;
+
+      const posterViewport = getViewportForBounds(
+        contentBounds,
+        virtualPosterW,
+        virtualPosterH,
+        0.15,
+        8.0,
+        0.04
+      );
       const slices = computeTileSlices(
-        captured.width,
-        captured.height,
-        options.tileCols,
-        options.tileRows
+        virtualPosterW,
+        virtualPosterH,
+        safeCols,
+        safeRows
       );
 
       for (const slice of slices) {
@@ -550,7 +575,7 @@ export async function exportPlantFlowsheetPdf(params: ExportPlantPdfParams): Pro
           targetSheets.length,
           slice.label
         );
-        const tileUrl = await sliceImageDataUrl(captured.dataUrl, slice);
+        const tileUrl = await capturePosterTilePng(vpEl, posterViewport, slice);
         const scale = Math.min(box.drawW / slice.srcW, box.drawH / slice.srcH);
         const imgW = slice.srcW * scale;
         const imgH = slice.srcH * scale;

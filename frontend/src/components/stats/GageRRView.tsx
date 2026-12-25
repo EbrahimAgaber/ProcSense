@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Gauge, Play } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
@@ -17,6 +17,16 @@ export const GageRRView: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<GageRRResult | null>(null);
+
+  useEffect(() => {
+    const cols = dataset?.columns ?? [];
+    const nums = cols.filter((c) => c.is_numeric).map((c) => c.name);
+    setPartCol(cols[0]?.name || '');
+    setOpCol(cols[1]?.name || '');
+    setMeasCol(nums[nums.length - 1] || '');
+    setResult(null);
+    setError(null);
+  }, [dataset]);
 
   const handleRun = async () => {
     if (!dataset) return;

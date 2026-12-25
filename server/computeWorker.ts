@@ -3,6 +3,7 @@
  * so concurrent Express routes (like /api/health or P&ID scrubbing) never stall on the event loop.
  */
 
+import fs from 'node:fs';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { HttpError, TimeoutError } from './errors.ts';
@@ -56,6 +57,17 @@ if (!isMainThread && parentPort) {
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 
+function resolveWorkerEntryPath(): string {
+  // Packaged Electron cannot load ESM worker_threads from inside app.asar; prefer unpacked copy
+  if (THIS_FILE.includes('app.asar') && !THIS_FILE.includes('app.asar.unpacked')) {
+    const unpacked = THIS_FILE.replace('app.asar', 'app.asar.unpacked');
+    if (fs.existsSync(unpacked)) {
+      return unpacked;
+    }
+  }
+  return THIS_FILE;
+}
+
 export function getDefaultTrainingTimeoutMs(): number {
   const parsed = Number(process.env.TRAINING_TIMEOUT_MS);
   if (Number.isFinite(parsed) && parsed >= 50) {
@@ -74,7 +86,7 @@ function runInWorker<T>(task: WorkerTask, options: WorkerRunOptions = {}): Promi
       return;
     }
 
-    const worker = new Worker(THIS_FILE, {
+    const worker = new Worker(resolveWorkerEntryPath(), {
       workerData: task,
       execArgv: process.execArgv,
     });

@@ -190,6 +190,9 @@ class HttpPushTelemetryAdapter implements ITelemetryAdapter {
   }
 }
 
+const MAX_NDJSON_BYTES = 10 * 1024 * 1024; // 10 MB per live stream before rotation
+const IDLE_SIMULATOR_TTL_MS = 30 * 60 * 1000; // 30 min idle auto-stop when no SSE listeners attached
+
 interface LiveStreamContext {
   streamId: string;
   sessionId: string;
@@ -201,6 +204,7 @@ interface LiveStreamContext {
   running: boolean;
   createdAt: string;
   lastTickAt: string | null;
+  lastClientActivityMs: number;
   seq: number;
   adapter: ITelemetryAdapter;
   columns: Set<string>;
@@ -213,6 +217,8 @@ interface LiveStreamContext {
   plsModel: SavedPlsModel | null;
   listeners: Set<(evt: LiveTickEvent) => void>;
   ndjsonPath: string | null;
+  ndjsonBytes: number;
+  ndjsonWriteChain: Promise<void>;
 }
 
 function evaluateLimitSeverity(
@@ -240,6 +246,7 @@ function evaluateLimitSeverity(
 export class LiveMonitorHub {
   private streams = new Map<string, LiveStreamContext>();
   private readonly liveDir: string | null;
+  private reaperTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
     private readonly modelRegistry: IModelRegistry,
@@ -255,6 +262,21 @@ export class LiveMonitorHub {
     } else {
       this.liveDir = null;
     }
+
+    // Periodically reap orphaned simulator streams with zero subscribers to prevent runaway timers/disk usage
+    this.reaperTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [id, ctx] of this.streams.entries()) {
+        if (
+          ctx.kind !== 'http_push' &&
+          ctx.listeners.size === 0 &&
+          now - ctx.lastClientActivityMs > IDLE_SIMULATOR_TTL_MS
+        ) {
+          this.stopAndDeleteStream(id);
+        }
+      }
+    }, 60_000);
+    this.reaperTimer.unref?.();
   }
 
   private getOwnedStream(streamId: string, sessionId?: string): LiveStreamContext {
@@ -307,12 +329,12 @@ export class LiveMonitorHub {
 
     let pcaModel: SavedPcaModel | null = null;
     if (params.pcaModelId) {
-      const m = await this.modelRegistry.getModel(params.pcaModelId);
+      const m = await this.modelRegistry.getModel(params.pcaModelId, params.sessionId);
       if (m.modelType === 'pca') pcaModel = m;
     }
     let plsModel: SavedPlsModel | null = null;
     if (params.plsModelId) {
-      const m = await this.modelRegistry.getModel(params.plsModelId);
+      const m = await this.modelRegistry.getModel(params.plsModelId, params.sessionId);
       if (m.modelType === 'pls') plsModel = m;
     }
 
@@ -327,6 +349,7 @@ export class LiveMonitorHub {
       running: true,
       createdAt: new Date().toISOString(),
       lastTickAt: null,
+      lastClientActivityMs: Date.now(),
       seq: 0,
       adapter,
       columns: new Set<string>(['timestamp']),
@@ -339,6 +362,8 @@ export class LiveMonitorHub {
       plsModel,
       listeners: new Set(),
       ndjsonPath: this.liveDir ? path.join(this.liveDir, `${streamId}.ndjson`) : null,
+      ndjsonBytes: 0,
+      ndjsonWriteChain: Promise.resolve(),
     };
 
     this.streams.set(streamId, ctx);
@@ -366,11 +391,23 @@ export class LiveMonitorHub {
     }
 
     if (ctx.ndjsonPath) {
-      try {
-        fs.appendFileSync(ctx.ndjsonPath, `${JSON.stringify(row)}\n`, 'utf8');
-      } catch {
-        // Non-fatal disk write error
-      }
+      const targetPath = ctx.ndjsonPath;
+      const line = `${JSON.stringify(row)}\n`;
+      const lineBytes = Buffer.byteLength(line, 'utf8');
+      const shouldRotate = ctx.ndjsonBytes + lineBytes > MAX_NDJSON_BYTES;
+      ctx.ndjsonBytes = shouldRotate ? lineBytes : ctx.ndjsonBytes + lineBytes;
+      ctx.ndjsonWriteChain = ctx.ndjsonWriteChain
+        .then(async () => {
+          if (!ctx.running) return;
+          if (shouldRotate) {
+            await fs.promises.writeFile(targetPath, line, 'utf8');
+          } else {
+            await fs.promises.appendFile(targetPath, line, 'utf8');
+          }
+        })
+        .catch(() => {
+          // Non-fatal disk write error
+        });
     }
 
     // 1. Evaluate ISA-18.2 Alarm Limits & Frozen Sensors
@@ -586,11 +623,12 @@ export class LiveMonitorHub {
     sessionId?: string
   ): Promise<LiveStreamSummary> {
     const ctx = this.getOwnedStream(streamId, sessionId);
+    const scopeSession = sessionId ?? ctx.sessionId;
     if (patch.pcaModelId !== undefined) {
       if (!patch.pcaModelId) {
         ctx.pcaModel = null;
       } else {
-        const m = await this.modelRegistry.getModel(patch.pcaModelId);
+        const m = await this.modelRegistry.getModel(patch.pcaModelId, scopeSession);
         if (m.modelType !== 'pca') throw new ValidationError('Specified model is not a PCA model.');
         ctx.pcaModel = m;
       }
@@ -599,7 +637,7 @@ export class LiveMonitorHub {
       if (!patch.plsModelId) {
         ctx.plsModel = null;
       } else {
-        const m = await this.modelRegistry.getModel(patch.plsModelId);
+        const m = await this.modelRegistry.getModel(patch.plsModelId, scopeSession);
         if (m.modelType !== 'pls') throw new ValidationError('Specified model is not a PLS model.');
         ctx.plsModel = m;
       }
@@ -671,9 +709,11 @@ export class LiveMonitorHub {
 
   subscribe(streamId: string, listener: (evt: LiveTickEvent) => void, sessionId?: string): () => void {
     const ctx = this.getOwnedStream(streamId, sessionId);
+    ctx.lastClientActivityMs = Date.now();
     ctx.listeners.add(listener);
     return () => {
       ctx.listeners.delete(listener);
+      ctx.lastClientActivityMs = Date.now();
     };
   }
 
@@ -693,9 +733,19 @@ export class LiveMonitorHub {
     ctx.adapter.stop();
     ctx.listeners.clear();
     this.streams.delete(streamId);
+    if (ctx.ndjsonPath) {
+      const p = ctx.ndjsonPath;
+      void ctx.ndjsonWriteChain.finally(() => {
+        fs.promises.unlink(p).catch(() => {});
+      });
+    }
   }
 
   stopAll(): void {
+    if (this.reaperTimer) {
+      clearInterval(this.reaperTimer);
+      this.reaperTimer = null;
+    }
     for (const ctx of this.streams.values()) {
       ctx.running = false;
       ctx.adapter.stop();

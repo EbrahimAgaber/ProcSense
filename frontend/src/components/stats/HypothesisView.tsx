@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Calculator, CheckCircle2, Play, Scale, XCircle } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
@@ -43,6 +43,17 @@ export const HypothesisView: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<HypothesisResult | null>(null);
+
+  useEffect(() => {
+    const cols = dataset?.columns ?? [];
+    const nums = cols.filter((c) => c.is_numeric).map((c) => c.name);
+    const cats = cols.filter((c) => !c.is_numeric).map((c) => c.name);
+    setValCol(nums[1] || nums[0] || '');
+    setGroupCol(cats[0] || cols[cols.length - 1]?.name || '');
+    setSecondCol(nums[2] || nums[0] || '');
+    setResult(null);
+    setError(null);
+  }, [dataset]);
 
   // Power & Sample Size state
   const [powerTest, setPowerTest] = useState<PowerAnalysisResult['test_type']>('two_sample_t');

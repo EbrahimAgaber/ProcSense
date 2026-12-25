@@ -10,6 +10,7 @@ import {
   normInv,
   rankWithTies,
   roundTo,
+  solveOlsQR,
   studentizedRangePValue,
   tCritical,
   tTwoTailedPValue,
@@ -514,31 +515,16 @@ export function runHypothesisTestCore(
     const grandMean = meanOf(allObs.map((o) => o.y));
     const ssTotal = allObs.reduce((s, o) => s + (o.y - grandMean) ** 2, 0);
 
-    // Factor A, Factor B, and Cell means (classical decomposition with exact within-cell error)
-    const meanA = new Map<string, { sum: number; n: number }>();
-    const meanB = new Map<string, { sum: number; n: number }>();
-    for (const o of allObs) {
-      const ma = meanA.get(o.a) ?? { sum: 0, n: 0 };
-      ma.sum += o.y; ma.n++;
-      meanA.set(o.a, ma);
-      const mb = meanB.get(o.b) ?? { sum: 0, n: 0 };
-      mb.sum += o.y; mb.n++;
-      meanB.set(o.b, mb);
-    }
+    const aLen = levelsA.length;
+    const bLen = levelsB.length;
+    const aIdxMap = new Map(levelsA.map((v, i) => [v, i]));
+    const bIdxMap = new Map(levelsB.map((v, i) => [v, i]));
 
-    let ssA = 0;
-    for (const a of levelsA) {
-      const entry = meanA.get(a)!;
-      ssA += entry.n * (entry.sum / entry.n - grandMean) ** 2;
-    }
-    let ssB = 0;
-    for (const b of levelsB) {
-      const entry = meanB.get(b)!;
-      ssB += entry.n * (entry.sum / entry.n - grandMean) ** 2;
-    }
     let ssCells = 0;
     let ssError = 0;
     let populatedCells = 0;
+    let minCellCount = Infinity;
+    let maxCellCount = 0;
     const interactionMeans: Array<Array<number | null>> = [];
     for (const a of levelsA) {
       const rowMeans: Array<number | null> = [];
@@ -546,9 +532,12 @@ export function runHypothesisTestCore(
         const vals = cells.get(`${a}|||${b}`);
         if (!vals || vals.length === 0) {
           rowMeans.push(null);
+          minCellCount = 0;
           continue;
         }
         populatedCells++;
+        if (vals.length < minCellCount) minCellCount = vals.length;
+        if (vals.length > maxCellCount) maxCellCount = vals.length;
         const cm = meanOf(vals);
         rowMeans.push(roundTo(cm, 4));
         ssCells += vals.length * (cm - grandMean) ** 2;
@@ -557,43 +546,132 @@ export function runHypothesisTestCore(
       interactionMeans.push(rowMeans);
     }
 
-    const ssAB = Math.max(0, ssCells - ssA - ssB);
-    const dfA = levelsA.length - 1;
-    const dfB = levelsB.length - 1;
-    const dfAB = Math.max(1, populatedCells - 1 - dfA - dfB);
+    const dfA = aLen - 1;
+    const dfB = bLen - 1;
+    const dfAB = populatedCells - 1 - dfA - dfB;
     const dfError = N - populatedCells;
     if (dfError < 1) {
       throw new ValidationError('Two-Way ANOVA requires replicated observations within Factor A × B cells to estimate pure error.');
     }
 
+    const isBalancedFull = populatedCells === aLen * bLen && minCellCount === maxCellCount;
+    let ssA = 0;
+    let ssB = 0;
+    let ssAB = 0;
+
+    if (isBalancedFull) {
+      const meanA = new Map<string, { sum: number; n: number }>();
+      const meanB = new Map<string, { sum: number; n: number }>();
+      for (const o of allObs) {
+        const ma = meanA.get(o.a) ?? { sum: 0, n: 0 };
+        ma.sum += o.y; ma.n++;
+        meanA.set(o.a, ma);
+        const mb = meanB.get(o.b) ?? { sum: 0, n: 0 };
+        mb.sum += o.y; mb.n++;
+        meanB.set(o.b, mb);
+      }
+      for (const a of levelsA) {
+        const entry = meanA.get(a)!;
+        ssA += entry.n * (entry.sum / entry.n - grandMean) ** 2;
+      }
+      for (const b of levelsB) {
+        const entry = meanB.get(b)!;
+        ssB += entry.n * (entry.sum / entry.n - grandMean) ** 2;
+      }
+      ssAB = Math.max(0, ssCells - ssA - ssB);
+    } else if (populatedCells === aLen * bLen && dfAB > 0) {
+      // Unbalanced full-cell factorial: exact Type III Adjusted SS (sum-to-zero effects coding, matching JMP/Minitab)
+      const yVec = allObs.map((o) => o.y);
+      const makeEffectCols = (includeA: boolean, includeB: boolean, includeAB: boolean): number[][] =>
+        allObs.map((o) => {
+          const ai = aIdxMap.get(o.a)!;
+          const bi = bIdxMap.get(o.b)!;
+          const aCode = Array.from({ length: dfA }, (_, i) => (ai === dfA ? -1 : ai === i ? 1 : 0));
+          const bCode = Array.from({ length: dfB }, (_, j) => (bi === dfB ? -1 : bi === j ? 1 : 0));
+          const row: number[] = [];
+          if (includeA) row.push(...aCode);
+          if (includeB) row.push(...bCode);
+          if (includeAB) {
+            for (let i = 0; i < dfA; i++) {
+              for (let j = 0; j < dfB; j++) {
+                row.push(aCode[i] * bCode[j]);
+              }
+            }
+          }
+          return row;
+        });
+
+      const sseOf = (X: number[][]): number => {
+        const res = solveOlsQR(X, yVec, 1e-10).residuals;
+        let s = 0;
+        for (let i = 0; i < res.length; i++) s += res[i] * res[i];
+        return s;
+      };
+
+      const sseFull = sseOf(makeEffectCols(true, true, true));
+      ssError = sseFull;
+      ssA = Math.max(0, sseOf(makeEffectCols(false, true, true)) - sseFull);
+      ssB = Math.max(0, sseOf(makeEffectCols(true, false, true)) - sseFull);
+      ssAB = Math.max(0, sseOf(makeEffectCols(true, true, false)) - sseFull);
+    } else {
+      // Missing cells: Type II main effects via additive GLM + remaining cell interaction SS
+      const yVec = allObs.map((o) => o.y);
+      const makeAdditiveCols = (includeA: boolean, includeB: boolean): number[][] =>
+        allObs.map((o) => {
+          const ai = aIdxMap.get(o.a)!;
+          const bi = bIdxMap.get(o.b)!;
+          const row: number[] = [];
+          if (includeA) {
+            for (let i = 0; i < dfA; i++) row.push(ai === dfA ? -1 : ai === i ? 1 : 0);
+          }
+          if (includeB) {
+            for (let j = 0; j < dfB; j++) row.push(bi === dfB ? -1 : bi === j ? 1 : 0);
+          }
+          return row;
+        });
+      const sseOf = (X: number[][]): number => {
+        const res = solveOlsQR(X, yVec, 1e-10).residuals;
+        let s = 0;
+        for (let i = 0; i < res.length; i++) s += res[i] * res[i];
+        return s;
+      };
+      const sseAdd = sseOf(makeAdditiveCols(true, true));
+      ssA = Math.max(0, sseOf(makeAdditiveCols(false, true)) - sseAdd);
+      ssB = Math.max(0, sseOf(makeAdditiveCols(true, false)) - sseAdd);
+      ssAB = Math.max(0, sseAdd - ssError);
+    }
+
     const msA = ssA / dfA;
     const msB = ssB / dfB;
-    const msAB = ssAB / dfAB;
+    const hasInteraction = dfAB > 0;
+    const msAB = hasInteraction ? ssAB / dfAB : 0;
     const msErr = Math.max(ssError / dfError, 1e-15);
     const fA = msA / msErr;
     const fB = msB / msErr;
-    const fAB = msAB / msErr;
+    const fAB = hasInteraction ? msAB / msErr : 0;
     const pA = fUpperPValue(fA, dfA, dfError);
     const pB = fUpperPValue(fB, dfB, dfError);
-    const pAB = fUpperPValue(fAB, dfAB, dfError);
-    const minP = Math.min(pA, pB, pAB);
+    const pAB = hasInteraction ? fUpperPValue(fAB, dfAB, dfError) : 1;
+    const minP = hasInteraction ? Math.min(pA, pB, pAB) : Math.min(pA, pB);
 
     return {
       test_type: 'two_way_anova',
       test_title: `Two-Way ANOVA (${valCol} ~ ${groupCol} × ${colB})`,
       alpha,
-      statistic_name: 'F (Interaction)',
-      statistic: roundTo(fAB, 4),
-      df: `${dfAB}, ${dfError}`,
-      p_value: roundTo(pAB, 6),
+      statistic_name: hasInteraction ? 'F (Interaction)' : `F (${groupCol})`,
+      statistic: roundTo(hasInteraction ? fAB : fA, 4),
+      df: hasInteraction ? `${dfAB}, ${dfError}` : `${dfA}, ${dfError}`,
+      p_value: roundTo(hasInteraction ? pAB : pA, 6),
       reject_null: minP < alpha,
       effect_size_name: 'Model R²',
       effect_size: roundTo(ssTotal > 0 ? ssCells / ssTotal : 0, 4),
-      summary_text: `Factor ${groupCol}: p=${pA < 0.0001 ? '<0.0001' : pA.toFixed(4)} · Factor ${colB}: p=${pB < 0.0001 ? '<0.0001' : pB.toFixed(4)} · Interaction: p=${pAB < 0.0001 ? '<0.0001' : pAB.toFixed(4)}.`,
+      summary_text: `Factor ${groupCol}: p=${pA < 0.0001 ? '<0.0001' : pA.toFixed(4)} · Factor ${colB}: p=${pB < 0.0001 ? '<0.0001' : pB.toFixed(4)}${hasInteraction ? ` · Interaction: p=${pAB < 0.0001 ? '<0.0001' : pAB.toFixed(4)}` : ' · Interaction unestimable (missing cells)'}.`,
       anova_table: [
         { source: groupCol, df: dfA, ss: roundTo(ssA, 4), ms: roundTo(msA, 4), f_stat: roundTo(fA, 4), p_value: roundTo(pA, 6) },
         { source: colB, df: dfB, ss: roundTo(ssB, 4), ms: roundTo(msB, 4), f_stat: roundTo(fB, 4), p_value: roundTo(pB, 6) },
-        { source: `${groupCol} × ${colB}`, df: dfAB, ss: roundTo(ssAB, 4), ms: roundTo(msAB, 4), f_stat: roundTo(fAB, 4), p_value: roundTo(pAB, 6) },
+        ...(hasInteraction
+          ? [{ source: `${groupCol} × ${colB}`, df: dfAB, ss: roundTo(ssAB, 4), ms: roundTo(msAB, 4), f_stat: roundTo(fAB, 4), p_value: roundTo(pAB, 6) }]
+          : []),
         { source: 'Error (Within-Cell)', df: dfError, ss: roundTo(ssError, 4), ms: roundTo(msErr, 4), f_stat: null, p_value: null },
         { source: 'Total', df: N - 1, ss: roundTo(ssTotal, 4), ms: null, f_stat: null, p_value: null },
       ],

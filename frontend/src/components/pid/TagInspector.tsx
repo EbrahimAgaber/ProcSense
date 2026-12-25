@@ -55,6 +55,12 @@ export const TagInspector: React.FC = () => {
   const replayRows = useWorkbenchStore((s) => s.replayRows);
   const replayIndex = useWorkbenchStore((s) => s.replayIndex);
   const setReplayIndex = useWorkbenchStore((s) => s.setReplayIndex);
+  const monitorMode = useWorkbenchStore((s) => s.monitorMode);
+  const liveBuffer = useWorkbenchStore((s) => s.liveBuffer);
+  const liveLatestTick = useWorkbenchStore((s) => s.liveLatestTick);
+  const sheets = useWorkbenchStore((s) => s.sheets);
+  const activeSheetId = useWorkbenchStore((s) => s.activeSheetId);
+  const setActiveSheet = useWorkbenchStore((s) => s.setActiveSheet);
   const updateTagSpec = useWorkbenchStore((s) => s.updateTagSpec);
   const updateNodeFailSafe = useWorkbenchStore((s) => s.updateNodeFailSafe);
   const deleteSelectedNode = useWorkbenchStore((s) => s.deleteSelectedNode);
@@ -67,6 +73,18 @@ export const TagInspector: React.FC = () => {
   const setFocusedSpcColumn = useWorkbenchStore((s) => s.setFocusedSpcColumn);
   const setSpcResult = useWorkbenchStore((s) => s.setSpcResult);
   const setCapabilityResult = useWorkbenchStore((s) => s.setCapabilityResult);
+
+  const isLiveMode = monitorMode === 'live' && Boolean(liveLatestTick || liveBuffer.length > 0);
+  const activeRows = isLiveMode ? liveBuffer : replayRows;
+  const activeIdx = isLiveMode ? Math.max(0, liveBuffer.length - 1) : replayIndex;
+
+  const selectTagAndSheet = (nodeId: string) => {
+    const ownerSheet = sheets.find((sh) => sh.nodes.some((n) => n.id === nodeId));
+    if (ownerSheet && ownerSheet.id !== activeSheetId) {
+      setActiveSheet(ownerSheet.id);
+    }
+    setSelectedNodeId(nodeId);
+  };
 
   const selectedEntry = Object.values(tagRegistry).find((t) => t.nodeId === selectedNodeId);
   const columns = dataset?.columns.map((c) => c.name) ?? [];
@@ -82,21 +100,27 @@ export const TagInspector: React.FC = () => {
     setInlineSpc(null);
     setInlineCap(null);
     setSpcError(null);
-    if (selectedEntry?.mappedColumn && replayRows.length > 0) {
+    const hasCol = Boolean(selectedEntry?.mappedColumn || (isLiveMode && selectedEntry && liveLatestTick?.tags && selectedEntry.tagId in liveLatestTick.tags));
+    if (hasCol && activeRows.length > 0) {
       setDrawerTab('trend');
     } else {
       setDrawerTab('config');
     }
-  }, [selectedEntry?.nodeId, selectedEntry?.mappedColumn, replayRows.length]);
+  }, [selectedEntry?.nodeId, selectedEntry?.mappedColumn, activeRows.length, isLiveMode, liveLatestTick, selectedEntry]);
 
   // Compute live trend telemetry & decimated sparkline geometry for the selected mapped tag
   const trendStats = useMemo<TagTrendStats | null>(() => {
-    if (!selectedEntry?.mappedColumn || replayRows.length === 0) return null;
-    const col = selectedEntry.mappedColumn;
+    if (!selectedEntry || activeRows.length === 0) return null;
+    const col =
+      selectedEntry.mappedColumn ??
+      (isLiveMode && liveLatestTick?.tags && selectedEntry.tagId in liveLatestTick.tags
+        ? selectedEntry.tagId
+        : undefined);
+    if (!col) return null;
     const values: number[] = [];
     const indices: number[] = [];
-    for (let i = 0; i < replayRows.length; i++) {
-      const raw = replayRows[i]?.[col];
+    for (let i = 0; i < activeRows.length; i++) {
+      const raw = activeRows[i]?.[col];
       if (raw !== null && raw !== undefined && raw !== '') {
         const num = Number(raw);
         if (Number.isFinite(num)) {
@@ -133,14 +157,14 @@ export const TagInspector: React.FC = () => {
     }
     const inSpecPct = (inSpec / values.length) * 100;
 
-    const curRaw = replayRows[replayIndex]?.[col];
+    const curRaw = isLiveMode ? liveLatestTick?.tags?.[col] ?? activeRows[activeIdx]?.[col] : activeRows[activeIdx]?.[col];
     const currentVal =
       curRaw !== null && curRaw !== undefined && curRaw !== '' && Number.isFinite(Number(curRaw))
         ? Number(curRaw)
         : undefined;
 
     return { values, indices, mean, std, min, max, inSpecPct, ucl, lcl, currentVal };
-  }, [selectedEntry, replayRows, replayIndex]);
+  }, [selectedEntry, activeRows, activeIdx, isLiveMode, liveLatestTick]);
 
   const handleRunInlineSpc = async () => {
     if (!dataset || !selectedEntry?.mappedColumn || !trendStats) return;
@@ -193,7 +217,7 @@ export const TagInspector: React.FC = () => {
 
   // --- Unselected State: Live Registered Tag Directory ---
   if (!selectedEntry) {
-    const curRow = replayRows[replayIndex];
+    const curRow = isLiveMode ? liveLatestTick?.tags : replayRows[replayIndex];
     return (
       <aside
         aria-label="Tag Inspector"
@@ -211,27 +235,29 @@ export const TagInspector: React.FC = () => {
 
         <div className="mb-1 flex items-center justify-between border-t border-slate-100 pt-2.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
           <span>Tag</span>
-          <span>Live Reading</span>
+          <span>{isLiveMode ? 'Live Stream' : 'Live Reading'}</span>
         </div>
 
         <div className="flex-1 divide-y divide-piw-border overflow-y-auto pr-0.5">
           {Object.values(tagRegistry).map((spec) => {
-            const raw = spec.mappedColumn && curRow ? curRow[spec.mappedColumn] : undefined;
+            const colKey =
+              spec.mappedColumn ?? (isLiveMode && curRow && spec.tagId in curRow ? spec.tagId : undefined);
+            const raw = colKey && curRow ? curRow[colKey] : undefined;
             const num =
               raw !== undefined && raw !== null && raw !== '' && Number.isFinite(Number(raw))
                 ? Number(raw)
                 : undefined;
-            const alarm = spec.mappedColumn ? evaluateAlarm(num, spec) : 'normal';
+            const alarm = colKey ? evaluateAlarm(num, spec) : 'normal';
             return (
               <button
                 key={spec.tagId}
-                onClick={() => setSelectedNodeId(spec.nodeId)}
+                onClick={() => selectTagAndSheet(spec.nodeId)}
                 className="flex w-full items-center justify-between px-1.5 py-2 text-left transition-colors hover:bg-piw-canvas"
               >
                 <div className="flex min-w-0 items-center gap-2">
                   <span
                     className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                      spec.mappedColumn ? ALARM_DOT_STYLES[alarm] : 'bg-slate-300'
+                      colKey ? ALARM_DOT_STYLES[alarm] : 'bg-slate-300'
                     }`}
                   />
                   <div className="min-w-0">
@@ -246,15 +272,15 @@ export const TagInspector: React.FC = () => {
                         {num.toFixed(Math.abs(num) < 10 ? 2 : 1)}{' '}
                         <span className="text-[10px] font-normal text-piw-inkMuted">{spec.units}</span>
                       </div>
-                      <div className="text-[10px] text-piw-accent">{spec.mappedColumn}</div>
+                      <div className="text-[10px] text-piw-accent">{colKey}</div>
                     </>
                   ) : (
                     <span
                       className={`text-[11px] ${
-                        spec.mappedColumn ? 'text-piw-accent' : 'text-piw-inkMuted'
+                        colKey ? 'text-piw-accent' : 'text-piw-inkMuted'
                       }`}
                     >
-                      {spec.mappedColumn || 'unmapped'}
+                      {colKey || 'unmapped'}
                     </span>
                   )}
                 </div>

@@ -16,6 +16,7 @@ files:
 asar: true
 asarUnpack:
   - sample_data/**/*
+  - dist-electron/server.mjs
 fileAssociations:
   - ext: procsense
     name: ProcSense Project

@@ -300,3 +300,68 @@ test('Phase 3: Live HTTP Push, X-Stream-Key auth, SSE delivery, online PCA scori
     await srv.close();
   }
 });
+
+test('Phase 3: Disk-backed live stream writes NDJSON asynchronously and cleans up file on DELETE', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'procsense-live-ndjson-'));
+  const srv = await startApiServer({
+    port: 0,
+    host: '127.0.0.1',
+    serveStaticDist: false,
+    disableRateLimit: true,
+    dataDir: tmpDir,
+  });
+
+  try {
+    const sessRes = await fetch(`${srv.url}/api/session`, { method: 'POST' });
+    const { token } = (await sessRes.json()) as { token: string };
+    const authHeaders = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+
+    const createRes = await fetch(`${srv.url}/api/live/streams`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ name: 'Disk Cleanup Test', kind: 'http_push' }),
+    });
+    assert.equal(createRes.status, 200);
+    const { stream } = (await createRes.json()) as {
+      stream: { streamId: string; streamKey: string };
+    };
+
+    const pushRes = await fetch(`${srv.url}/api/live/streams/${stream.streamId}/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Stream-Key': stream.streamKey,
+      },
+      body: JSON.stringify({ tags: { 'PT-201': 22.4, 'TT-201': 68.5, 'AT-201': 98.3 } }),
+    });
+    assert.equal(pushRes.status, 200);
+
+    // Wait briefly for serialized async NDJSON append to flush
+    const ndjsonPath = path.join(tmpDir, 'live', `${stream.streamId}.ndjson`);
+    for (let i = 0; i < 20 && !fs.existsSync(ndjsonPath); i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(fs.existsSync(ndjsonPath), true, 'Expected live stream NDJSON file to be created on disk');
+
+    const delRes = await fetch(`${srv.url}/api/live/streams/${stream.streamId}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    assert.equal(delRes.status, 200);
+
+    // Confirm NDJSON artifact is cleaned up after stream stop/delete
+    for (let i = 0; i < 20 && fs.existsSync(ndjsonPath); i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(fs.existsSync(ndjsonPath), false, 'Expected NDJSON file to be deleted when stream is deleted');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
