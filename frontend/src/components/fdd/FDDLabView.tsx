@@ -6,9 +6,11 @@ import {
   Database,
   Gauge,
   HardDrive,
+  Layers,
   Play,
   Save,
   ShieldAlert,
+  Sliders,
   Trash2,
   Waves,
 } from 'lucide-react';
@@ -24,8 +26,10 @@ import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { InstrumentClass } from '../../types';
 import { lttbIndices } from '../../utils/lttb';
 import { PlotlyChart } from '../common/PlotlyChart';
+import { BatchMpcaPanel } from './BatchMpcaPanel';
+import { ControlLoopLabPanel } from './ControlLoopLabPanel';
 
-type FddTab = 'pca' | 'pls' | 'supervised' | 'noise';
+type FddTab = 'pca' | 'pls' | 'batch' | 'control' | 'supervised' | 'noise';
 
 const LIGHT_INPUT_CLASS =
   'rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 font-mono text-xs text-piw-ink transition-colors focus:border-piw-accent focus:outline-none';
@@ -537,6 +541,8 @@ export const FDDLabView: React.FC = () => {
             [
               { id: 'pca', label: 'PCA / Dynamic PCA', icon: Activity },
               { id: 'pls', label: 'PLS Soft Sensor', icon: Gauge },
+              { id: 'batch', label: 'Batch MPCA', icon: Layers },
+              { id: 'control', label: 'Control Lab', icon: Sliders },
               { id: 'supervised', label: 'Supervised FDD', icon: ShieldAlert },
               { id: 'noise', label: 'Noise Stress-Test', icon: Waves },
             ] as const
@@ -1030,6 +1036,12 @@ export const FDDLabView: React.FC = () => {
               )}
             </div>
           )}
+
+          {/* TAB: BATCH MPCA */}
+          {tab === 'batch' && <BatchMpcaPanel />}
+
+          {/* TAB: PROCESS CONTROL & LOOP DIAGNOSTICS LAB */}
+          {tab === 'control' && <ControlLoopLabPanel />}
 
           {/* TAB 2: SUPERVISED FDD */}
           {tab === 'supervised' && (

@@ -28,18 +28,45 @@ export interface StartedApiServer {
 export function createApiApp(options: ApiRouterOptions = {}): Express & { stopLiveStreams?: () => void } {
   const app = express() as Express & { stopLiveStreams?: () => void };
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  if (process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true') {
+    app.set('trust proxy', 1);
+  }
 
-  // Security headers configured for iframe preview & Plotly/Vite compatibility
+  const isProd = process.env.NODE_ENV === 'production';
   app.use(
     helmet({
-      contentSecurityPolicy: false,
+      contentSecurityPolicy: isProd
+        ? {
+            directives: {
+              defaultSrc: ["'self'"],
+              scriptSrc: ["'self'", "'unsafe-inline'", "'unsafe-eval'", 'blob:'],
+              styleSrc: ["'self'", "'unsafe-inline'"],
+              imgSrc: ["'self'", 'data:', 'blob:'],
+              fontSrc: ["'self'", 'data:'],
+              connectSrc: ["'self'", 'ws:', 'wss:'],
+              workerSrc: ["'self'", 'blob:'],
+              objectSrc: ["'none'"],
+              baseUri: ["'self'"],
+              frameAncestors: ["'self'"],
+            },
+          }
+        : false,
       crossOriginEmbedderPolicy: false,
-      frameguard: false,
+      frameguard: { action: 'sameorigin' },
     })
   );
 
   if (!options.disableRateLimit) {
+    app.use(
+      '/api/session',
+      rateLimit({
+        windowMs: 60_000,
+        limit: 40,
+        standardHeaders: true,
+        legacyHeaders: false,
+        message: { detail: 'Too many session creation requests. Please try again shortly.' },
+      })
+    );
     app.use(
       '/api',
       rateLimit({
@@ -105,10 +132,15 @@ export async function startApiServer(
   const host = options.host ?? HOST;
   const requestedPort = options.port !== undefined ? options.port : PORT;
 
-  // Support both root execution (server.ts -> ./dist) and bundled Electron (dist-electron/server.mjs -> ../dist)
+  // Support root execution (./dist), bundled Electron (../dist), and unpacked asar (app.asar/dist)
+  const unpackedParent = path.resolve(__dirname, '..');
+  const asarParent = unpackedParent.includes('app.asar.unpacked')
+    ? unpackedParent.replace('app.asar.unpacked', 'app.asar')
+    : null;
   const candidateDistDirs = [
     path.resolve(__dirname, 'dist'),
-    path.resolve(__dirname, '..', 'dist'),
+    path.resolve(unpackedParent, 'dist'),
+    ...(asarParent ? [path.resolve(asarParent, 'dist')] : []),
   ];
   const distDir =
     candidateDistDirs.find((dir) => fs.existsSync(path.join(dir, 'index.html'))) ??

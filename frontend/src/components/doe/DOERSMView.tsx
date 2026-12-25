@@ -25,6 +25,7 @@ import type {
   RSMModelOrder,
 } from '../../types';
 import { PlotlyChart } from '../common/PlotlyChart';
+import { MonteCarloRsmPanel } from './MonteCarloRsmPanel';
 
 type DOETab = 'design' | 'anova' | 'surface';
 
@@ -377,6 +378,39 @@ export const DOERSMView: React.FC = () => {
       targetValue,
     ]
   );
+
+  const [customOptimalMeta, setCustomOptimalMeta] = useState<{
+    criterion: 'D' | 'I';
+    d_efficiency_pct: number;
+    avg_pred_variance: number;
+  } | null>(null);
+
+  const handleGenerateCustomOptimal = async (criterion: 'D' | 'I') => {
+    setLoading(true);
+    setError(null);
+    try {
+      const k = factors.length;
+      const minRuns = Math.max(12, Math.ceil(((k + 1) * (k + 2)) / 2) + 4);
+      const res = await api.generateCustomOptimalDoe({
+        factors,
+        n_runs: minRuns,
+        model_order: modelOrder,
+        criterion,
+        n_starts: 4,
+      });
+      setRuns(res.runs);
+      setRsmResult(null);
+      setCustomOptimalMeta({
+        criterion: res.criterion,
+        d_efficiency_pct: res.d_efficiency_pct,
+        avg_pred_variance: res.avg_pred_variance,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleSimulatePilot = async () => {
     if (runs.length === 0) {
@@ -964,14 +998,29 @@ export const DOERSMView: React.FC = () => {
                     onChange={(e) => setDesignType(e.target.value as DOEDesignType)}
                     className={`mt-1 block ${LIGHT_INPUT_CLASS}`}
                   >
-                    <option value="ccd_rotatable">Central Composite (Rotatable, α = 2^(k/4))</option>
-                    <option value="ccd_face">Central Composite (Face-Centered, α = 1)</option>
-                    <option value="box_behnken" disabled={factors.length < 3}>
-                      Box-Behnken Design (3–4 Factors)
+                    <option value="ccd_rotatable" disabled={factors.length > 6}>
+                      Central Composite (Rotatable, α = 2^(k/4), 2–6 Factors)
                     </option>
-                    <option value="full_factorial">2ᵏ Full Factorial</option>
+                    <option value="ccd_face" disabled={factors.length > 6}>
+                      Central Composite (Face-Centered, α = 1, 2–6 Factors)
+                    </option>
+                    <option value="box_behnken" disabled={factors.length < 3 || factors.length > 7}>
+                      Box-Behnken Design (3–7 Factors)
+                    </option>
+                    <option value="full_factorial" disabled={factors.length > 6}>
+                      2ᵏ Full Factorial (2–6 Factors)
+                    </option>
                     <option value="fractional_factorial" disabled={factors.length < 3}>
-                      2ᵏ⁻¹ Fractional Factorial (3–4 Factors)
+                      Fractional Factorial (3–8 Factors)
+                    </option>
+                    <option value="plackett_burman" disabled={factors.length < 3}>
+                      Plackett-Burman Screening (3–8 Factors)
+                    </option>
+                    <option value="definitive_screening" disabled={factors.length < 3}>
+                      Definitive Screening Design — DSD (3–8 Factors)
+                    </option>
+                    <option value="mixture_simplex" disabled={factors.length < 3 || factors.length > 5}>
+                      Simplex-Centroid Mixture Design (3–5 Components, Σx = 1)
                     </option>
                   </select>
                 </label>
@@ -1019,6 +1068,30 @@ export const DOERSMView: React.FC = () => {
                   </button>
 
                   <button
+                    onClick={() => void handleGenerateCustomOptimal('D')}
+                    disabled={loading}
+                    title="JMP-style Coordinate-Exchange D-Optimal Custom Design"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-800 transition-colors hover:bg-indigo-100 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    Custom D-Optimal
+                  </button>
+
+                  <button
+                    onClick={() => void handleGenerateCustomOptimal('I')}
+                    disabled={loading}
+                    title="JMP-style Coordinate-Exchange I-Optimal Custom Design (minimizes prediction variance)"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-800 transition-colors hover:bg-indigo-100 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    Custom I-Optimal
+                  </button>
+
+                  {customOptimalMeta && (
+                    <span className="rounded-md border border-indigo-200 bg-indigo-50/70 px-2 py-1 font-mono text-[10px] font-semibold text-indigo-900">
+                      {customOptimalMeta.criterion}-Opt · D-Eff {customOptimalMeta.d_efficiency_pct.toFixed(1)}% · Avg Pred Var {customOptimalMeta.avg_pred_variance.toFixed(3)}
+                    </span>
+                  )}
+
+                  <button
                     onClick={() => void handleSimulatePilot()}
                     disabled={loading}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-piw-borderStrong bg-piw-surface px-3 py-1.5 text-xs font-medium text-piw-ink transition-colors hover:bg-piw-subtle disabled:opacity-50 whitespace-nowrap"
@@ -1052,9 +1125,15 @@ export const DOERSMView: React.FC = () => {
             <div className="rounded-lg border border-piw-border bg-piw-surface p-4 shadow-card">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-xs font-semibold text-piw-ink">Process Factor Bounds (Coded −1 to +1)</h3>
+                  <h3 className="text-xs font-semibold text-piw-ink">
+                    {designType === 'mixture_simplex'
+                      ? 'Mixture Component Proportions (Simplex 0 to 1, Σxᵢ = 1)'
+                      : 'Process Factor Bounds (Coded −1 to +1)'}
+                  </h3>
                   <p className="mt-0.5 text-[11px] text-piw-inkMuted">
-                    Define 2–4 continuous operating variables.
+                    {designType === 'mixture_simplex'
+                      ? 'Define 3–5 mixture components (fitted via canonical Scheffé no-intercept model).'
+                      : 'Define 2–8 operating variables.'}
                     {designType === 'ccd_rotatable' && (
                       <span className="ml-1 font-mono text-piw-inkSecondary">
                         Axial star points placed at ±α = ±{alpha.toFixed(4)}.
@@ -2759,6 +2838,8 @@ export const DOERSMView: React.FC = () => {
                     })}
                   </div>
                 </div>
+
+                <MonteCarloRsmPanel factors={factors} rsmResult={rsmResult} />
               </>
             )}
               </>

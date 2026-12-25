@@ -9,7 +9,12 @@ import {
 } from 'express';
 import rateLimit from 'express-rate-limit';
 import multer from 'multer';
-import * as XLSX from 'xlsx';
+import writeXlsxFile, { type Row as XlsxRow } from 'write-excel-file/node';
+import {
+  buildProvenanceStamp,
+  PROCSENSE_SOFTWARE_VERSION,
+  sha256Hex,
+} from './provenance.ts';
 import {
   createSessionToken,
   extractBearerToken,
@@ -69,17 +74,38 @@ import {
   runRegressionAnalysis,
   runSpcAnalysis,
 } from './statsService.ts';
+import { computeAlarmRationalization } from './alarmAnalyticsService.ts';
+import { runBatchMpca } from './batchService.ts';
+import {
+  assessControlLoopPerformance,
+  identifyFopdtModel,
+  simulatePidClosedLoop,
+} from './controlLoopService.ts';
+import {
+  generateCustomOptimalDesign,
+  runMonteCarloRsmSimulator,
+} from './customDoeService.ts';
+import {
+  computeAttributeAgreement,
+  computeLogisticRegression,
+  computeReliabilityAnalysis,
+} from './reliabilityService.ts';
 import { createProjectStore, type IProjectStore } from './storage/ProjectStore.ts';
 import { SAMPLE_DATA_PATH, store } from './store.ts';
 import type { ProjectSnapshot } from './types.ts';
 import {
+  attributeAgreementSchema,
+  batchMpcaSchema,
   capabilityRequestSchema,
+  clpmSchema,
   createLiveStreamSchema,
+  customOptimalDoeSchema,
   dataCleanSchema,
   doeGenerateSchema,
   doeMultiSimulateSchema,
   doeSimulateSchema,
   downsampleRequestSchema,
+  fopdtIdSchema,
   formulaColumnSchema,
   gageRRSchema,
   hypothesisRequestSchema,
@@ -88,16 +114,20 @@ import {
   liveFaultSchema,
   liveIngestSchema,
   liveShelveAlarmSchema,
+  logisticRegressionSchema,
+  monteCarloRsmSchema,
   multiResponseRsmSchema,
   noiseStressTestSchema,
   parseOrThrow,
   pcaContributionSchema,
   pcaRequestSchema,
+  pidSimulateSchema,
   plsRequestSchema,
   powerAnalysisSchema,
   projectSaveRequestSchema,
   projectSnapshotSchema,
   regressionRequestSchema,
+  reliabilityRequestSchema,
   rsmAnalyzeSchema,
   spcRequestSchema,
   supervisedFddSchema,
@@ -213,13 +243,13 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
   router.post(
     '/data/upload',
     upload.single('file'),
-    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
       try {
         const file = req.file;
         if (!file || !file.originalname) {
           throw new ValidationError('Missing file upload.');
         }
-        const table = parseUploadedFile(file.originalname, file.buffer);
+        const table = await parseUploadedFile(file.originalname, file.buffer);
         if (table.rows.length === 0) {
           throw new ValidationError('Uploaded dataset is empty.');
         }
@@ -256,7 +286,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
    */
   router.post(
     '/data/load-sample-historian',
-    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
       try {
         const rng = new SeededRandom(202604);
         const header = 'time_min,TT-101,TT-102,LT-101,FT-101,FT-102,PT-101,AT-101,TC-101.OP,LC-101.OP';
@@ -298,7 +328,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
           lines.push(cells.join(','));
         }
         const csvBuffer = Buffer.from(lines.join('\n'), 'utf8');
-        const table = parseUploadedFile('plant_historian_unlabeled_audit.csv', csvBuffer);
+        const table = await parseUploadedFile('plant_historian_unlabeled_audit.csv', csvBuffer);
         const entry = store.putDataset(
           'plant_historian_unlabeled_audit.csv',
           table,
@@ -393,7 +423,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
     }
   });
 
-  router.get('/data/:datasetId/export', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+  router.get('/data/:datasetId/export', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
       const datasetId = String(req.params.datasetId);
       const format = String(req.query.format ?? 'csv').trim().toLowerCase();
@@ -402,22 +432,23 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
 
       if (format === 'xlsx') {
         const formulaPrefixes = new Set(['=', '+', '-', '@', '\t', '\r']);
-        const sanitizeExcelCell = (val: unknown): unknown => {
-          if (typeof val === 'string' && val.length > 0 && formulaPrefixes.has(val[0])) {
-            return `'${val}`;
+        const sanitizeExcelCell = (val: unknown): string | number | boolean | null => {
+          if (val === null || val === undefined) return null;
+          if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+          if (typeof val === 'boolean') return val;
+          const s = String(val);
+          if (s.length > 0 && formulaPrefixes.has(s[0])) {
+            return `'${s}`;
           }
-          return val ?? null;
+          return s;
         };
-        const aoa: unknown[][] = [
+        const sheetRows: XlsxRow[] = [
           entry.table.columns.map((c) => sanitizeExcelCell(c)),
           ...entry.table.rows.map((row) =>
             entry.table.columns.map((col) => sanitizeExcelCell(row[col]))
           ),
         ];
-        const wb = XLSX.utils.book_new();
-        const ws = XLSX.utils.aoa_to_sheet(aoa);
-        XLSX.utils.book_append_sheet(wb, ws, 'Dataset');
-        const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+        const buf = await writeXlsxFile(sheetRows, { sheet: 'Dataset' }).toBuffer();
         res.setHeader(
           'Content-Type',
           'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -500,6 +531,21 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
       next(err);
     }
   });
+
+  router.post(
+    '/fdd/batch-mpca',
+    heavyComputeLimiter,
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        const body = parseOrThrow(batchMpcaSchema, req.body);
+        const ds = store.getDataset(body.dataset_id, req.sessionId);
+        const result = runBatchMpca(ds.table, body);
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
 
   // --- Sprint 2: Persistent Local Model Registry & Out-of-Sample Scoring (Session-Isolated) ---
   router.get('/fdd/models', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
@@ -734,6 +780,39 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
     }
   });
 
+  router.post('/stats/reliability', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(reliabilityRequestSchema, req.body);
+      const ds = store.getDataset(body.dataset_id, req.sessionId);
+      const result = computeReliabilityAnalysis(ds.table, body);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/stats/logistic', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(logisticRegressionSchema, req.body);
+      const ds = store.getDataset(body.dataset_id, req.sessionId);
+      const result = computeLogisticRegression(ds.table, body);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/stats/attribute-msa', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(attributeAgreementSchema, req.body);
+      const ds = store.getDataset(body.dataset_id, req.sessionId);
+      const result = computeAttributeAgreement(ds.table, body);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // --- Phase 4: DOE & RSM endpoints ---
   router.post('/doe/generate', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
@@ -796,6 +875,34 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
     }
   );
 
+  router.post(
+    '/doe/custom-optimal',
+    heavyComputeLimiter,
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        const body = parseOrThrow(customOptimalDoeSchema, req.body);
+        const result = generateCustomOptimalDesign(body);
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    '/doe/monte-carlo',
+    heavyComputeLimiter,
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        const body = parseOrThrow(monteCarloRsmSchema, req.body);
+        const result = runMonteCarloRsmSimulator(body);
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
   // --- P0-4: Persistent Project Save / Export / Import endpoints ---
   router.get('/projects', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
@@ -840,7 +947,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
           description: body.description,
           createdAt: now,
           updatedAt: now,
-          appVersion: '0.4.0',
+          appVersion: PROCSENSE_SOFTWARE_VERSION,
         },
         pid: body.pid,
         dataset: datasetBlock,
@@ -858,9 +965,24 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
       };
 
       const saved = await projectStore.saveProject(req.sessionId!, snapshot);
+      const provenance = buildProvenanceStamp({
+        datasetId: datasetBlock?.datasetId,
+        datasetHash: datasetBlock
+          ? sha256Hex(JSON.stringify({ cols: datasetBlock.table.columns, rows: datasetBlock.table.rows.length }))
+          : sha256Hex('no_dataset'),
+        algorithm: 'project_snapshot_v1',
+        params: {
+          projectId: saved.id,
+          schemaVersion: snapshot.schemaVersion,
+          hasPca: Boolean(snapshot.analytics.pcaResult),
+          hasPls: Boolean(snapshot.analytics.plsResult),
+          hasDoe: Boolean(snapshot.doe),
+        },
+      });
       res.json({
         project: saved,
         storage_backend: projectStore.backendName,
+        provenance,
       });
     } catch (err) {
       next(err);
@@ -1066,6 +1188,67 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
       const streamId = String(req.params.streamId);
       const journal = liveHub.getAlarmJournal(streamId, req.sessionId);
       res.json({ alarms: journal });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get(
+    '/live/streams/:streamId/alarm-rationalization',
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        const streamId = String(req.params.streamId);
+        const journal = liveHub.getAlarmJournal(streamId, req.sessionId);
+        const activeAlarms = liveHub.getActiveAlarms(streamId, req.sessionId);
+        const report = computeAlarmRationalization(
+          journal.map((j) => ({
+            timestamp: j.triggeredAt,
+            tagId: j.tagId,
+            column: j.column,
+            severity: j.severity,
+            message: j.message,
+          })),
+          activeAlarms
+        );
+        res.json(report);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  // --- Phase 3: Process Control & Loop Diagnostics Lab ---
+  router.post(
+    '/control/fopdt-id',
+    heavyComputeLimiter,
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        const body = parseOrThrow(fopdtIdSchema, req.body);
+        const ds = store.getDataset(body.dataset_id, req.sessionId);
+        const result = identifyFopdtModel(ds.table, body);
+        res.json(result);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post('/control/pid-simulate', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(pidSimulateSchema, req.body);
+      const result = simulatePidClosedLoop(body);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/control/clpm', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(clpmSchema, req.body);
+      const ds = store.getDataset(body.dataset_id, req.sessionId);
+      const result = assessControlLoopPerformance(ds.table, body);
+      res.json(result);
     } catch (err) {
       next(err);
     }

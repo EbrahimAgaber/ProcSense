@@ -18,6 +18,7 @@ import { PlotlyChart } from '../common/PlotlyChart';
 import { GageRRView } from './GageRRView';
 import { GraphBuilderView } from './GraphBuilderView';
 import { HypothesisView } from './HypothesisView';
+import { LogisticRegressionPanel } from './LogisticRegressionPanel';
 
 type StatsTab = 'spc' | 'capability' | 'hypothesis' | 'msa' | 'regression' | 'graph';
 
@@ -91,6 +92,7 @@ export const SPCStatsView: React.FC = () => {
 
   const tab = useWorkbenchStore((s) => s.statsActiveTab);
   const setTab = useWorkbenchStore((s) => s.setStatsActiveTab);
+  const [regMode, setRegMode] = useState<'ols' | 'logistic'>('ols');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const autoRanRef = useRef<string | null>(null);
@@ -174,6 +176,7 @@ export const SPCStatsView: React.FC = () => {
   );
   const [chartType, setChartType] = useState<SPCChartType>(() => spcResult?.chart_type ?? 'imr');
   const [subgroupSize, setSubgroupSize] = useState<number>(5);
+  const [sampleSizeColumn, setSampleSizeColumn] = useState<string>('');
   const [ewmaLambda, setEwmaLambda] = useState<number>(0.2);
   const [ewmaL, setEwmaL] = useState<number>(3.0);
   const [cusumK, setCusumK] = useState<number>(0.5);
@@ -309,6 +312,10 @@ export const SPCStatsView: React.FC = () => {
           column: col,
           chart_type: chartType,
           subgroup_size: subgroupSize,
+          sample_size_column:
+            (chartType === 'p' || chartType === 'np' || chartType === 'u') && sampleSizeColumn
+              ? sampleSizeColumn
+              : undefined,
           ewma_lambda: ewmaLambda,
           ewma_L: ewmaL,
           cusum_k: cusumK,
@@ -334,6 +341,7 @@ export const SPCStatsView: React.FC = () => {
       spcColumn,
       chartType,
       subgroupSize,
+      sampleSizeColumn,
       ewmaLambda,
       ewmaL,
       cusumK,
@@ -659,8 +667,11 @@ export const SPCStatsView: React.FC = () => {
           {(
             [
               { id: 'spc', label: 'Control Charts (SPC)', icon: Activity },
-              { id: 'capability', label: 'Process Capability (Cp/Cpk)', icon: SlidersHorizontal },
-              { id: 'regression', label: 'Regression & Correlation', icon: TrendingUp },
+              { id: 'capability', label: 'Capability (Cp/Cpk)', icon: SlidersHorizontal },
+              { id: 'hypothesis', label: 'Hypothesis & ANOVA', icon: BarChart3 },
+              { id: 'msa', label: 'Gage R&R (MSA)', icon: Crosshair },
+              { id: 'regression', label: 'Regression', icon: TrendingUp },
+              { id: 'graph', label: 'Graph Builder', icon: BarChart3 },
             ] as const
           ).map(({ id, label, icon: Icon }) => {
             const active = tab === id;
@@ -755,7 +766,7 @@ export const SPCStatsView: React.FC = () => {
                   chartType === 'u') && (
                   <div>
                     <label htmlFor="spc-subgroup" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
-                      {chartType === 'xbar_r' || chartType === 'xbar_s' ? 'Subgroup Size (n)' : 'Sample Size (n)'}
+                      {chartType === 'xbar_r' || chartType === 'xbar_s' ? 'Subgroup Size (n)' : 'Default Sample Size (n)'}
                     </label>
                     <input
                       id="spc-subgroup"
@@ -766,6 +777,29 @@ export const SPCStatsView: React.FC = () => {
                       onChange={(e) => setSubgroupSize(Number(e.target.value))}
                       className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
                     />
+                  </div>
+                )}
+
+                {(chartType === 'p' || chartType === 'np' || chartType === 'u') && (
+                  <div>
+                    <label htmlFor="spc-n-col" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
+                      Variable n Column (optional)
+                    </label>
+                    <select
+                      id="spc-n-col"
+                      value={sampleSizeColumn}
+                      onChange={(e) => setSampleSizeColumn(e.target.value)}
+                      className={LIGHT_INPUT_CLASS}
+                    >
+                      <option value="">Fixed n = {subgroupSize}</option>
+                      {numericCols
+                        .filter((c) => c !== spcColumn)
+                        .map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                    </select>
                   </div>
                 )}
 
@@ -1707,6 +1741,9 @@ export const SPCStatsView: React.FC = () => {
                           ['Expected PPM > USL', capabilityResult.ppm_above_usl_expected.toFixed(1)],
                           ['Expected Total PPM', capabilityResult.ppm_total_expected.toFixed(1)],
                           ['Observed Total PPM', capabilityResult.ppm_observed.toFixed(1)],
+                          ...(capabilityResult.z_bench !== undefined && capabilityResult.z_bench !== null
+                            ? [['Z-Bench (Overall)', capabilityResult.z_bench.toFixed(3)]]
+                            : []),
                         ].map(([k, v]) => (
                           <div key={k} className="flex justify-between border-b border-piw-border/60 pb-1 last:border-0">
                             <dt className="font-sans text-piw-inkMuted">{k}</dt>
@@ -1716,6 +1753,96 @@ export const SPCStatsView: React.FC = () => {
                       </dl>
                     </div>
                   </div>
+
+                  {capabilityResult.confidence_intervals && (
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
+                      <h3 className="mb-2 text-xs font-semibold text-piw-ink">
+                        {Math.round((1 - capabilityResult.confidence_intervals.alpha) * 100)}% Confidence Intervals on Capability Indices (Bissell / χ²)
+                      </h3>
+                      <div className="grid grid-cols-2 gap-2.5 font-mono text-xs sm:grid-cols-4">
+                        <div className="rounded-lg border border-piw-border bg-piw-canvas px-3 py-2">
+                          <div className="font-sans text-[10px] text-piw-inkMuted">Cp CI</div>
+                          <div className="font-semibold text-piw-ink">
+                            {capabilityResult.confidence_intervals.cp
+                              ? `[${capabilityResult.confidence_intervals.cp[0].toFixed(3)}, ${capabilityResult.confidence_intervals.cp[1].toFixed(3)}]`
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-piw-border bg-piw-canvas px-3 py-2">
+                          <div className="font-sans text-[10px] text-piw-inkMuted">Cpk CI</div>
+                          <div className="font-semibold text-piw-accent">
+                            {capabilityResult.confidence_intervals.cpk
+                              ? `[${capabilityResult.confidence_intervals.cpk[0].toFixed(3)}, ${capabilityResult.confidence_intervals.cpk[1].toFixed(3)}]`
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-piw-border bg-piw-canvas px-3 py-2">
+                          <div className="font-sans text-[10px] text-piw-inkMuted">Pp CI</div>
+                          <div className="font-semibold text-piw-ink">
+                            {capabilityResult.confidence_intervals.pp
+                              ? `[${capabilityResult.confidence_intervals.pp[0].toFixed(3)}, ${capabilityResult.confidence_intervals.pp[1].toFixed(3)}]`
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-piw-border bg-piw-canvas px-3 py-2">
+                          <div className="font-sans text-[10px] text-piw-inkMuted">Ppk CI</div>
+                          <div className="font-semibold text-piw-accent">
+                            {capabilityResult.confidence_intervals.ppk
+                              ? `[${capabilityResult.confidence_intervals.ppk[0].toFixed(3)}, ${capabilityResult.confidence_intervals.ppk[1].toFixed(3)}]`
+                              : '—'}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {capabilityResult.distribution_id && capabilityResult.distribution_id.length > 0 && (
+                    <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs overflow-x-auto">
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-xs font-semibold text-piw-ink">
+                          Individual Distribution Identification (Minitab / JMP MLE Benchmark)
+                        </h3>
+                        <span className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">
+                          Best Fit (Lowest AIC):{' '}
+                          {capabilityResult.distribution_id.find((c) => c.is_best_fit)?.distribution ??
+                            capabilityResult.distribution_id[0].distribution}
+                        </span>
+                      </div>
+                      <table className="w-full text-left text-xs">
+                        <thead>
+                          <tr className="border-b border-piw-border text-[10px] uppercase text-piw-inkMuted">
+                            <th className="py-1.5">Distribution</th>
+                            <th className="py-1.5 text-right">AIC</th>
+                            <th className="py-1.5 text-right">AD (A²)</th>
+                            <th className="py-1.5 text-right">Pp</th>
+                            <th className="py-1.5 text-right">Ppk</th>
+                            <th className="py-1.5 text-right">Z-Bench</th>
+                            <th className="py-1.5 text-right">Expected PPM</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-piw-border font-mono">
+                          {capabilityResult.distribution_id.map((cand) => (
+                            <tr key={cand.distribution} className={cand.is_best_fit ? 'bg-emerald-50/60 font-semibold' : ''}>
+                              <td className="py-1.5 font-sans">
+                                {cand.distribution}
+                                {cand.is_best_fit && (
+                                  <span className="ml-1.5 rounded bg-emerald-600 px-1.5 py-0.5 text-[9px] font-bold text-white">
+                                    BEST
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-1.5 text-right">{cand.aic.toFixed(2)}</td>
+                              <td className="py-1.5 text-right">{cand.ad_statistic.toFixed(3)}</td>
+                              <td className="py-1.5 text-right">{cand.pp !== null ? cand.pp.toFixed(3) : '—'}</td>
+                              <td className="py-1.5 text-right">{cand.ppk !== null ? cand.ppk.toFixed(3) : '—'}</td>
+                              <td className="py-1.5 text-right">{cand.z_bench !== null ? cand.z_bench.toFixed(3) : '—'}</td>
+                              <td className="py-1.5 text-right">{cand.ppm_expected.toFixed(1)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -1733,6 +1860,35 @@ export const SPCStatsView: React.FC = () => {
           {/* TAB 3: REGRESSION & CORRELATION */}
           {tab === 'regression' && (
             <div className="space-y-5">
+              <div className="inline-flex rounded-lg border border-piw-border bg-piw-canvas p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setRegMode('ols')}
+                  className={`rounded-md px-3 py-1.5 font-medium transition-colors ${
+                    regMode === 'ols'
+                      ? 'bg-piw-surface font-semibold text-piw-ink shadow-xs'
+                      : 'text-piw-inkSecondary hover:text-piw-ink'
+                  }`}
+                >
+                  OLS Multiple Linear Regression
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRegMode('logistic')}
+                  className={`rounded-md px-3 py-1.5 font-medium transition-colors ${
+                    regMode === 'logistic'
+                      ? 'bg-piw-surface font-semibold text-piw-ink shadow-xs'
+                      : 'text-piw-inkSecondary hover:text-piw-ink'
+                  }`}
+                >
+                  Binary Logistic Regression (Odds Ratios &amp; ROC)
+                </button>
+              </div>
+
+              {regMode === 'logistic' && <LogisticRegressionPanel />}
+
+              {regMode === 'ols' && (
+              <>
               {/* Config Bar */}
               <section className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
                 <div className="mb-3 flex flex-wrap items-end justify-between gap-4">
@@ -1903,6 +2059,18 @@ export const SPCStatsView: React.FC = () => {
                                 regressionResult.diagnostics.outlier_count === 1 ? '' : 's'
                               } (|z| > 3)`}
                         </span>
+                        {regressionResult.diagnostics.max_cooks_d !== undefined && (
+                          <span
+                            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-mono text-[11px] font-semibold tabular-nums ${
+                              (regressionResult.diagnostics.high_influence_count ?? 0) === 0
+                                ? 'border-emerald-200 bg-emerald-50 text-piw-nominal'
+                                : 'border-amber-200 bg-amber-50 text-amber-800'
+                            }`}
+                          >
+                            Max Cook&apos;s D = {regressionResult.diagnostics.max_cooks_d.toFixed(3)} ·{' '}
+                            {regressionResult.diagnostics.high_influence_count ?? 0} High-Influence
+                          </span>
+                        )}
                       </div>
 
                       {regressionResult.diagnostics.outlier_indices.length > 0 && (
@@ -2203,6 +2371,8 @@ export const SPCStatsView: React.FC = () => {
                     </div>
                   </div>
                 </>
+              )}
+              </>
               )}
             </div>
           )}

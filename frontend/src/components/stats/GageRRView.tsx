@@ -4,12 +4,14 @@ import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { GageRRResult } from '../../types';
 import { PlotlyChart } from '../common/PlotlyChart';
+import { AttributeAgreementPanel, ReliabilitySurvivalPanel } from './ReliabilityAndAttributePanel';
 
 export const GageRRView: React.FC = () => {
   const dataset = useWorkbenchStore((s) => s.dataset);
   const allCols = useMemo(() => dataset?.columns ?? [], [dataset]);
   const numericCols = useMemo(() => allCols.filter((c) => c.is_numeric).map((c) => c.name), [allCols]);
 
+  const [subMode, setSubMode] = useState<'gage' | 'attribute' | 'reliability'>('gage');
   const [partCol, setPartCol] = useState(allCols[0]?.name || '');
   const [opCol, setOpCol] = useState(allCols[1]?.name || '');
   const [measCol, setMeasCol] = useState(numericCols[numericCols.length - 1] || '');
@@ -51,6 +53,34 @@ export const GageRRView: React.FC = () => {
 
   return (
     <div className="space-y-4">
+      <div className="inline-flex rounded-lg border border-piw-border bg-piw-canvas p-0.5 text-xs">
+        {(
+          [
+            { id: 'gage', label: 'Crossed Gage R&R (Variable)' },
+            { id: 'attribute', label: "Attribute Agreement (Fleiss' κ)" },
+            { id: 'reliability', label: 'Reliability & Weibull Survival' },
+          ] as const
+        ).map((m) => (
+          <button
+            key={m.id}
+            type="button"
+            onClick={() => setSubMode(m.id)}
+            className={`rounded-md px-3 py-1.5 font-medium transition-colors ${
+              subMode === m.id
+                ? 'bg-piw-surface font-semibold text-piw-ink shadow-xs'
+                : 'text-piw-inkSecondary hover:text-piw-ink'
+            }`}
+          >
+            {m.label}
+          </button>
+        ))}
+      </div>
+
+      {subMode === 'attribute' && <AttributeAgreementPanel />}
+      {subMode === 'reliability' && <ReliabilitySurvivalPanel />}
+
+      {subMode === 'gage' && (
+      <>
       <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5">
         <div className="mb-3 flex items-center gap-2">
           <Gauge className="h-4 w-4 text-piw-accent" />
@@ -359,7 +389,50 @@ export const GageRRView: React.FC = () => {
               </tbody>
             </table>
           </div>
+
+          {/* Two-Way ANOVA Table (AIAG 4th Ed.) */}
+          {result.anova_table && result.anova_table.length > 0 && (
+            <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5">
+              <div className="mb-2 text-xs font-bold text-piw-ink">
+                Two-Way ANOVA Table (AIAG 4th Ed.)
+              </div>
+              <table className="w-full text-left text-[11px]">
+                <thead className="border-b border-piw-border text-[10px] uppercase text-piw-inkMuted">
+                  <tr>
+                    <th className="py-1.5">Source</th>
+                    <th className="py-1.5 text-right">DF</th>
+                    <th className="py-1.5 text-right">SS</th>
+                    <th className="py-1.5 text-right">MS</th>
+                    <th className="py-1.5 text-right">F</th>
+                    <th className="py-1.5 text-right">p-value</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 font-mono">
+                  {result.anova_table.map((row) => (
+                    <tr key={row.source}>
+                      <td className="py-1.5 font-sans font-medium text-piw-ink">{row.source}</td>
+                      <td className="py-1.5 text-right">{row.df}</td>
+                      <td className="py-1.5 text-right">{row.ss.toFixed(5)}</td>
+                      <td className="py-1.5 text-right">{row.ms.toFixed(5)}</td>
+                      <td className="py-1.5 text-right">
+                        {row.f_stat !== null ? row.f_stat.toFixed(4) : '—'}
+                      </td>
+                      <td className="py-1.5 text-right font-semibold">
+                        {row.p_value !== null
+                          ? row.p_value < 0.0001
+                            ? '< 0.0001'
+                            : row.p_value.toFixed(5)
+                          : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
+      )}
+      </>
       )}
     </div>
   );

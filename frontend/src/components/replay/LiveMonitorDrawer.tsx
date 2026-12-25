@@ -39,9 +39,13 @@ function buildTagAlarmLimitsFromRegistry() {
 
 function formatAlarmCsv(alarms: LiveAlarmRecord[]): string {
   const header = 'id,tagId,column,severity,state,value,limit,message,triggeredAt,acknowledgedAt,shelvedUntil';
+  const formulaPrefixes = new Set(['=', '+', '-', '@', '\t', '\r']);
   const esc = (v: unknown) => {
-    const s = v === null || v === undefined ? '' : String(v);
-    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    let s = v === null || v === undefined ? '' : String(v);
+    if (s.length > 0 && formulaPrefixes.has(s[0])) {
+      s = `'${s}`;
+    }
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   return [
     header,

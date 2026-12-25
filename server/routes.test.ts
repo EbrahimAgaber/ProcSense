@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
-import * as XLSX from 'xlsx';
+import { readSheet } from 'read-excel-file/node';
 import { createApiApp } from '../server.ts';
 
 async function startTestServer(): Promise<{ baseUrl: string; close: () => Promise<void> }> {
@@ -125,14 +125,16 @@ test('HTTP API enforces authentication, multi-tenant isolation, validation, zip-
     const xlsxBuf = Buffer.from(await exportXlsx.arrayBuffer());
     assert.equal(xlsxBuf[0], 0x50);
     assert.equal(xlsxBuf[1], 0x4b);
-    const wb = XLSX.read(xlsxBuf, { type: 'buffer' });
-    assert.ok(wb.SheetNames.includes('Dataset'));
-    const sheetRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets.Dataset);
-    assert.equal(sheetRows.length, 2);
-    assert.equal(sheetRows[0].tag, 'TT-101');
-    assert.equal(sheetRows[0].val, 320);
-    assert.ok(String(sheetRows[0].note).startsWith("'=CMD"));
-    assert.ok(String(sheetRows[1].note).startsWith("'+SUM"));
+    const rowsMatrix = await readSheet(xlsxBuf, 'Dataset');
+    assert.equal(rowsMatrix.length, 3); // header + 2 data rows
+    const headers = rowsMatrix[0].map((v) => String(v));
+    const idxTag = headers.indexOf('tag');
+    const idxVal = headers.indexOf('val');
+    const idxNote = headers.indexOf('note');
+    assert.equal(rowsMatrix[1][idxTag], 'TT-101');
+    assert.equal(rowsMatrix[1][idxVal], 320);
+    assert.ok(String(rowsMatrix[1][idxNote]).startsWith("'=CMD"));
+    assert.ok(String(rowsMatrix[2][idxNote]).startsWith("'+SUM"));
 
     // Tenant A can list and delete its own dataset
     const listA = await fetch(`${srv.baseUrl}/api/data`, { headers: headersA });

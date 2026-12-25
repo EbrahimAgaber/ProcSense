@@ -1028,6 +1028,263 @@ export const StreamFlagNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, da
   );
 });
 
+export const AutoclaveNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
+  return (
+    <div
+      style={cardStyle}
+      className={`relative flex flex-col items-center rounded-xl border px-3 py-2 ${ring} ${pulseClass} ${
+        isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
+      }`}
+    >
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      <svg width="72" height="74" viewBox="0 0 72 74">
+        <rect x="14" y="14" width="44" height="8" rx="2" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <path d="M18 22 L18 54 A18 14 0 0 0 54 54 L54 22 Z" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <line x1="36" y1="6" x2="36" y2="54" stroke={stroke} strokeWidth={strokeWidth} />
+        <line x1="26" y1="48" x2="46" y2="48" stroke={stroke} strokeWidth={strokeWidth} />
+        <circle cx="22" cy="18" r="1.8" fill={stroke} />
+        <circle cx="50" cy="18" r="1.8" fill={stroke} />
+      </svg>
+      <div className="text-center leading-tight">
+        <div style={getTagTextStyle(resolved)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
+      </div>
+    </div>
+  );
+});
+
+export const FixedBedReactorNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
+  return (
+    <div
+      style={cardStyle}
+      className={`relative flex flex-col items-center rounded-xl border px-3 py-2 ${ring} ${pulseClass} ${
+        isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
+      }`}
+    >
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      <svg width="56" height="76" viewBox="0 0 56 76">
+        <rect x="14" y="8" width="28" height="60" rx="10" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <line x1="14" y1="24" x2="42" y2="24" stroke={stroke} strokeWidth="1.2" strokeDasharray="3 2" />
+        <line x1="14" y1="52" x2="42" y2="52" stroke={stroke} strokeWidth="1.2" strokeDasharray="3 2" />
+        <line x1="16" y1="26" x2="40" y2="50" stroke={isBlueprint ? '#0369a1' : '#38bdf8'} strokeWidth="1.2" />
+        <line x1="40" y1="26" x2="16" y2="50" stroke={isBlueprint ? '#0369a1' : '#38bdf8'} strokeWidth="1.2" />
+      </svg>
+      <div className="text-center leading-tight">
+        <div style={getTagTextStyle(resolved)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
+      </div>
+    </div>
+  );
+});
+
+export const MfcNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
+  return (
+    <div
+      style={cardStyle}
+      className={`relative flex flex-col items-center rounded-lg border px-2.5 py-1.5 ${ring} ${pulseClass} ${
+        isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
+      }`}
+    >
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      <svg width="62" height="38" viewBox="0 0 62 38">
+        <rect x="6" y="7" width="50" height="24" rx="4" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <text x="31" y="23" textAnchor="middle" fontSize="10" fontWeight="700" fontFamily="monospace" fill={stroke}>
+          MFC
+        </text>
+      </svg>
+      <div className="text-center leading-tight">
+        <div style={getTagTextStyle(resolved, -1)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
+      </div>
+    </div>
+  );
+});
+
+export const SyringePumpNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
+  return (
+    <div
+      style={cardStyle}
+      className={`relative flex flex-col items-center rounded-lg border px-2.5 py-1.5 ${ring} ${pulseClass} ${
+        isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
+      }`}
+    >
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      <svg width="68" height="38" viewBox="0 0 68 38">
+        <line x1="6" y1="19" x2="18" y2="19" stroke={stroke} strokeWidth={strokeWidth} />
+        <line x1="6" y1="12" x2="6" y2="26" stroke={stroke} strokeWidth={strokeWidth} />
+        <rect x="18" y="10" width="32" height="18" rx="2" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <line x1="25" y1="10" x2="25" y2="28" stroke={stroke} strokeWidth="1.2" />
+        <polygon points="50,15 62,19 50,23" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+      </svg>
+      <div className="text-center leading-tight">
+        <div style={getTagTextStyle(resolved, -1)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
+      </div>
+    </div>
+  );
+});
+
+export const GcAnalyzerNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
+  return (
+    <div
+      style={cardStyle}
+      className={`relative flex flex-col items-center rounded-xl border px-2.5 py-2 ${ring} ${pulseClass} ${
+        isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
+      }`}
+    >
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      <svg width="68" height="46" viewBox="0 0 68 46">
+        <rect x="6" y="6" width="56" height="34" rx="4" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <polyline
+          points="12,32 20,32 24,14 28,32 36,32 41,20 46,32 56,32"
+          fill="none"
+          stroke={isBlueprint ? '#059669' : '#34d399'}
+          strokeWidth="1.8"
+        />
+      </svg>
+      <div className="text-center leading-tight">
+        <div style={getTagTextStyle(resolved, -1)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
+      </div>
+    </div>
+  );
+});
+
+export const TubeFurnaceNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
+  return (
+    <div
+      style={cardStyle}
+      className={`relative flex flex-col items-center rounded-xl border px-2.5 py-2 ${ring} ${pulseClass} ${
+        isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
+      }`}
+    >
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      <svg width="74" height="46" viewBox="0 0 74 46">
+        <rect x="10" y="6" width="54" height="34" rx="4" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <line x1="2" y1="23" x2="72" y2="23" stroke={stroke} strokeWidth="2.2" />
+        <polyline points="16,12 22,16 28,12 34,16 40,12 46,16 52,12 58,16" fill="none" stroke="#d97706" strokeWidth="1.5" />
+        <polyline points="16,34 22,30 28,34 34,30 40,34 46,30 52,34 58,30" fill="none" stroke="#d97706" strokeWidth="1.5" />
+      </svg>
+      <div className="text-center leading-tight">
+        <div style={getTagTextStyle(resolved, -1)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
+      </div>
+    </div>
+  );
+});
+
+export const CondenserNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
+  return (
+    <div
+      style={cardStyle}
+      className={`relative flex flex-col items-center rounded-xl border px-2.5 py-2 ${ring} ${pulseClass} ${
+        isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
+      }`}
+    >
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      <svg width="54" height="64" viewBox="0 0 54 64">
+        <rect x="14" y="8" width="26" height="48" rx="6" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <path
+          d="M27 4 L27 14 C34 17 20 23 27 27 C34 31 20 37 27 41 C34 45 20 51 27 54 L27 60"
+          fill="none"
+          stroke={isBlueprint ? '#0284c7' : '#38bdf8'}
+          strokeWidth="1.8"
+        />
+      </svg>
+      <div className="text-center leading-tight">
+        <div style={getTagTextStyle(resolved, -1)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
+      </div>
+    </div>
+  );
+});
+
+export const GasCylinderNode: React.FC<NodeProps<PIDNode>> = React.memo(({ id, data, selected }) => {
+  const { overlay, isBlueprint, resolved } = useNodeLiveStatus(id, data.visualStyle);
+  const { ring, stroke, fill, strokeWidth, pulseClass, cardStyle } = getStatusClasses(
+    overlay,
+    isBlueprint,
+    Boolean(selected),
+    resolved
+  );
+  return (
+    <div
+      style={cardStyle}
+      className={`relative flex flex-col items-center rounded-xl border px-2.5 py-2 ${ring} ${pulseClass} ${
+        isBlueprint ? 'bg-white text-slate-900 shadow-card' : 'bg-slate-800 text-slate-100 shadow-md'
+      }`}
+    >
+      <AlarmBadge overlay={overlay} />
+      <PortHandles />
+      <svg width="46" height="68" viewBox="0 0 46 68">
+        <rect x="19" y="4" width="8" height="8" rx="1" fill={fill} stroke={stroke} strokeWidth="1.4" />
+        <path d="M12 24 C12 14 34 14 34 24 L34 60 L12 60 Z" fill={fill} stroke={stroke} strokeWidth={strokeWidth} />
+        <line x1="12" y1="32" x2="34" y2="32" stroke={stroke} strokeWidth="1.2" />
+      </svg>
+      <div className="text-center leading-tight">
+        <div style={getTagTextStyle(resolved, -1)}>{data.tagId}</div>
+        <div style={getLabelTextStyle(resolved, isBlueprint)}>{data.label}</div>
+      </div>
+    </div>
+  );
+});
+
 export const PID_NODE_TYPES = {
   cstr: CSTRNode,
   column: ColumnNode,
@@ -1050,6 +1307,14 @@ export const PID_NODE_TYPES = {
   boiler: BoilerNode,
   flare: FlareNode,
   streamFlag: StreamFlagNode,
+  autoclave: AutoclaveNode,
+  fixedBedReactor: FixedBedReactorNode,
+  mfc: MfcNode,
+  syringePump: SyringePumpNode,
+  gcAnalyzer: GcAnalyzerNode,
+  tubeFurnace: TubeFurnaceNode,
+  condenser: CondenserNode,
+  gasCylinder: GasCylinderNode,
 };
 
 export const ISA_NODE_TYPES = PID_NODE_TYPES;

@@ -95,7 +95,12 @@ export function validateFlowsheetPayload(
       if (nErr) return { ok: false, error: nErr };
       const eErr = validateEdgeArray(sh.edges, `sheets[${sIdx}].edges`);
       if (eErr) return { ok: false, error: eErr };
-      const discipline = sh.discipline === 'pfd' ? 'pfd' : 'pid';
+      const discipline =
+        sh.discipline === 'pfd'
+          ? 'pfd'
+          : sh.discipline === 'experimental'
+            ? 'experimental'
+            : 'pid';
       const tb = isPlainObject(sh.titleBlock)
         ? createDefaultTitleBlock(sh.titleBlock as Partial<DrawingTitleBlock>)
         : createDefaultTitleBlock({

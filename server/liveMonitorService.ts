@@ -75,6 +75,7 @@ export interface LiveOnlineScore {
     isAlarmed: boolean;
     topSensor: string | null;
   };
+  pcaError?: string;
   pls?: {
     modelId: string;
     modelName: string;
@@ -84,6 +85,7 @@ export interface LiveOnlineScore {
     t2Limit: number;
     extrapolating: boolean;
   };
+  plsError?: string;
 }
 
 export interface LiveTickEvent {
@@ -190,8 +192,11 @@ class HttpPushTelemetryAdapter implements ITelemetryAdapter {
   }
 }
 
-const MAX_NDJSON_BYTES = 10 * 1024 * 1024; // 10 MB per live stream before rotation
+const MAX_NDJSON_BYTES = 10 * 1024 * 1024; // 10 MB per live stream segment before rotation to .prev.ndjson
 const IDLE_SIMULATOR_TTL_MS = 30 * 60 * 1000; // 30 min idle auto-stop when no SSE listeners attached
+const IDLE_HTTP_PUSH_TTL_MS = 24 * 60 * 60 * 1000; // 24 h idle reap for abandoned http_push streams
+const MAX_GLOBAL_STREAMS = 50;
+const ALARM_DEADBAND_FRACTION = 0.01; // 1% hysteresis band to prevent alarm chattering at limit boundaries
 
 interface LiveStreamContext {
   streamId: string;
@@ -223,22 +228,43 @@ interface LiveStreamContext {
 
 function evaluateLimitSeverity(
   val: number | null,
-  lim: TagAlarmLimit
+  lim: TagAlarmLimit,
+  previousSeverity?: LiveAlarmSeverity
 ): { severity: LiveAlarmSeverity; limit: number | null; message: string } {
   if (val === null || !Number.isFinite(val)) {
     return { severity: 'bad_quality', limit: null, message: `${lim.tag_id} bad / missing signal` };
   }
-  if (lim.hihi !== null && lim.hihi !== undefined && val >= lim.hihi) {
-    return { severity: 'hihi', limit: lim.hihi, message: `${lim.tag_id} exceeded HIHI (${lim.hihi})` };
+  const hiRef = lim.hihi ?? lim.hi ?? null;
+  const loRef = lim.lolo ?? lim.lo ?? null;
+  const span =
+    hiRef !== null && loRef !== null && hiRef > loRef
+      ? hiRef - loRef
+      : Math.max(Math.abs(hiRef ?? loRef ?? 1), 1);
+  const deadband = span * ALARM_DEADBAND_FRACTION;
+
+  if (lim.hihi !== null && lim.hihi !== undefined) {
+    const threshold = previousSeverity === 'hihi' ? lim.hihi - deadband : lim.hihi;
+    if (val >= threshold) {
+      return { severity: 'hihi', limit: lim.hihi, message: `${lim.tag_id} exceeded HIHI (${lim.hihi})` };
+    }
   }
-  if (lim.lolo !== null && lim.lolo !== undefined && val <= lim.lolo) {
-    return { severity: 'lolo', limit: lim.lolo, message: `${lim.tag_id} fell below LOLO (${lim.lolo})` };
+  if (lim.lolo !== null && lim.lolo !== undefined) {
+    const threshold = previousSeverity === 'lolo' ? lim.lolo + deadband : lim.lolo;
+    if (val <= threshold) {
+      return { severity: 'lolo', limit: lim.lolo, message: `${lim.tag_id} fell below LOLO (${lim.lolo})` };
+    }
   }
-  if (lim.hi !== null && lim.hi !== undefined && val >= lim.hi) {
-    return { severity: 'hi', limit: lim.hi, message: `${lim.tag_id} exceeded HI (${lim.hi})` };
+  if (lim.hi !== null && lim.hi !== undefined) {
+    const threshold = previousSeverity === 'hi' || previousSeverity === 'hihi' ? lim.hi - deadband : lim.hi;
+    if (val >= threshold) {
+      return { severity: 'hi', limit: lim.hi, message: `${lim.tag_id} exceeded HI (${lim.hi})` };
+    }
   }
-  if (lim.lo !== null && lim.lo !== undefined && val <= lim.lo) {
-    return { severity: 'lo', limit: lim.lo, message: `${lim.tag_id} fell below LO (${lim.lo})` };
+  if (lim.lo !== null && lim.lo !== undefined) {
+    const threshold = previousSeverity === 'lo' || previousSeverity === 'lolo' ? lim.lo + deadband : lim.lo;
+    if (val <= threshold) {
+      return { severity: 'lo', limit: lim.lo, message: `${lim.tag_id} fell below LO (${lim.lo})` };
+    }
   }
   return { severity: 'normal', limit: null, message: '' };
 }
@@ -263,15 +289,12 @@ export class LiveMonitorHub {
       this.liveDir = null;
     }
 
-    // Periodically reap orphaned simulator streams with zero subscribers to prevent runaway timers/disk usage
+    // Periodically reap orphaned simulator and stale http_push streams to prevent runaway timers/memory leaks
     this.reaperTimer = setInterval(() => {
       const now = Date.now();
       for (const [id, ctx] of this.streams.entries()) {
-        if (
-          ctx.kind !== 'http_push' &&
-          ctx.listeners.size === 0 &&
-          now - ctx.lastClientActivityMs > IDLE_SIMULATOR_TTL_MS
-        ) {
+        const ttl = ctx.kind === 'http_push' ? IDLE_HTTP_PUSH_TTL_MS : IDLE_SIMULATOR_TTL_MS;
+        if (ctx.listeners.size === 0 && now - ctx.lastClientActivityMs > ttl) {
           this.stopAndDeleteStream(id);
         }
       }
@@ -300,6 +323,11 @@ export class LiveMonitorHub {
   }
 
   async createStream(params: CreateLiveStreamParams): Promise<LiveStreamSummary> {
+    if (this.streams.size >= MAX_GLOBAL_STREAMS) {
+      throw new ValidationError(
+        `Maximum global limit of ${MAX_GLOBAL_STREAMS} active live monitoring streams reached.`
+      );
+    }
     // Limit active streams per session to 5 to avoid runaway timers
     let sessionCount = 0;
     for (const st of this.streams.values()) {
@@ -378,6 +406,9 @@ export class LiveMonitorHub {
     ctx.seq += 1;
     const ts = sample.timestamp || new Date().toISOString();
     ctx.lastTickAt = ts;
+    if (ctx.kind === 'http_push') {
+      ctx.lastClientActivityMs = Date.now();
+    }
 
     const row: Record<string, CellValue> = {
       timestamp: ts,
@@ -392,6 +423,7 @@ export class LiveMonitorHub {
 
     if (ctx.ndjsonPath) {
       const targetPath = ctx.ndjsonPath;
+      const rotatedPath = `${targetPath.replace(/\.ndjson$/, '')}.prev.ndjson`;
       const line = `${JSON.stringify(row)}\n`;
       const lineBytes = Buffer.byteLength(line, 'utf8');
       const shouldRotate = ctx.ndjsonBytes + lineBytes > MAX_NDJSON_BYTES;
@@ -400,6 +432,8 @@ export class LiveMonitorHub {
         .then(async () => {
           if (!ctx.running) return;
           if (shouldRotate) {
+            // Preserve the completed segment as .prev.ndjson instead of destructively wiping telemetry
+            await fs.promises.rename(targetPath, rotatedPath).catch(() => {});
             await fs.promises.writeFile(targetPath, line, 'utf8');
           } else {
             await fs.promises.appendFile(targetPath, line, 'utf8');
@@ -410,7 +444,7 @@ export class LiveMonitorHub {
         });
     }
 
-    // 1. Evaluate ISA-18.2 Alarm Limits & Frozen Sensors
+    // 1. Evaluate ISA-18.2 Alarm Limits (with hysteresis deadband) & Frozen Sensors
     const nowMs = Date.now();
     for (const lim of ctx.alarmLimits) {
       const raw = row[lim.column];
@@ -433,16 +467,19 @@ export class LiveMonitorHub {
         }
       }
 
+      const alarmKey = lim.tag_id;
+      const existing = ctx.alarmsByKey.get(alarmKey);
+      const prevSeverity =
+        existing && existing.state !== 'NORMAL' ? existing.severity : undefined;
+
       const evalRes = isFrozen
         ? {
             severity: 'frozen' as LiveAlarmSeverity,
             limit: null,
             message: `${lim.tag_id} sensor flatlined (frozen at ${numVal})`,
           }
-        : evaluateLimitSeverity(numVal, lim);
+        : evaluateLimitSeverity(numVal, lim, prevSeverity);
 
-      const alarmKey = lim.tag_id;
-      const existing = ctx.alarmsByKey.get(alarmKey);
       const isShelved =
         existing?.shelvedUntil ? new Date(existing.shelvedUntil).getTime() > nowMs : false;
 
@@ -518,8 +555,8 @@ export class LiveMonitorHub {
               topSensor: res.top_rbc_sensors[last] || null,
             };
           }
-        } catch {
-          // Missing model feature columns in current stream -> skip silently
+        } catch (err) {
+          score.pcaError = err instanceof Error ? err.message : 'Online PCA scoring failed.';
         }
       }
       if (ctx.plsModel) {
@@ -542,11 +579,11 @@ export class LiveMonitorHub {
               extrapolating: Boolean(res.extrapolation_flags[last]),
             };
           }
-        } catch {
-          // Missing feature columns -> skip silently
+        } catch (err) {
+          score.plsError = err instanceof Error ? err.message : 'Online PLS scoring failed.';
         }
       }
-      if (!score.pca && !score.pls) score = null;
+      if (!score.pca && !score.pls && !score.pcaError && !score.plsError) score = null;
     }
 
     const activeAlarms = Array.from(ctx.alarmsByKey.values()).filter((a) => a.state !== 'NORMAL');
@@ -682,6 +719,11 @@ export class LiveMonitorHub {
   getAlarmJournal(streamId: string, sessionId?: string): LiveAlarmRecord[] {
     const ctx = this.getOwnedStream(streamId, sessionId);
     return ctx.alarmJournal.slice(0, 200);
+  }
+
+  getActiveAlarms(streamId: string, sessionId?: string): LiveAlarmRecord[] {
+    const ctx = this.getOwnedStream(streamId, sessionId);
+    return Array.from(ctx.alarmsByKey.values()).filter((a) => a.state !== 'NORMAL');
   }
 
   getRecentRows(streamId: string, limit = 200, sessionId?: string): Record<string, CellValue>[] {

@@ -1216,7 +1216,10 @@ export function boxCoxTransformValue(x: number, lambda: number, shift = 0): numb
  * Maximum Profile Log-Likelihood Box-Cox transformation estimator over lambda in [-3, 3].
  * Automatically applies a minimal positive shift if any observation <= 0.
  */
-export function fitOptimalBoxCox(values: number[]): {
+export function fitOptimalBoxCox(
+  values: number[],
+  minBound?: number | null
+): {
   lambda: number;
   roundedLambda: number;
   shift: number;
@@ -1229,7 +1232,11 @@ export function fitOptimalBoxCox(values: number[]): {
   }
   let minVal = Infinity;
   for (const v of values) if (v < minVal) minVal = v;
-  const shift = minVal <= 0 ? Math.abs(minVal) + 1.0 : 0;
+  const effectiveMin =
+    minBound !== undefined && minBound !== null && Number.isFinite(minBound)
+      ? Math.min(minVal, minBound)
+      : minVal;
+  const shift = effectiveMin <= 0 ? Math.abs(effectiveMin) + 1.0 : 0;
   const shifted = values.map((v) => v + shift);
   const sumLog = shifted.reduce((s, v) => s + Math.log(v), 0);
 

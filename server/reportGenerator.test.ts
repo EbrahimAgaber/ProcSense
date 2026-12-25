@@ -77,14 +77,15 @@ describe('P0-5: Branded Diagnostic Audit Report Generator (HTML Security & Air-G
     assert.equal(html.includes('4. Fault Detection'), false);
     assert.equal(html.includes('5. Statistical Process Control'), false);
     assert.equal(html.includes('6. Design of Experiments'), false);
-    // Must include executive summary, tag registry, VALIDATION.md, and regulatory provenance block
+    // Must include executive summary, tag registry, VALIDATION.md, and engineering provenance block
     assert.ok(html.includes('1. Executive Summary'));
     assert.ok(html.includes('2. Process Flowsheet'));
     assert.ok(html.includes('VALIDATION.md'));
-    assert.ok(html.includes('8. Regulatory Provenance'));
+    assert.ok(html.includes('8. Engineering Provenance'));
+    assert.ok(html.includes('Not validated for 21 CFR Part 11'));
   });
 
-  it('includes 21 CFR Part 11 provenance/sign-off, PLS DModX, noise stress-test, SPC ACF1, DOE aliasing, and chartSnapshots', () => {
+  it('includes provenance/sign-off, PLS DModX, noise stress-test, SPC ACF1, DOE aliasing, and chartSnapshots', () => {
     const config: AuditReportConfig = {
       reportTitle: 'CSTR Q4 Regulatory Audit',
       clientPlantName: 'Gulf Coast Petrochemicals',

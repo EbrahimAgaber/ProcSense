@@ -21,9 +21,17 @@ export type PIDNodeKind =
   | 'filter'
   | 'boiler'
   | 'flare'
-  | 'streamFlag';
+  | 'streamFlag'
+  | 'autoclave'
+  | 'fixedBedReactor'
+  | 'mfc'
+  | 'syringePump'
+  | 'gcAnalyzer'
+  | 'tubeFurnace'
+  | 'condenser'
+  | 'gasCylinder';
 
-export type SheetDiscipline = 'pfd' | 'pid';
+export type SheetDiscipline = 'pfd' | 'pid' | 'experimental';
 
 export interface DrawingTitleBlock {
   drawingNumber: string;
@@ -116,7 +124,7 @@ export type FontFamilyKey = 'jakarta' | 'inter' | 'mono' | 'arial' | 'georgia';
 
 export type RibbonTabId = 'home' | 'pid' | 'analytics' | 'view';
 
-export type FddSubTab = 'pca' | 'pls' | 'supervised' | 'noise';
+export type FddSubTab = 'pca' | 'pls' | 'batch' | 'control' | 'supervised' | 'noise';
 
 export type StatsSubTab = 'spc' | 'capability' | 'hypothesis' | 'msa' | 'regression' | 'graph';
 
@@ -450,6 +458,26 @@ export interface CapabilityResult {
     pp_transformed: number | null;
     ppk_transformed: number | null;
   };
+  z_bench?: number | null;
+  confidence_intervals?: {
+    alpha: number;
+    cp: [number, number] | null;
+    cpk: [number, number] | null;
+    pp: [number, number] | null;
+    ppk: [number, number] | null;
+  };
+  distribution_id?: Array<{
+    distribution: 'Normal' | 'Lognormal' | 'Weibull' | 'Gamma' | 'Exponential';
+    parameters: Record<string, number>;
+    ad_statistic: number;
+    log_likelihood: number;
+    aic: number;
+    pp: number | null;
+    ppk: number | null;
+    ppm_expected: number;
+    z_bench: number | null;
+    is_best_fit: boolean;
+  }>;
 }
 
 export type HypothesisTestType =
@@ -457,6 +485,7 @@ export type HypothesisTestType =
   | 'two_sample_t'
   | 'paired_t'
   | 'one_way_anova'
+  | 'welch_anova'
   | 'two_way_anova'
   | 'mann_whitney'
   | 'kruskal_wallis'
@@ -627,12 +656,165 @@ export interface RegressionResult {
   row_indices: number[];
   correlation_labels: string[];
   correlation_matrix: number[][];
+  cooks_d?: number[];
+  leverage?: number[];
+  pred_ci_low?: number[];
+  pred_ci_high?: number[];
   diagnostics?: {
     durbin_watson: number;
     autocorrelation_flag: 'positive' | 'negative' | 'none';
     outlier_count: number;
     outlier_indices: number[];
+    max_cooks_d?: number;
+    high_influence_count?: number;
+    high_influence_indices?: number[];
+    leverage_threshold?: number;
   };
+}
+
+export interface ReliabilityResult {
+  time_column: string;
+  event_column: string | null;
+  n_total: number;
+  n_events: number;
+  n_censored: number;
+  median_survival: number | null;
+  km_curve: Array<{
+    time: number;
+    at_risk: number;
+    events: number;
+    censored: number;
+    survival: number;
+    ci_low: number;
+    ci_high: number;
+  }>;
+  weibull: {
+    shape_beta: number;
+    scale_eta: number;
+    mtbf: number;
+    b10_life: number;
+    b50_life: number;
+    b90_life: number;
+    log_likelihood: number;
+    failure_regime: string;
+    curve_t: number[];
+    curve_survival: number[];
+    curve_hazard: number[];
+  };
+}
+
+export interface LogisticRegressionResult {
+  target_column: string;
+  positive_label: string;
+  predictor_columns: string[];
+  n: number;
+  n_positive: number;
+  n_negative: number;
+  log_likelihood: number;
+  null_log_likelihood: number;
+  mcfadden_r2: number;
+  aic: number;
+  roc_auc: number;
+  accuracy: number;
+  coefficients: Array<{
+    term: string;
+    estimate: number;
+    std_error: number;
+    wald_z: number;
+    p_value: number;
+    odds_ratio: number | null;
+    or_ci_low: number | null;
+    or_ci_high: number | null;
+    significant: boolean;
+  }>;
+  roc_fpr: number[];
+  roc_tpr: number[];
+  confusion_matrix: { tp: number; fp: number; tn: number; fn: number };
+}
+
+export interface AttributeAgreementResult {
+  n_items: number;
+  n_raters: number;
+  rater_columns: string[];
+  categories: string[];
+  fleiss_kappa: number;
+  fleiss_se: number;
+  fleiss_z: number;
+  fleiss_p: number;
+  overall_agreement_pct: number;
+  verdict: string;
+  pairwise_cohen_kappa: Array<{
+    rater_a: string;
+    rater_b: string;
+    kappa: number;
+    agreement_pct: number;
+  }>;
+  vs_reference?: Array<{
+    rater: string;
+    accuracy_pct: number;
+    kappa: number;
+  }>;
+}
+
+export interface CustomOptimalDoeResult {
+  criterion: 'D' | 'I';
+  model_order: RSMModelOrder;
+  n_runs: number;
+  n_terms: number;
+  log_det_xtx: number;
+  d_efficiency_pct: number;
+  avg_pred_variance: number;
+  runs: DOERunRow[];
+}
+
+export interface MonteCarloRsmResult {
+  n_samples: number;
+  mean: number;
+  std: number;
+  p05: number;
+  p50: number;
+  p95: number;
+  defect_rate_pct: number;
+  ppm_below_lsl: number;
+  ppm_above_usl: number;
+  ppm_total: number;
+  cpk_simulated: number | null;
+  histogram_sample: number[];
+}
+
+export interface BatchMpcaResult {
+  batch_id_column: string;
+  feature_columns: string[];
+  n_batches: number;
+  n_reference_batches: number;
+  n_time_slices: number;
+  n_components: number;
+  alpha: number;
+  explained_variance_ratio: number[];
+  t2_ucl: number;
+  spe_ucl: number;
+  anomalous_batches: string[];
+  batches: Array<{
+    batch_id: string;
+    is_reference: boolean;
+    t2: number;
+    spe: number;
+    t2_alarm: boolean;
+    spe_alarm: boolean;
+    anomalous: boolean;
+    scores: number[];
+    top_contributing_tag: string;
+    tag_spe_contributions: Record<string, number>;
+  }>;
+  corridors: Array<{
+    tag: string;
+    progress_pct: number[];
+    mean: number[];
+    upper_3sigma: number[];
+    lower_3sigma: number[];
+    batch_trajectories: Record<string, number[]>;
+  }>;
+  interpretation: string;
 }
 
 // --- Phase 4: DOE & Response Surface Methodology (RSM) ---
@@ -953,4 +1135,98 @@ export interface LiveStreamSummary {
   lastTickAt: string | null;
   activeAlarmsCount: number;
   unackedAlarmsCount: number;
+}
+
+export interface AlarmRationalizationReport {
+  total_events: number;
+  observation_minutes: number;
+  alarms_per_10min: number;
+  alarms_per_hour: number;
+  alarms_per_day_projected: number;
+  peak_10min_count: number;
+  flood_episodes: number;
+  pct_time_in_flood: number;
+  chattering_tags: string[];
+  standing_alarm_count: number;
+  standing_tags: string[];
+  top_bad_actors: Array<{
+    tagId: string;
+    count: number;
+    pct_of_total: number;
+    chattering: boolean;
+  }>;
+  eemua_191_grade: 'Predictable' | 'Robust' | 'Stable' | 'Reactive' | 'Overloaded';
+  recommendations: string[];
+}
+
+export interface PidTuningRule {
+  method: string;
+  controller_type: 'PI' | 'PID';
+  kc: number;
+  tau_i: number;
+  tau_d: number;
+  notes: string;
+}
+
+export interface FopdtIdResult {
+  mv_column: string;
+  pv_column: string;
+  n_samples: number;
+  dt: number;
+  step_index: number;
+  delta_mv: number;
+  kp: number;
+  tau: number;
+  theta: number;
+  r_squared: number;
+  rmse: number;
+  time: number[];
+  pv_actual: number[];
+  pv_fitted: number[];
+  mv: number[];
+  tuning_rules: PidTuningRule[];
+}
+
+export interface PidSimulateResult {
+  time: number[];
+  sp: number[];
+  pv: number[];
+  op: number[];
+  metrics: {
+    rise_time: number | null;
+    settling_time_2pct: number | null;
+    overshoot_pct: number;
+    iae: number;
+    ise: number;
+    itae: number;
+    steady_state_error: number;
+    stable: boolean;
+  };
+  bode: {
+    omega: number[];
+    mag_db: number[];
+    phase_deg: number[];
+    gain_margin_db: number | null;
+    phase_margin_deg: number | null;
+    gain_crossover_rad: number | null;
+    phase_crossover_rad: number | null;
+  };
+}
+
+export interface ClpmResult {
+  pv_column: string;
+  n_samples: number;
+  mae: number;
+  rmse: number;
+  bias: number;
+  harris_index: number;
+  oscillation_index: number;
+  dominant_period_samples: number | null;
+  op_saturation_pct: number | null;
+  valve_travel_total: number | null;
+  stiction_score: number | null;
+  verdict: string;
+  recommendation: string;
+  error_series: number[];
+  acf: number[];
 }

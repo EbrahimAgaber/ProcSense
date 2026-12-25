@@ -23,6 +23,7 @@ export type HypothesisTestType =
   | 'two_sample_t'
   | 'paired_t'
   | 'one_way_anova'
+  | 'welch_anova'
   | 'two_way_anova'
   | 'mann_whitney'
   | 'kruskal_wallis'
@@ -653,15 +654,27 @@ export function runHypothesisTestCore(
     const pB = fUpperPValue(fB, dfB, dfError);
     const pAB = hasInteraction ? fUpperPValue(fAB, dfAB, dfError) : 1;
     const minP = hasInteraction ? Math.min(pA, pB, pAB) : Math.min(pA, pB);
+    const termCandidates: Array<{ name: string; f: number; dfNum: number; p: number }> = [
+      { name: `F (${groupCol})`, f: fA, dfNum: dfA, p: pA },
+      { name: `F (${colB})`, f: fB, dfNum: dfB, p: pB },
+      ...(hasInteraction ? [{ name: `F (${groupCol} × ${colB})`, f: fAB, dfNum: dfAB, p: pAB }] : []),
+    ];
+    // Pick the most significant term (preferring interaction on ties) so top-level p_value always agrees with reject_null
+    let primaryTerm = termCandidates[termCandidates.length - 1];
+    for (const cand of termCandidates) {
+      if (cand.p < primaryTerm.p - 1e-15 || (Math.abs(cand.p - primaryTerm.p) <= 1e-15 && cand.f > primaryTerm.f)) {
+        primaryTerm = cand;
+      }
+    }
 
     return {
       test_type: 'two_way_anova',
       test_title: `Two-Way ANOVA (${valCol} ~ ${groupCol} × ${colB})`,
       alpha,
-      statistic_name: hasInteraction ? 'F (Interaction)' : `F (${groupCol})`,
-      statistic: roundTo(hasInteraction ? fAB : fA, 4),
-      df: hasInteraction ? `${dfAB}, ${dfError}` : `${dfA}, ${dfError}`,
-      p_value: roundTo(hasInteraction ? pAB : pA, 6),
+      statistic_name: primaryTerm.name,
+      statistic: roundTo(primaryTerm.f, 4),
+      df: `${primaryTerm.dfNum}, ${dfError}`,
+      p_value: roundTo(primaryTerm.p, 6),
       reject_null: minP < alpha,
       effect_size_name: 'Model R²',
       effect_size: roundTo(ssTotal > 0 ? ssCells / ssTotal : 0, 4),
@@ -870,6 +883,88 @@ export function runHypothesisTestCore(
       summary_text: reject
         ? `Reject H₀ (H = ${hStat.toFixed(3)}, df = ${df}, p = ${pVal < 0.0001 ? '<0.0001' : pVal.toFixed(4)}): at least one group median differs.`
         : `Fail to reject H₀ (H = ${hStat.toFixed(3)}, p = ${pVal.toFixed(4)}): no significant difference across ${k} groups.`,
+      groups: groupStats,
+      pairwise,
+    };
+  }
+
+  // --- 7b. Welch One-Way ANOVA (Unequal Variances) + Games-Howell Post-Hoc ---
+  if (req.test_type === 'welch_anova') {
+    const k = groupEntries.length;
+    const gInfo = groupEntries.map(([name, arr]) => {
+      const m = meanOf(arr);
+      let s2 = 0;
+      for (const v of arr) s2 += (v - m) * (v - m);
+      const varVal = arr.length > 1 ? Math.max(s2 / (arr.length - 1), 1e-12) : 1e-12;
+      const w = arr.length / varVal;
+      return { name, arr, n: arr.length, mean: m, variance: varVal, w };
+    });
+    const sumW = gInfo.reduce((s, g) => s + g.w, 0);
+    const xBarW = gInfo.reduce((s, g) => s + g.w * g.mean, 0) / sumW;
+    const numTerm = gInfo.reduce((s, g) => s + g.w * (g.mean - xBarW) ** 2, 0) / (k - 1);
+    const lambda =
+      (3 / (k * k - 1)) *
+      gInfo.reduce((s, g) => s + ((1 - g.w / sumW) ** 2) / Math.max(1, g.n - 1), 0);
+    const fWelch = numTerm / Math.max(1e-12, 1 + (2 * (k - 2) * lambda) / 3);
+    const df1 = k - 1;
+    const df2 = Math.max(1, 1 / Math.max(1e-12, lambda));
+    const pVal = fUpperPValue(fWelch, df1, df2);
+    const levene = computeLeveneTest(groupEntries.map(([, arr]) => arr));
+
+    // Games-Howell pairwise comparisons (Welch-Satterthwaite df + Studentized Range q)
+    const nPairs = (k * (k - 1)) / 2;
+    const pairwise: PairwiseComparisonRow[] = [];
+    for (let i = 0; i < k; i++) {
+      for (let j = i + 1; j < k; j++) {
+        const a = gInfo[i];
+        const b = gInfo[j];
+        const diff = a.mean - b.mean;
+        const va = a.variance / a.n;
+        const vb = b.variance / b.n;
+        const se = Math.sqrt(Math.max(1e-15, va + vb));
+        const dfPair = Math.max(
+          2,
+          ((va + vb) ** 2) /
+            Math.max(1e-18, (va * va) / Math.max(1, a.n - 1) + (vb * vb) / Math.max(1, b.n - 1))
+        );
+        // Studentized range q = sqrt(2) * |diff| / sqrt(va + vb)
+        const qStat = (Math.SQRT2 * Math.abs(diff)) / se;
+        const pGh = studentizedRangePValue(qStat, k, Math.round(dfPair));
+        const pBonf = Math.min(1, tTwoTailedPValue(Math.abs(diff) / se, dfPair) * nPairs);
+        pairwise.push({
+          group_a: a.name,
+          group_b: b.name,
+          diff: roundTo(diff, 5),
+          std_error: roundTo(se, 5),
+          statistic: roundTo(qStat, 4),
+          p_value: roundTo(pGh, 6),
+          p_bonferroni: roundTo(pBonf, 6),
+          significant: pGh < alpha,
+        });
+      }
+    }
+
+    const groupStats = groupEntries
+      .map(([name, arr]) => summarizeGroup(name, arr, alpha))
+      .sort((a, b) => b.mean - a.mean);
+    const letters = buildConnectingLetters(groupStats, pairwise);
+    groupStats.forEach((g) => { g.letters = letters[g.group]; });
+    const reject = pVal < alpha;
+
+    return {
+      test_type: 'welch_anova',
+      test_title: `Welch One-Way ANOVA with Games-Howell (${valCol} by ${groupCol})`,
+      alpha,
+      statistic_name: "Welch's F",
+      statistic: roundTo(fWelch, 4),
+      df: `${df1}, ${roundTo(df2, 1)}`,
+      p_value: roundTo(pVal, 6),
+      reject_null: reject,
+      levene_f: levene?.f ?? null,
+      levene_p: levene?.p ?? null,
+      summary_text: reject
+        ? `Reject H₀ (Welch F(${df1}, ${df2.toFixed(1)}) = ${fWelch.toFixed(3)}, p = ${pVal < 0.0001 ? '<0.0001' : pVal.toFixed(4)}): group means differ without assuming equal variances.`
+        : `Fail to reject H₀ (Welch F = ${fWelch.toFixed(3)}, p = ${pVal.toFixed(4)}): no significant unequal-variance mean differences.`,
       groups: groupStats,
       pairwise,
     };

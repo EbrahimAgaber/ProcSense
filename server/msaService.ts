@@ -150,7 +150,12 @@ export function computeCrossedGageRR(
       if (vals.length > maxRep) maxRep = vals.length;
     }
   }
-  const n = Math.round(obs.length / (a * b));
+  if (minRep !== maxRep) {
+    throw new ValidationError(
+      `Crossed Gage R&R ANOVA requires a balanced design (identical replicate count in every Part×Operator cell), but cell counts range from ${minRep} to ${maxRep}. Balance the study before running ANOVA Gage R&R.`
+    );
+  }
+  const n = minRep;
   const N = obs.length;
   const grandMean = obs.reduce((s, x) => s + x.y, 0) / N;
 

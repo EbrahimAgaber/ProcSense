@@ -31,13 +31,14 @@ RUN addgroup -S procsense && adduser -S procsense -G procsense \
     && mkdir -p /app/data \
     && chown -R procsense:procsense /app
 
-# Copy production runtime artifacts only
+# Copy production runtime artifacts only (exclude unit test files)
 COPY --from=builder --chown=procsense:procsense /app/package.json ./
 COPY --from=builder --chown=procsense:procsense /app/node_modules ./node_modules
 COPY --from=builder --chown=procsense:procsense /app/dist ./dist
 COPY --from=builder --chown=procsense:procsense /app/server.ts ./server.ts
 COPY --from=builder --chown=procsense:procsense /app/server ./server
 COPY --from=builder --chown=procsense:procsense /app/sample_data ./sample_data
+RUN rm -f /app/server/*.test.ts
 
 USER procsense
 EXPOSE 3000

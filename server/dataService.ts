@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { parse as parseCsv } from 'csv-parse/sync';
-import * as XLSX from 'xlsx';
+import { readSheet } from 'read-excel-file/node';
 import { PayloadTooLargeError, ValidationError } from './errors.ts';
 import { quantileSorted, roundTo } from './mathStats.ts';
 import type {
@@ -255,37 +255,47 @@ export function parseCsvBuffer(content: Buffer | string): TabularDataset {
   return normalizeRecords(records);
 }
 
-export function parseUploadedFile(filename: string, content: Buffer): TabularDataset {
+export async function parseUploadedFile(filename: string, content: Buffer): Promise<TabularDataset> {
   const lower = filename.toLowerCase();
   if (lower.endsWith('.csv') || lower.endsWith('.txt')) {
     return parseCsvBuffer(content);
   }
-  if (lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
-    if (lower.endsWith('.xlsx')) {
-      assertSafeXlsxZip(content);
-    }
-    let workbook: XLSX.WorkBook;
+  if (lower.endsWith('.xls')) {
+    throw new ValidationError(
+      'Legacy binary .xls format is disabled for security. Please re-save the workbook as .xlsx or .csv.'
+    );
+  }
+  if (lower.endsWith('.xlsx')) {
+    assertSafeXlsxZip(content);
+    let sheetRows: unknown[][];
     try {
-      workbook = XLSX.read(content, {
-        type: 'buffer',
-        sheetRows: MAX_ROWS + 1,
-        cellFormula: false,
-        cellHTML: false,
-      });
+      sheetRows = (await readSheet(content)) as unknown[][];
     } catch {
-      throw new ValidationError('Failed to read Excel workbook. The file may be corrupted or unsupported.');
+      throw new ValidationError('Failed to read Excel workbook (.xlsx). The file may be corrupted or unsupported.');
     }
-    const firstSheetName = workbook.SheetNames[0];
-    if (!firstSheetName) {
+    if (!sheetRows || sheetRows.length === 0) {
       return { columns: [], rows: [] };
     }
-    const sheet = workbook.Sheets[firstSheetName];
-    const records = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, {
-      defval: null,
+    const headerRow = sheetRows[0] ?? [];
+    const headers = headerRow.map((h, idx) => {
+      const s = h === null || h === undefined ? '' : String(h).trim();
+      return s || `Column_${idx + 1}`;
     });
+    if (sheetRows.length - 1 > MAX_ROWS) {
+      throw new PayloadTooLargeError(`XLSX exceeds maximum limit of ${MAX_ROWS.toLocaleString()} rows.`);
+    }
+    const records: Record<string, unknown>[] = [];
+    for (let r = 1; r < sheetRows.length; r++) {
+      const row = sheetRows[r] ?? [];
+      const rec: Record<string, unknown> = {};
+      for (let c = 0; c < headers.length; c++) {
+        rec[headers[c]] = c < row.length ? (row[c] ?? null) : null;
+      }
+      records.push(rec);
+    }
     return normalizeRecords(records);
   }
-  throw new ValidationError('Unsupported file format. Please upload CSV or Excel (.xlsx/.xls).');
+  throw new ValidationError('Unsupported file format. Please upload CSV or Excel (.xlsx).');
 }
 
 export function loadCsvFromFile(filePath: string): TabularDataset {

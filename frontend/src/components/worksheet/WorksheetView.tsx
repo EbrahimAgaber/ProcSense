@@ -34,6 +34,9 @@ export const WorksheetView: React.FC = () => {
   const tagRegistry = useWorkbenchStore((s) => s.tagRegistry);
   const mapColumnToTag = useWorkbenchStore((s) => s.mapColumnToTag);
   const autoMapColumns = useWorkbenchStore((s) => s.autoMapColumns);
+  const brushedRowIndices = useWorkbenchStore((s) => s.brushedRowIndices);
+  const clearBrushedRows = useWorkbenchStore((s) => s.clearBrushedRows);
+  const brushedSet = useMemo(() => new Set(brushedRowIndices), [brushedRowIndices]);
 
   const [loading, setLoading] = useState(false);
   const [windowLoading, setWindowLoading] = useState(false);
@@ -647,6 +650,8 @@ export const WorksheetView: React.FC = () => {
                       const globalRowIndex = pagination.pageIndex * pagination.pageSize + row.index;
                       const isActiveReplay =
                         !debouncedRowSearch && sorting.length === 0 && globalRowIndex === replayIndex;
+                      const isBrushed =
+                        !debouncedRowSearch && sorting.length === 0 && brushedSet.has(globalRowIndex);
                       return (
                         <tr
                           key={row.id}
@@ -659,14 +664,18 @@ export const WorksheetView: React.FC = () => {
                           className={`cursor-pointer border-b border-piw-border transition-colors ${
                             isActiveReplay
                               ? 'bg-piw-accentSoft/75 hover:bg-piw-accentSoft'
-                              : 'hover:bg-piw-accentSoft/40'
+                              : isBrushed
+                                ? 'bg-amber-50 hover:bg-amber-100/70'
+                                : 'hover:bg-piw-accentSoft/40'
                           }`}
                         >
                           <td
                             className={`border-r border-piw-border px-2.5 py-1.5 text-right font-mono tabular-nums text-[10px] ${
                               isActiveReplay
                                 ? 'bg-piw-accent font-semibold text-white'
-                                : 'bg-piw-canvas/70 text-piw-inkMuted'
+                                : isBrushed
+                                  ? 'bg-amber-500 font-semibold text-white'
+                                  : 'bg-piw-canvas/70 text-piw-inkMuted'
                             }`}
                           >
                             {globalRowIndex}
@@ -706,6 +715,19 @@ export const WorksheetView: React.FC = () => {
                     <> · {filteredDatasetColumns.length}/{dataset.cols} cols shown</>
                   )}
                 </span>
+                {brushedRowIndices.length > 0 && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 font-sans text-[10px] font-semibold text-amber-800">
+                    {brushedRowIndices.length} brushed
+                    <button
+                      type="button"
+                      onClick={clearBrushedRows}
+                      className="rounded p-0.5 hover:bg-amber-200/70"
+                      title="Clear linked brushed selection"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  </span>
+                )}
                 <label className="inline-flex items-center gap-1.5 text-[11px] text-piw-inkMuted">
                   <span>Rows/page</span>
                   <select

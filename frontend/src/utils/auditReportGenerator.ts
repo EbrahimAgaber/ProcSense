@@ -743,7 +743,7 @@ export function buildAuditReportHtml(
       <section class="report-section">
         <h2>7. Methodology, Numerical Validation &amp; Engineering Notes</h2>
         <ul class="notes-list">
-          <li><strong>Numerical Engine Verification:</strong> All linear algebra (Jacobi eigendecomposition, Householder QR OLS, Gauss–Jordan inversion), probability distributions (Student-t, F, χ², Acklam Normal), PCA control limits (Hotelling's T² and Jackson–Mudholkar SPE), Alcala–Qin (2009) Complete Decomposition Contributions, ASTM/Minitab SPC constants, Anderson–Darling normality, and Derringer–Suich desirability routines are verified against NIST StRD and SciPy/statsmodels reference benchmarks in <code>VALIDATION.md</code>.</li>
+          <li><strong>Numerical Engine Verification:</strong> All linear algebra (Jacobi eigendecomposition, Householder QR OLS, Gauss–Jordan inversion), probability distributions (Student-t, F, χ², Acklam Normal), PCA control limits (Hotelling's T² and Jackson–Mudholkar SPE), Alcala–Qin (2009) Reconstruction-Based Contributions (RBC), ASTM/Minitab SPC constants, Anderson–Darling normality, and Derringer–Suich desirability routines are verified against NIST StRD and SciPy/statsmodels reference benchmarks in <code>VALIDATION.md</code>.</li>
           <li><strong>Data Privacy &amp; Air-Gapped Execution:</strong> Generated locally by ProcSense Process Intelligence Workbench with zero outbound network requests and zero third-party telemetry.</li>
           <li><strong>Engineering Review Disclaimer:</strong> Statistical fault diagnoses, capability indices, and RSM optimal setpoints should be verified against plant interlocks, HAZOP limits, and physical operating envelopes before applying setpoint changes in production DCS control loops.</li>
         </ul>
@@ -751,16 +751,17 @@ export function buildAuditReportHtml(
     `);
   }
 
-  // 8. Regulatory Provenance & Electronic Sign-Off Block (21 CFR Part 11 / ISO 9001)
+  // 8. Engineering Provenance & Draft Review Sign-Off Block (Non-Part-11)
   const softwareVersion = config.softwareVersion || DEFAULT_SOFTWARE_VERSION;
   const fingerprint = computeReportFingerprint(config, data);
   sections.push(`
     <section class="report-section">
-      <h2>8. Regulatory Provenance &amp; Electronic Sign-Off</h2>
+      <h2>8. Engineering Provenance &amp; Review Sign-Off</h2>
       <div class="meta-grid" style="margin-bottom:10px;">
         <div><strong>Software Build:</strong> <span class="mono">${escapeHtml(softwareVersion)}</span></div>
         <div><strong>Generated (UTC ISO-8601):</strong> <span class="mono">${escapeHtml(data.generatedAtIso)}</span></div>
         <div style="grid-column: 1 / -1;"><strong>Report Fingerprint (SHA-256):</strong> <span class="mono">${escapeHtml(fingerprint)}</span></div>
+        <div style="grid-column: 1 / -1; font-size:11px; color:#64748b;"><em>Note: Draft engineering review record for internal/consultancy workflows. Not validated for 21 CFR Part 11 electronic signatures (requires enterprise ALCOA+ immutable audit log and PKI signing).</em></div>
       </div>
       <table>
         <thead>
@@ -768,7 +769,7 @@ export function buildAuditReportHtml(
             <th>Approval Role</th>
             <th>Name</th>
             <th>Date (UTC)</th>
-            <th>Signature / Electronic Approval</th>
+            <th>Review Signature</th>
           </tr>
         </thead>
         <tbody>
@@ -1073,7 +1074,11 @@ export async function exportAuditReportPdf(
   const safeLogo = sanitizeRasterDataUrl(config.logoDataUrl);
   if (safeLogo) {
     try {
-      const fmt = safeLogo.startsWith('data:image/png') ? 'PNG' : 'JPEG';
+      const fmt = safeLogo.startsWith('data:image/png')
+        ? 'PNG'
+        : safeLogo.startsWith('data:image/webp')
+          ? 'WEBP'
+          : 'JPEG';
       doc.addImage(safeLogo, fmt, pageW - margin - 34, 12, 34, 14);
     } catch {
       // Ignore malformed image decoding errors safely
@@ -1356,7 +1361,11 @@ export async function exportAuditReportPdf(
       ensureSpace(68);
       addBodyLines(snap.title, 8.5, [15, 23, 42]);
       try {
-        const fmt = snap.safeUrl.startsWith('data:image/png') ? 'PNG' : 'JPEG';
+        const fmt = snap.safeUrl.startsWith('data:image/png')
+          ? 'PNG'
+          : snap.safeUrl.startsWith('data:image/webp')
+            ? 'WEBP'
+            : 'JPEG';
         doc.addImage(snap.safeUrl, fmt, margin, y, maxW, 58);
         y += 62;
       } catch {

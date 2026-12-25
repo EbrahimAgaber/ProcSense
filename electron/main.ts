@@ -96,7 +96,7 @@ function buildAppMenu(): void {
       submenu: [
         { role: 'reload' },
         { role: 'forceReload' },
-        { role: 'toggleDevTools' },
+        ...(!app.isPackaged ? [{ role: 'toggleDevTools' as const }] : []),
         { type: 'separator' },
         { role: 'resetZoom' },
         { role: 'zoomIn' },
@@ -160,16 +160,50 @@ function buildAppMenu(): void {
   Menu.setApplicationMenu(menu);
 }
 
-function registerIpcHandlers(): void {
-  ipcMain.handle('desktop:get-info', () => ({
-    isDesktop: true,
-    version: app.getVersion(),
-    platform: process.platform,
-    apiBaseUrl: apiServer?.url ?? '',
-    dataDir: activeDataDir,
-  }));
+const MAX_DESKTOP_PROJECT_BYTES = 100 * 1024 * 1024; // 100 MB safety cap
 
-  ipcMain.handle('desktop:open-project-dialog', async () => {
+function getAllowedAppOrigin(): string | null {
+  const devUrl = !app.isPackaged ? process.env.PROCSENSE_DEV_URL?.trim() : undefined;
+  const target = devUrl || apiServer?.url;
+  if (!target) return null;
+  try {
+    return new URL(target).origin;
+  } catch {
+    return null;
+  }
+}
+
+function assertTrustedIpcSender(event: Electron.IpcMainInvokeEvent): void {
+  const allowedOrigin = getAllowedAppOrigin();
+  const senderUrl = event.senderFrame?.url ?? '';
+  if (!allowedOrigin || !senderUrl) {
+    throw new Error('Unauthorized IPC caller.');
+  }
+  let senderOrigin = '';
+  try {
+    senderOrigin = new URL(senderUrl).origin;
+  } catch {
+    throw new Error('Malformed IPC sender URL.');
+  }
+  if (senderOrigin !== allowedOrigin) {
+    throw new Error(`Rejected IPC call from untrusted origin: ${senderOrigin}`);
+  }
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('desktop:get-info', (event) => {
+    assertTrustedIpcSender(event);
+    return {
+      isDesktop: true,
+      version: app.getVersion(),
+      platform: process.platform,
+      apiBaseUrl: apiServer?.url ?? '',
+      dataDir: activeDataDir,
+    };
+  });
+
+  ipcMain.handle('desktop:open-project-dialog', async (event) => {
+    assertTrustedIpcSender(event);
     const win = mainWindow ?? BrowserWindow.getFocusedWindow();
     const opts: Electron.OpenDialogOptions = {
       title: 'Open ProcSense Project',
@@ -182,7 +216,11 @@ function registerIpcHandlers(): void {
     const res = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
     if (res.canceled || res.filePaths.length === 0) return null;
     const filePath = res.filePaths[0];
-    const buf = fs.readFileSync(filePath);
+    const stat = await fs.promises.stat(filePath);
+    if (stat.size > MAX_DESKTOP_PROJECT_BYTES) {
+      throw new Error('Project file exceeds the 100 MB safety limit.');
+    }
+    const buf = await fs.promises.readFile(filePath);
     const isGzip =
       filePath.toLowerCase().endsWith('.gz') ||
       (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b);
@@ -195,7 +233,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'desktop:save-project-dialog',
-    async (_event, suggestedName: string, contentBase64: string) => {
+    async (event, suggestedName: string, contentBase64: string) => {
+      assertTrustedIpcSender(event);
       const win = mainWindow ?? BrowserWindow.getFocusedWindow();
       const safeSuggested =
         typeof suggestedName === 'string' && suggestedName.trim().length > 0
@@ -216,16 +255,20 @@ function registerIpcHandlers(): void {
       const res = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts);
       if (res.canceled || !res.filePath) return null;
       const buf = Buffer.from(String(contentBase64 ?? ''), 'base64');
+      if (buf.byteLength > MAX_DESKTOP_PROJECT_BYTES) {
+        throw new Error('Serialized project exceeds the 100 MB safety limit.');
+      }
       const tmpPath = `${res.filePath}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmpPath, buf);
-      fs.renameSync(tmpPath, res.filePath);
+      await fs.promises.writeFile(tmpPath, buf);
+      await fs.promises.rename(tmpPath, res.filePath);
       return { filePath: res.filePath };
     }
   );
 }
 
 async function createMainWindow(): Promise<void> {
-  const devUrl = process.env.PROCSENSE_DEV_URL?.trim();
+  // Never allow env URL override in packaged production builds
+  const devUrl = !app.isPackaged ? process.env.PROCSENSE_DEV_URL?.trim() : undefined;
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
@@ -239,6 +282,19 @@ async function createMainWindow(): Promise<void> {
       sandbox: true,
       preload: path.join(__dirname, 'preload.js'),
     },
+  });
+
+  // Block external navigation and popups to enforce strict air-gapped origin boundary
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const allowedOrigin = getAllowedAppOrigin();
+    try {
+      if (!allowedOrigin || new URL(targetUrl).origin !== allowedOrigin) {
+        event.preventDefault();
+      }
+    } catch {
+      event.preventDefault();
+    }
   });
 
   mainWindow.once('ready-to-show', () => {
@@ -263,7 +319,7 @@ async function bootstrap(): Promise<void> {
   process.env.PROCSENSE_SINGLE_TENANT = '1';
 
   const startApiServer = await loadStartApiServer();
-  const isDevUrl = Boolean(process.env.PROCSENSE_DEV_URL?.trim());
+  const isDevUrl = !app.isPackaged && Boolean(process.env.PROCSENSE_DEV_URL?.trim());
   apiServer = await startApiServer({
     host: '127.0.0.1',
     port: 0,

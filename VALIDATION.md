@@ -55,8 +55,8 @@ Reference test: Deterministic 4-variable correlated dataset ($n = 100$ normal ro
 | Hotelling's $T^2$ 99% UCL ($a=2, n=100$) | $\frac{a(n^2-1)}{n(n-a)} F_{0.99}(2, 98)$ | `9.8520` vs. `9.852034` | `<= 1.0e-04` | **PASS** |
 | Jackson–Mudholkar SPE 99% UCL (internal) | Jackson & Mudholkar (1979) $\theta_1, \theta_2, \theta_3, h_0$ | Exact match (`relErr < 1.0e-08`) | `<= 1.0e-04` | **PASS** |
 | Explained Variance Ratio (PC1, PC2) | Sample standardized covariance eigenvalues | Exact match (`relErr < 1.0e-04`) | `<= 1.0e-04` | **PASS** |
-| Complete Decomposition $\sum_j c_j^{T^2} = T^2$ | Alcala & Qin (2009), *Automatica* 45(7) | Exact sum identity (`relErr < 1.0e-03`) | `<= 1.0e-03` | **PASS** |
-| Complete Decomposition $\sum_j c_j^{\text{SPE}} = \text{SPE}$ | Alcala & Qin (2009), *Automatica* 45(7) | Exact sum identity (`relErr < 1.0e-03`) | `<= 1.0e-03` | **PASS** |
+| Reconstruction-Based $T^2$ Contributions (RBC) | Alcala & Qin (2009), *Automatica* 45(7): $\text{RBC}_j^{T^2} = (M_{T^2}\mathbf{z})_j^2 / (M_{T^2})_{jj}$ | Non-negative exact RBC & top-sensor isolation | Verified | **PASS** |
+| Reconstruction-Based SPE Contributions (RBC) | Alcala & Qin (2009), *Automatica* 45(7): $\text{RBC}_j^{\text{SPE}} = (\tilde{C}\mathbf{z})_j^2 / \tilde{C}_{jj}$ | Non-negative exact RBC & top-sensor isolation | Verified | **PASS** |
 | Root-Cause Isolation (isolated `x3` spike) | Gated exceedance attribution | `top_sensor === 'x3'`, `is_alarmed === true` | Exact | **PASS** |
 
 ---
