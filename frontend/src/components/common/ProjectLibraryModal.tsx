@@ -96,6 +96,9 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
         nodes: st.nodes,
         edges: st.edges,
         tagRegistry: st.tagRegistry,
+        faultNodeMap: st.faultNodeMap,
+        sheets: st.sheets,
+        activeSheetId: st.activeSheetId,
         theme: st.canvasTheme === 'dark' ? 'dark' : 'light',
       },
       analytics: {

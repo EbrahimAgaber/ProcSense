@@ -45,12 +45,12 @@ import type {
   RSMTermResult,
 } from './types.ts';
 
-const MAX_DOE_FACTORS = 4;
+const MAX_DOE_FACTORS = 8;
 const MAX_DOE_RUNS = 500;
 
 function validateFactors(factors: DOEFactorSpec[]): void {
   if (!Array.isArray(factors) || factors.length < 2 || factors.length > MAX_DOE_FACTORS) {
-    throw new ValidationError(`DOE supports between 2 and ${MAX_DOE_FACTORS} continuous process factors.`);
+    throw new ValidationError(`DOE supports between 2 and ${MAX_DOE_FACTORS} process factors.`);
   }
   const seen = new Set<string>();
   for (const f of factors) {
@@ -61,7 +61,11 @@ function validateFactors(factors: DOEFactorSpec[]): void {
       throw new ValidationError(`Duplicate DOE factor ID '${f.id}'.`);
     }
     seen.add(f.id);
-    if (!Number.isFinite(f.low) || !Number.isFinite(f.high) || f.high <= f.low) {
+    if (f.type === 'categorical') {
+      if (!Array.isArray(f.levels) || f.levels.length < 2) {
+        throw new ValidationError(`Categorical factor '${f.name}' must define at least 2 level labels.`);
+      }
+    } else if (!Number.isFinite(f.low) || !Number.isFinite(f.high) || f.high <= f.low) {
       throw new ValidationError(`Factor '${f.name}' must have High strictly greater than Low.`);
     }
   }
@@ -73,8 +77,61 @@ function codedToNatural(codedVal: number, factor: DOEFactorSpec): number {
   return roundTo(center + codedVal * halfSpan, 4);
 }
 
+// Plackett-Burman cyclic generators for N=12 (up to 11 factors) and N=20 (up to 19 factors)
+const PB_GEN_12 = [1, 1, -1, 1, 1, 1, -1, -1, -1, 1, -1];
+const PB_GEN_20 = [1, 1, -1, -1, 1, 1, 1, 1, -1, 1, -1, 1, -1, -1, -1, -1, 1, 1, -1];
+
 /**
- * Generate standard industrial DOE design matrix (2 to 4 factors).
+ * Paley / Jones-Nachtsheim conference matrix C_m (m x m, 0 on diagonal, ±1 off-diagonal, C^T C = (m-1)I)
+ * for Definitive Screening Designs (DSD) of m = 4, 6, 8 factors (odd m uses next even m and drops extra col).
+ */
+function buildConferenceMatrix(mEven: number): number[][] {
+  if (mEven === 4) {
+    return [
+      [0, 1, 1, 1],
+      [1, 0, -1, 1],
+      [1, 1, 0, -1],
+      [1, -1, 1, 0],
+    ];
+  }
+  if (mEven === 6) {
+    // Paley construction for q = 5 (quadratic residues mod 5: {1, 4} -> +1; {2, 3} -> -1)
+    const chi5 = (x: number) => {
+      const r = ((x % 5) + 5) % 5;
+      if (r === 0) return 0;
+      return r === 1 || r === 4 ? 1 : -1;
+    };
+    const C: number[][] = Array.from({ length: 6 }, () => new Array<number>(6).fill(0));
+    for (let i = 1; i < 6; i++) {
+      C[0][i] = 1;
+      C[i][0] = 1;
+      for (let j = 1; j < 6; j++) {
+        C[i][j] = chi5(j - i);
+      }
+    }
+    return C;
+  }
+  // mEven === 8: Skew-symmetric Paley construction for q = 7 (residues mod 7: {1, 2, 4} -> +1)
+  const chi7 = (x: number) => {
+    const r = ((x % 7) + 7) % 7;
+    if (r === 0) return 0;
+    return r === 1 || r === 2 || r === 4 ? 1 : -1;
+  };
+  const C: number[][] = Array.from({ length: 8 }, () => new Array<number>(8).fill(0));
+  for (let i = 1; i < 8; i++) {
+    C[0][i] = 1;
+    C[i][0] = -1;
+    for (let j = 1; j < 8; j++) {
+      C[i][j] = chi7(j - i);
+    }
+  }
+  return C;
+}
+
+/**
+ * Generate standard & advanced industrial DOE design matrices (2 to 8 factors):
+ * Full/Fractional Factorial, CCD (Rotatable/Face), Box-Behnken,
+ * Plackett-Burman, Definitive Screening Design (DSD), and Simplex Mixture Design.
  */
 export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse {
   validateFactors(req.factors);
@@ -83,10 +140,14 @@ export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse 
 
   const designType = req.design_type;
   const nCenter = Math.max(0, Math.min(10, Math.round(req.center_points ?? 3)));
+  const nBlocks = Math.max(1, Math.min(4, Math.round(req.blocks ?? 1)));
   const rawPoints: Array<{ point_type: 'Corner' | 'Axial' | 'Center'; vec: number[] }> = [];
   let alpha = 1.0;
 
   if (designType === 'full_factorial') {
+    if (k > 6) {
+      throw new ValidationError('2^k Full Factorial is capped at 6 factors (64 runs); use Fractional Factorial, Plackett-Burman, or DSD for 7–8 factors.');
+    }
     const nCorners = 1 << k;
     for (let mask = 0; mask < nCorners; mask++) {
       const vec = Array.from({ length: k }, (_, j) => ((mask >> j) & 1 ? 1 : -1));
@@ -97,23 +158,39 @@ export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse 
     }
   } else if (designType === 'fractional_factorial') {
     if (k < 3) {
-      throw new ValidationError('Fractional factorial 2^(k-1) requires at least 3 factors.');
+      throw new ValidationError('Fractional factorial 2^(k-p) requires at least 3 factors.');
     }
-    const baseK = k - 1;
+    // Resolution IV/V fractional generators: 2^(k-1) for k<=5, 2^(6-2)=16 for k=6, 2^(7-3)=16 for k=7, 2^(8-4)=16 for k=8
+    const baseK = k <= 5 ? k - 1 : 4;
     const nCorners = 1 << baseK;
     for (let mask = 0; mask < nCorners; mask++) {
-      const base = Array.from({ length: baseK }, (_, j) => ((mask >> j) & 1 ? 1 : -1));
-      const aliasVal = base.reduce<number>((acc, v) => acc * v, 1);
-      rawPoints.push({ point_type: 'Corner', vec: [...base, aliasVal] });
+      const base: number[] = Array.from({ length: baseK }, (_, j) => ((mask >> j) & 1 ? 1 : -1));
+      const vec: number[] = [...base];
+      if (k <= 5) {
+        vec.push(base.reduce<number>((acc, v) => acc * v, 1));
+      } else {
+        // Resolution IV generators for 16-run designs (A,B,C,D base)
+        const [a, b, c, d] = base;
+        if (k >= 5) vec.push(a * b * c);
+        if (k >= 6) vec.push(b * c * d);
+        if (k >= 7) vec.push(a * c * d);
+        if (k >= 8) vec.push(a * b * d);
+      }
+      rawPoints.push({ point_type: 'Corner', vec: vec.slice(0, k) });
     }
     for (let c = 0; c < nCenter; c++) {
       rawPoints.push({ point_type: 'Center', vec: new Array<number>(k).fill(0) });
     }
   } else if (designType === 'ccd_rotatable' || designType === 'ccd_face') {
-    const nCorners = 1 << k;
+    if (k > 6) {
+      throw new ValidationError('CCD supports up to 6 factors (use Definitive Screening Design for 7–8 factor quadratic screening).');
+    }
+    const baseK = k <= 5 ? k : 5; // half-fraction core for 6-factor CCD (32 + 12 + c)
+    const nCorners = 1 << baseK;
     alpha = designType === 'ccd_rotatable' ? roundTo(Math.pow(nCorners, 0.25), 4) : 1.0;
     for (let mask = 0; mask < nCorners; mask++) {
-      const vec = Array.from({ length: k }, (_, j) => ((mask >> j) & 1 ? 1 : -1));
+      const base: number[] = Array.from({ length: baseK }, (_, j) => ((mask >> j) & 1 ? 1 : -1));
+      const vec: number[] = k <= 5 ? base : [...base, base.reduce<number>((acc, v) => acc * v, 1)];
       rawPoints.push({ point_type: 'Corner', vec });
     }
     for (let j = 0; j < k; j++) {
@@ -129,8 +206,8 @@ export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse 
       rawPoints.push({ point_type: 'Center', vec: new Array<number>(k).fill(0) });
     }
   } else if (designType === 'box_behnken') {
-    if (k < 3) {
-      throw new ValidationError('Box-Behnken Design requires at least 3 factors.');
+    if (k < 3 || k > 7) {
+      throw new ValidationError('Box-Behnken Design requires 3 to 7 factors.');
     }
     for (let i = 0; i < k; i++) {
       for (let j = i + 1; j < k; j++) {
@@ -148,6 +225,74 @@ export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse 
     for (let c = 0; c < cCount; c++) {
       rawPoints.push({ point_type: 'Center', vec: new Array<number>(k).fill(0) });
     }
+  } else if (designType === 'plackett_burman') {
+    if (k < 3) {
+      throw new ValidationError('Plackett-Burman screening requires at least 3 factors.');
+    }
+    const gen = k <= 11 ? PB_GEN_12 : PB_GEN_20;
+    const L = gen.length;
+    for (let row = 0; row < L; row++) {
+      const vec: number[] = [];
+      for (let col = 0; col < k; col++) {
+        vec.push(gen[(col + row) % L]);
+      }
+      rawPoints.push({ point_type: 'Corner', vec });
+    }
+    // Final all-minus row completes orthogonality (N = L + 1 = 12 or 20)
+    rawPoints.push({ point_type: 'Corner', vec: new Array<number>(k).fill(-1) });
+    for (let c = 0; c < nCenter; c++) {
+      rawPoints.push({ point_type: 'Center', vec: new Array<number>(k).fill(0) });
+    }
+  } else if (designType === 'definitive_screening') {
+    if (k < 3 || k > 8) {
+      throw new ValidationError('Definitive Screening Design (DSD) supports 3 to 8 factors.');
+    }
+    const mEven = k <= 4 ? 4 : k <= 6 ? 6 : 8;
+    const C = buildConferenceMatrix(mEven);
+    // Fold-over pairs (+row, -row) guarantee main effects orthogonal to all 2FI & quadratic terms!
+    for (let i = 0; i < mEven; i++) {
+      const posRow = C[i].slice(0, k);
+      const negRow = posRow.map((v) => (v === 0 ? 0 : -v));
+      rawPoints.push({ point_type: 'Corner', vec: posRow });
+      rawPoints.push({ point_type: 'Corner', vec: negRow });
+    }
+    const cCount = Math.max(1, nCenter);
+    for (let c = 0; c < cCount; c++) {
+      rawPoints.push({ point_type: 'Center', vec: new Array<number>(k).fill(0) });
+    }
+  } else if (designType === 'mixture_simplex') {
+    if (k < 3 || k > 5) {
+      throw new ValidationError('Simplex-Centroid Mixture Design supports 3 to 5 mixture components (summing to 100%).');
+    }
+    // Pure vertices (1,0,...,0)
+    for (let i = 0; i < k; i++) {
+      const vec = new Array<number>(k).fill(0);
+      vec[i] = 1;
+      rawPoints.push({ point_type: 'Corner', vec });
+    }
+    // Binary midpoints (0.5, 0.5, 0, ...)
+    for (let i = 0; i < k; i++) {
+      for (let j = i + 1; j < k; j++) {
+        const vec = new Array<number>(k).fill(0);
+        vec[i] = 0.5;
+        vec[j] = 0.5;
+        rawPoints.push({ point_type: 'Axial', vec });
+      }
+    }
+    // Ternary centroids (1/3, 1/3, 1/3) when k >= 3
+    if (k === 3) {
+      // Axial check blends (2/3, 1/6, 1/6) for lack-of-fit estimation
+      for (let i = 0; i < 3; i++) {
+        const vec = [1 / 6, 1 / 6, 1 / 6];
+        vec[i] = 2 / 3;
+        rawPoints.push({ point_type: 'Axial', vec });
+      }
+    }
+    // Overall centroid (1/k, ..., 1/k) replicated nCenter times
+    const cCount = Math.max(1, nCenter);
+    for (let c = 0; c < cCount; c++) {
+      rawPoints.push({ point_type: 'Center', vec: new Array<number>(k).fill(1 / k) });
+    }
   } else {
     throw new ValidationError(`Unsupported DOE design type '${String(designType)}'.`);
   }
@@ -162,18 +307,34 @@ export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse 
   const runs: DOERunRow[] = rawPoints.map((pt, idx) => {
     const coded: Record<string, number> = {};
     const natural: Record<string, number> = {};
+    const categorical: Record<string, string> = {};
+    let hasCat = false;
     for (let j = 0; j < k; j++) {
       const f = factors[j];
       const cv = roundTo(pt.vec[j], 4);
-      coded[f.id] = cv;
-      natural[f.id] = codedToNatural(cv, f);
+      if (designType === 'mixture_simplex') {
+        // Store mixture proportion in [0, 1] directly in coded & scale to [low, high] in natural
+        coded[f.id] = cv;
+        natural[f.id] = roundTo(f.low + cv * (f.high - f.low), 4);
+      } else if (f.type === 'categorical' && f.levels && f.levels.length >= 2) {
+        hasCat = true;
+        const binCoded = cv >= 0 ? 1 : -1;
+        coded[f.id] = binCoded;
+        natural[f.id] = binCoded;
+        categorical[f.id] = binCoded < 0 ? f.levels[0] : f.levels[1];
+      } else {
+        coded[f.id] = cv;
+        natural[f.id] = codedToNatural(cv, f);
+      }
     }
     return {
       std_order: idx + 1,
       run_order: order[idx],
       point_type: pt.point_type,
+      ...(nBlocks > 1 ? { block: (idx % nBlocks) + 1 } : {}),
       coded,
       natural,
+      ...(hasCat ? { categorical } : {}),
       response: null,
     };
   });
@@ -185,7 +346,9 @@ export function generateDoeDesign(req: DOEGenerateRequest): DOEGenerateResponse 
   const supportsQuadratic =
     designType === 'ccd_rotatable' ||
     designType === 'ccd_face' ||
-    designType === 'box_behnken';
+    designType === 'box_behnken' ||
+    designType === 'definitive_screening' ||
+    designType === 'mixture_simplex';
 
   return {
     design_type: designType,

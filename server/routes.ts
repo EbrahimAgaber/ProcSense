@@ -12,7 +12,9 @@ import multer from 'multer';
 import * as XLSX from 'xlsx';
 import {
   createSessionToken,
+  extractBearerToken,
   requireSession,
+  verifySessionToken,
   type AuthenticatedRequest,
 } from './auth.ts';
 import {
@@ -40,6 +42,7 @@ import {
   HttpError,
   NotFoundError,
   PayloadTooLargeError,
+  UnauthorizedError,
   ValidationError,
 } from './errors.ts';
 import {
@@ -57,6 +60,10 @@ import {
   type SaveModelPayload,
 } from './modelRegistry.ts';
 import { SeededRandom } from './mathStats.ts';
+import { applyFormulaColumn } from './formulaEngine.ts';
+import { computePowerAnalysis, runHypothesisTest } from './hypothesisService.ts';
+import { LiveMonitorHub, type LiveTelemetrySample } from './liveMonitorService.ts';
+import { runGageRRAnalysis } from './msaService.ts';
 import {
   runCapabilityAnalysis,
   runRegressionAnalysis,
@@ -67,17 +74,27 @@ import { SAMPLE_DATA_PATH, store } from './store.ts';
 import type { ProjectSnapshot } from './types.ts';
 import {
   capabilityRequestSchema,
+  createLiveStreamSchema,
   dataCleanSchema,
   doeGenerateSchema,
   doeMultiSimulateSchema,
   doeSimulateSchema,
   downsampleRequestSchema,
+  formulaColumnSchema,
+  gageRRSchema,
+  hypothesisRequestSchema,
+  liveAckAlarmSchema,
+  liveBindModelsSchema,
+  liveFaultSchema,
+  liveIngestSchema,
+  liveShelveAlarmSchema,
   multiResponseRsmSchema,
   noiseStressTestSchema,
   parseOrThrow,
   pcaContributionSchema,
   pcaRequestSchema,
   plsRequestSchema,
+  powerAnalysisSchema,
   projectSaveRequestSchema,
   projectSnapshotSchema,
   regressionRequestSchema,
@@ -99,11 +116,16 @@ export interface ApiRouterOptions {
   dataDir?: string;
   projectStore?: IProjectStore;
   modelRegistry?: IModelRegistry;
+  liveHub?: LiveMonitorHub;
   trainingTimeoutMs?: number;
 }
 
-export function createApiRouter(options: ApiRouterOptions = {}): Router {
-  const router = Router();
+export type ApiRouterWithCleanup = Router & {
+  stopLiveStreams?: () => void;
+};
+
+export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCleanup {
+  const router: ApiRouterWithCleanup = Router();
   const maxUploadMb = getMaxUploadMb();
   const upload = multer({
     storage: multer.memoryStorage(),
@@ -113,6 +135,9 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
     options.projectStore ?? createProjectStore(options.dataDir ?? process.env.DATA_DIR);
   const modelRegistry: IModelRegistry =
     options.modelRegistry ?? createModelRegistry(options.dataDir ?? process.env.DATA_DIR);
+  const liveHub: LiveMonitorHub =
+    options.liveHub ?? new LiveMonitorHub(modelRegistry, options.dataDir ?? process.env.DATA_DIR);
+  router.stopLiveStreams = () => liveHub.stopAll();
 
   const heavyComputeLimiter = options.disableRateLimit
     ? (_req: Request, _res: Response, next: NextFunction) => next()
@@ -141,6 +166,36 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
       session_id: issued.sessionId,
       expires_at: issued.expiresAt,
     });
+  });
+
+  // External HTTP/JSON Telemetry Push endpoint: authenticates via EITHER X-Stream-Key OR Bearer token
+  router.post('/live/streams/:streamId/ingest', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const streamId = String(req.params.streamId);
+      const streamKeyHeader = req.headers['x-stream-key'];
+      const bearer = extractBearerToken(req);
+
+      let ownerSessionId: string;
+      if (typeof streamKeyHeader === 'string' && streamKeyHeader.trim().length > 0) {
+        ownerSessionId = liveHub.verifyStreamKey(streamId, streamKeyHeader.trim());
+      } else if (bearer) {
+        ownerSessionId = verifySessionToken(bearer);
+      } else {
+        throw new UnauthorizedError('Provide X-Stream-Key header or Authorization Bearer token.');
+      }
+
+      const body = parseOrThrow(liveIngestSchema, req.body);
+      const rawSamples = 'samples' in body ? body.samples : [body];
+      const samples: LiveTelemetrySample[] = rawSamples.map((s) => ({
+        timestamp: s.timestamp || new Date().toISOString(),
+        tags: s.tags,
+        source: s.source || 'http_push',
+      }));
+      const result = liveHub.ingestPush(streamId, samples, ownerSessionId);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
   });
 
   // All remaining API routes require a valid signed Bearer session token for tenant isolation
@@ -403,6 +458,18 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
     }
   });
 
+  router.post('/data/formula', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(formulaColumnSchema, req.body);
+      const entry = store.getDataset(body.dataset_id, req.sessionId);
+      const withCol = applyFormulaColumn(entry.table, body.new_column, body.expression);
+      const updated = store.putDataset(entry.filename, withCol, entry.datasetId, req.sessionId);
+      res.json(buildUploadResponse(updated.datasetId, updated.filename, updated.table));
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // --- FDD endpoints ---
   router.post('/fdd/pca', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
@@ -606,6 +673,36 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
     }
   });
 
+  router.post('/stats/hypothesis', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(hypothesisRequestSchema, req.body);
+      const result = runHypothesisTest(body, req.sessionId);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/stats/power', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(powerAnalysisSchema, req.body);
+      const result = computePowerAnalysis(body);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/stats/gage-rr', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(gageRRSchema, req.body);
+      const result = runGageRRAnalysis(body, req.sessionId);
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // --- Phase 4: DOE & RSM endpoints ---
   router.post('/doe/generate', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     try {
@@ -705,14 +802,14 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
       }
 
       const snapshot: ProjectSnapshot = {
-        schemaVersion: '1.0',
+        schemaVersion: body.pid.sheets && body.pid.sheets.length > 0 ? '1.1' : '1.0',
         metadata: {
           id: projectId,
           name: body.name,
           description: body.description,
           createdAt: now,
           updatedAt: now,
-          appVersion: '0.3.0',
+          appVersion: '0.4.0',
         },
         pid: body.pid,
         dataset: datasetBlock,
@@ -820,6 +917,170 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
       const projectId = String(req.params.id);
       await projectStore.deleteProject(req.sessionId!, projectId);
       res.json({ deleted: true, id: projectId });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // --- Phase 3: Live Real-Time Equipment Monitoring & SSE Streaming ---
+  router.post('/live/streams', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(createLiveStreamSchema, req.body);
+      const summary = await liveHub.createStream({
+        sessionId: req.sessionId!,
+        name: body.name,
+        kind: body.kind,
+        intervalMs: body.interval_ms,
+        maxBuffer: body.max_buffer,
+        alarmLimits: body.alarm_limits,
+        pcaModelId: body.pca_model_id,
+        plsModelId: body.pls_model_id,
+      });
+      res.json({ stream: summary });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/live/streams', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      res.json({ streams: liveHub.listStreams(req.sessionId) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/live/streams/:streamId/events', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const streamId = String(req.params.streamId);
+      const recent = liveHub.getRecentRows(streamId, 200, req.sessionId);
+      const streams = liveHub.listStreams(req.sessionId);
+      const summary = streams.find((s) => s.streamId === streamId) ?? null;
+
+      // Disable HTTP request/response timeout for long-lived SSE connections
+      req.setTimeout(0);
+      res.setTimeout(0);
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+
+      const writeEvent = (eventName: string, payload: unknown) => {
+        if (res.writableEnded) return;
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+      };
+
+      writeEvent('init', {
+        stream: summary,
+        recentRows: recent,
+        alarmJournal: liveHub.getAlarmJournal(streamId, req.sessionId),
+      });
+
+      const unsubscribe = liveHub.subscribe(
+        streamId,
+        (tickEvt) => {
+          writeEvent('tick', tickEvt);
+        },
+        req.sessionId
+      );
+
+      const heartbeat = setInterval(() => {
+        if (!res.writableEnded) {
+          res.write(': heartbeat\n\n');
+        }
+      }, 15_000);
+
+      req.on('close', () => {
+        clearInterval(heartbeat);
+        unsubscribe();
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/live/streams/:streamId/fault', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const streamId = String(req.params.streamId);
+      const body = parseOrThrow(liveFaultSchema, req.body);
+      const summary = liveHub.injectFault(streamId, body.fault, req.sessionId);
+      res.json({ stream: summary });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/live/streams/:streamId/models', async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const streamId = String(req.params.streamId);
+      const body = parseOrThrow(liveBindModelsSchema, req.body);
+      const summary = await liveHub.bindModels(
+        streamId,
+        {
+          pcaModelId: body.pca_model_id,
+          plsModelId: body.pls_model_id,
+          alarmLimits: body.alarm_limits,
+        },
+        req.sessionId
+      );
+      res.json({ stream: summary });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/live/streams/:streamId/alarms', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const streamId = String(req.params.streamId);
+      const journal = liveHub.getAlarmJournal(streamId, req.sessionId);
+      res.json({ alarms: journal });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/live/streams/:streamId/alarms/ack', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const streamId = String(req.params.streamId);
+      const body = parseOrThrow(liveAckAlarmSchema, req.body ?? {});
+      const activeAlarms = liveHub.acknowledgeAlarm(streamId, body.tag_id, req.sessionId);
+      res.json({ active_alarms: activeAlarms });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/live/streams/:streamId/alarms/shelve', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const streamId = String(req.params.streamId);
+      const body = parseOrThrow(liveShelveAlarmSchema, req.body);
+      const activeAlarms = liveHub.shelveAlarm(streamId, body.tag_id, body.minutes, req.sessionId);
+      res.json({ active_alarms: activeAlarms });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/live/streams/:streamId/snapshot', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const streamId = String(req.params.streamId);
+      const { filename, table } = liveHub.snapshotToTable(streamId, req.sessionId);
+      const entry = store.putDataset(filename, table, undefined, req.sessionId);
+      res.json({
+        dataset_info: buildUploadResponse(entry.datasetId, entry.filename, entry.table),
+        rows: tableToRecords(entry.table, 0, Math.min(entry.table.rows.length, 5000)),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete('/live/streams/:streamId', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const streamId = String(req.params.streamId);
+      liveHub.stopAndDeleteStream(streamId, req.sessionId);
+      res.json({ deleted: true, stream_id: streamId });
     } catch (err) {
       next(err);
     }

@@ -16,15 +16,23 @@ import {
   X,
 } from 'lucide-react';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
-import type { PIDNodeKind } from '../../types';
+import type { PDFExportOptions, PIDNodeKind } from '../../types';
 import { validateFlowsheetPayload } from '../../utils/flowsheetValidation';
+import { exportPlantFlowsheetPdf } from '../../utils/pidPdfExporter';
 import { PID_NODE_TYPES } from './ISAEquipmentNodes';
+import { PIDExportModal } from './PIDExportModal';
 import { PIDPalette } from './PIDPalette';
+import { SheetTabsBar } from './SheetTabsBar';
+import { StreamTableDrawer } from './StreamTableDrawer';
 import { TagInspector } from './TagInspector';
 
 const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
+  const sheets = useWorkbenchStore((s) => s.sheets);
+  const activeSheetId = useWorkbenchStore((s) => s.activeSheetId);
+  const setActiveSheet = useWorkbenchStore((s) => s.setActiveSheet);
   const nodes = useWorkbenchStore((s) => s.nodes);
   const edges = useWorkbenchStore((s) => s.edges);
+  const tagRegistry = useWorkbenchStore((s) => s.tagRegistry);
   const canvasTheme = useWorkbenchStore((s) => s.canvasTheme);
   const setCanvasTheme = useWorkbenchStore((s) => s.setCanvasTheme);
   const onNodesChange = useWorkbenchStore((s) => s.onNodesChange);
@@ -43,26 +51,68 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
   const pidCanvasCommand = useWorkbenchStore((s) => s.pidCanvasCommand);
 
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [streamTableOpen, setStreamTableOpen] = useState(false);
+  const [pdfModalOpen, setPdfModalOpen] = useState(false);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastHandledCommandIdRef = useRef<number>(pidCanvasCommand?.id ?? 0);
   const { screenToFlowPosition, fitView, zoomIn, zoomOut } = useReactFlow();
 
+  const activeSheet = useMemo(
+    () => sheets.find((s) => s.id === activeSheetId) ?? sheets[0],
+    [sheets, activeSheetId]
+  );
+  const isPfdMode = activeSheet?.discipline === 'pfd';
+
+  // In PFD mode, declutter secondary instrument/controller bubbles while highlighting process & utility streams
+  const displayNodes = useMemo(() => {
+    if (!isPfdMode) return nodes;
+    return nodes.map((n) => {
+      const isSecondaryInstrument =
+        n.data.kind === 'sensor' || n.data.kind === 'controller';
+      return isSecondaryInstrument ? { ...n, hidden: true } : n;
+    });
+  }, [nodes, isPfdMode]);
+
   const displayEdges = useMemo(
     () =>
       edges.map((e) => {
-        const isSignal = e.data?.streamType === 'signal' || e.data?.streamType === 'electrical';
+        const isSignal =
+          e.data?.streamType === 'signal' ||
+          e.data?.streamType === 'electrical' ||
+          e.data?.streamType === 'pneumatic';
+        const streamNo = e.data?.stream?.streamNo;
+        const lineNo = e.data?.stream?.lineNumber;
+        const computedLabel =
+          isPfdMode && streamNo
+            ? streamNo
+            : !isPfdMode && (streamNo || lineNo)
+              ? [streamNo, lineNo].filter(Boolean).join(' · ')
+              : e.label;
+
         return {
           ...e,
-          animated: isPlaying && e.data?.streamType !== 'signal',
+          hidden: isPfdMode && isSignal,
+          label: computedLabel,
+          labelStyle: { fontSize: 10, fontWeight: 700, fontFamily: 'monospace', fill: '#0f172a' },
+          labelBgStyle: { fill: '#ffffff', fillOpacity: 0.9, rx: 3, ry: 3 },
+          animated: isPlaying && !isSignal,
           style: {
             ...e.style,
             strokeWidth: isSignal ? Math.max(1.2, edgeStrokeWidth - 0.5) : edgeStrokeWidth,
           },
         };
       }),
-    [edges, isPlaying, edgeStrokeWidth]
+    [edges, isPlaying, edgeStrokeWidth, isPfdMode]
   );
+
+  // Re-fit smoothly whenever switching between plant sheets
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void fitView({ padding: 0.16, duration: 180 });
+    }, 40);
+    return () => window.clearTimeout(timer);
+  }, [activeSheetId, fitView]);
 
   const onDragOver = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -102,7 +152,7 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
   };
 
   const exportDiagram = useCallback(
-    async (format: 'png' | 'svg' | 'pdf') => {
+    async (format: 'png' | 'svg') => {
       const el = wrapperRef.current?.querySelector('.react-flow') as HTMLElement | null;
       if (!el) return;
       setBannerError(null);
@@ -123,34 +173,14 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
           const dataUrl = await toSvg(el, { backgroundColor: '#ffffff', filter });
           const a = document.createElement('a');
           a.href = dataUrl;
-          a.download = 'pid_flowsheet.svg';
+          a.download = `${activeSheet?.titleBlock.drawingNumber || 'pid_flowsheet'}.svg`;
           a.click();
-        } else if (format === 'png') {
+        } else {
           const dataUrl = await toPng(el, { backgroundColor: '#ffffff', pixelRatio: 2, filter });
           const a = document.createElement('a');
           a.href = dataUrl;
-          a.download = 'pid_flowsheet.png';
+          a.download = `${activeSheet?.titleBlock.drawingNumber || 'pid_flowsheet'}.png`;
           a.click();
-        } else {
-          const [{ jsPDF }, dataUrl] = await Promise.all([
-            import('jspdf'),
-            toPng(el, { backgroundColor: '#ffffff', pixelRatio: 2, filter }),
-          ]);
-          const pdf = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
-          const w = pdf.internal.pageSize.getWidth();
-          const h = pdf.internal.pageSize.getHeight();
-          const rect = el.getBoundingClientRect();
-          const srcW = Math.max(1, rect.width);
-          const srcH = Math.max(1, rect.height);
-          const maxW = w - 40;
-          const maxH = h - 40;
-          const scale = Math.min(maxW / srcW, maxH / srcH);
-          const drawW = srcW * scale;
-          const drawH = srcH * scale;
-          const offsetX = (w - drawW) / 2;
-          const offsetY = (h - drawH) / 2;
-          pdf.addImage(dataUrl, 'PNG', offsetX, offsetY, drawW, drawH);
-          pdf.save('pid_flowsheet.pdf');
         }
       } catch (err) {
         setBannerError(
@@ -164,7 +194,44 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
         }
       }
     },
-    [setCanvasTheme]
+    [setCanvasTheme, activeSheet]
+  );
+
+  const handleExportConfigurablePdf = useCallback(
+    async (options: PDFExportOptions) => {
+      const prevTheme = useWorkbenchStore.getState().canvasTheme;
+      if (prevTheme !== 'blueprint') {
+        setCanvasTheme('blueprint');
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+        );
+      }
+      try {
+        await exportPlantFlowsheetPdf({
+          sheets: useWorkbenchStore.getState().sheets,
+          activeSheetId: useWorkbenchStore.getState().activeSheetId,
+          tagRegistry: useWorkbenchStore.getState().tagRegistry,
+          options,
+          getViewportElement: () =>
+            wrapperRef.current?.querySelector('.react-flow__viewport') as HTMLElement | null,
+          switchToSheetAndWait: async (targetId) => {
+            if (useWorkbenchStore.getState().activeSheetId !== targetId) {
+              setActiveSheet(targetId);
+              await new Promise<void>((resolve) =>
+                window.setTimeout(() => {
+                  requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+                }, 90)
+              );
+            }
+          },
+        });
+      } finally {
+        if (prevTheme !== 'blueprint') {
+          setCanvasTheme(prevTheme);
+        }
+      }
+    },
+    [setCanvasTheme, setActiveSheet]
   );
 
   // Execute Ribbon-dispatched P&ID canvas commands (zoom, fit, export, import)
@@ -189,7 +256,8 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
         void exportDiagram('svg');
         break;
       case 'exportPdf':
-        void exportDiagram('pdf');
+      case 'openPdfModal':
+        setPdfModalOpen(true);
         break;
       case 'importJson':
         fileInputRef.current?.click();
@@ -211,14 +279,30 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
         {/* Slim 28px header only when docked in Split P&ID compact mode */}
         {compact && (
           <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-piw-border bg-piw-surface px-3 text-[11px]">
-            <div className="flex items-center gap-2 whitespace-nowrap">
-              <span className="font-semibold text-piw-ink">P&amp;ID Flowsheet</span>
+            <div className="flex items-center gap-2 whitespace-nowrap min-w-0">
+              <span className="font-semibold text-piw-ink truncate">
+                {activeSheet?.name || 'P&ID Flowsheet'}
+              </span>
               <span className="text-piw-borderStrong" aria-hidden="true">·</span>
               <span className="font-mono tabular-nums text-[10px] text-piw-inkMuted">
                 {nodes.length} nodes · {edges.length} lines
               </span>
             </div>
             <div className="flex items-center gap-1">
+              {sheets.length > 1 && (
+                <select
+                  aria-label="Select plant sheet"
+                  value={activeSheetId}
+                  onChange={(e) => setActiveSheet(e.target.value)}
+                  className="h-5 rounded border border-piw-borderStrong bg-piw-surface px-1 text-[10px] font-medium text-piw-ink"
+                >
+                  {sheets.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.titleBlock.drawingNumber}
+                    </option>
+                  ))}
+                </select>
+              )}
               <button
                 type="button"
                 onClick={() => void fitView({ padding: 0.2, duration: 200 })}
@@ -260,12 +344,31 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
 
         {/* React Flow Drafting Area */}
         <div
-          className={`flex-1 ${isBlueprint ? 'bg-[#FAFBFD]' : 'bg-[#0F172A]'}`}
+          className={`relative flex-1 ${isBlueprint ? 'bg-[#FAFBFD]' : 'bg-[#0F172A]'}`}
           onDragOver={onDragOver}
           onDrop={onDrop}
         >
+          {/* Floating subtle Drawing Stamp */}
+          {!compact && activeSheet && (
+            <div className="pointer-events-none absolute left-3 top-2.5 z-10 flex items-center gap-2 rounded-md border border-slate-200/80 bg-white/90 px-2.5 py-1 text-[10.5px] shadow-xs backdrop-blur-xs">
+              <span
+                className={`rounded px-1.5 py-0.2 font-mono text-[9.5px] font-bold uppercase ${
+                  isPfdMode ? 'bg-emerald-100 text-emerald-800' : 'bg-blue-100 text-blue-800'
+                }`}
+              >
+                {activeSheet.discipline}
+              </span>
+              <span className="font-mono font-semibold text-slate-800">
+                {activeSheet.titleBlock.drawingNumber}
+              </span>
+              <span className="text-slate-300">|</span>
+              <span className="text-slate-600">{activeSheet.titleBlock.sheetTitle}</span>
+              <span className="font-mono text-slate-400">({activeSheet.titleBlock.revision})</span>
+            </div>
+          )}
+
           <ReactFlow
-            nodes={nodes}
+            nodes={displayNodes}
             edges={displayEdges}
             nodeTypes={PID_NODE_TYPES}
             onNodesChange={onNodesChange}
@@ -298,9 +401,35 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
             )}
           </ReactFlow>
         </div>
+
+        {/* Collapsible H&MB Stream Table Drawer */}
+        {!compact && (
+          <StreamTableDrawer
+            open={streamTableOpen}
+            onClose={() => setStreamTableOpen(false)}
+          />
+        )}
+
+        {/* Multi-Sheet CAD Tabs Bar */}
+        {!compact && (
+          <SheetTabsBar
+            streamTableOpen={streamTableOpen}
+            onToggleStreamTable={() => setStreamTableOpen((v) => !v)}
+            onOpenPrintModal={() => setPdfModalOpen(true)}
+          />
+        )}
       </div>
 
       {!compact && showInspector && <TagInspector />}
+
+      {/* Printable Engineering PDF Export Modal (A4/A3/A2/A1/ANSI/Custom) */}
+      <PIDExportModal
+        open={pdfModalOpen}
+        sheetCount={sheets.length}
+        activeSheetName={activeSheet?.name || 'Active Sheet'}
+        onClose={() => setPdfModalOpen(false)}
+        onExport={handleExportConfigurablePdf}
+      />
     </div>
   );
 };

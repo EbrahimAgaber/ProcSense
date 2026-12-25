@@ -15,8 +15,11 @@ import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { SPCChartType, SPCSeries } from '../../types';
 import { lttbIndices } from '../../utils/lttb';
 import { PlotlyChart } from '../common/PlotlyChart';
+import { GageRRView } from './GageRRView';
+import { GraphBuilderView } from './GraphBuilderView';
+import { HypothesisView } from './HypothesisView';
 
-type StatsTab = 'spc' | 'capability' | 'regression';
+type StatsTab = 'spc' | 'capability' | 'hypothesis' | 'msa' | 'regression' | 'graph';
 
 const LIGHT_INPUT_CLASS =
   'rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 font-mono text-xs text-piw-ink transition-colors focus:border-piw-accent focus:outline-none';
@@ -735,21 +738,30 @@ export const SPCStatsView: React.FC = () => {
                   >
                     <option value="imr">I-MR (Individuals &amp; Moving Range)</option>
                     <option value="xbar_r">Xbar-R (Subgroup Mean &amp; Range)</option>
+                    <option value="xbar_s">Xbar-S (Subgroup Mean &amp; Std Dev, n ≤ 25)</option>
                     <option value="ewma">EWMA (Drift Sensitive)</option>
                     <option value="cusum">CUSUM (Two-Sided Tabular)</option>
+                    <option value="p">p-Chart (Fraction Nonconforming)</option>
+                    <option value="np">np-Chart (Count Nonconforming)</option>
+                    <option value="c">c-Chart (Defects Count)</option>
+                    <option value="u">u-Chart (Defects per Unit)</option>
                   </select>
                 </div>
 
-                {chartType === 'xbar_r' && (
+                {(chartType === 'xbar_r' ||
+                  chartType === 'xbar_s' ||
+                  chartType === 'p' ||
+                  chartType === 'np' ||
+                  chartType === 'u') && (
                   <div>
                     <label htmlFor="spc-subgroup" className="mb-1 block text-[11px] font-medium text-piw-inkSecondary">
-                      Subgroup Size (n)
+                      {chartType === 'xbar_r' || chartType === 'xbar_s' ? 'Subgroup Size (n)' : 'Sample Size (n)'}
                     </label>
                     <input
                       id="spc-subgroup"
                       type="number"
                       min={2}
-                      max={10}
+                      max={chartType === 'xbar_r' ? 10 : chartType === 'xbar_s' ? 25 : 10000}
                       value={subgroupSize}
                       onChange={(e) => setSubgroupSize(Number(e.target.value))}
                       className={`w-20 tabular-nums ${LIGHT_INPUT_CLASS}`}
@@ -1598,6 +1610,59 @@ export const SPCStatsView: React.FC = () => {
                     </div>
                   )}
 
+                  {capabilityResult.box_cox && (
+                    <div className="rounded-xl border border-blue-200 bg-blue-50/40 p-4 shadow-xs">
+                      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-900">
+                          Box-Cox Optimal Power Transformation (Minitab / JMP Non-Normal Capability)
+                        </span>
+                        <span className="font-mono text-[11px] font-semibold text-piw-accent">
+                          λ* = {capabilityResult.box_cox.lambda.toFixed(3)} (Rounded λ ={' '}
+                          {capabilityResult.box_cox.rounded_lambda})
+                          {capabilityResult.box_cox.shift > 0
+                            ? ` · Shift +${capabilityResult.box_cox.shift}`
+                            : ''}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2.5 font-mono text-xs sm:grid-cols-4">
+                        <div className="rounded-lg border border-blue-200/70 bg-white px-2.5 py-1.5">
+                          <div className="font-sans text-[10px] text-slate-500">AD Normality p (Before → After)</div>
+                          <div className="font-semibold text-slate-900">
+                            {formatPValue(capabilityResult.box_cox.ad_pvalue_before)} →{' '}
+                            <span
+                              className={
+                                capabilityResult.box_cox.ad_pvalue_after >= 0.05
+                                  ? 'text-emerald-700'
+                                  : 'text-amber-700'
+                              }
+                            >
+                              {formatPValue(capabilityResult.box_cox.ad_pvalue_after)}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-blue-200/70 bg-white px-2.5 py-1.5">
+                          <div className="font-sans text-[10px] text-slate-500">Box-Cox Cp</div>
+                          <div className="font-bold text-slate-900">
+                            {fmtOptNum(capabilityResult.box_cox.cp_transformed, 3)}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-blue-200/70 bg-white px-2.5 py-1.5">
+                          <div className="font-sans text-[10px] text-slate-500">Box-Cox Cpk</div>
+                          <div className="font-bold text-piw-accent">
+                            {fmtOptNum(capabilityResult.box_cox.cpk_transformed, 3)}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-blue-200/70 bg-white px-2.5 py-1.5">
+                          <div className="font-sans text-[10px] text-slate-500">Box-Cox Pp / Ppk</div>
+                          <div className="font-bold text-slate-900">
+                            {fmtOptNum(capabilityResult.box_cox.pp_transformed, 3)} /{' '}
+                            {fmtOptNum(capabilityResult.box_cox.ppk_transformed, 3)}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Detailed Minitab Capability Breakdown */}
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
                     <div className="rounded-xl border border-piw-border bg-piw-surface p-4 shadow-xs">
@@ -1655,6 +1720,15 @@ export const SPCStatsView: React.FC = () => {
               )}
             </div>
           )}
+
+          {/* TAB: HYPOTHESIS TESTING, ANOVA & POWER */}
+          {tab === 'hypothesis' && <HypothesisView />}
+
+          {/* TAB: MEASUREMENT SYSTEMS ANALYSIS (GAGE R&R) */}
+          {tab === 'msa' && <GageRRView />}
+
+          {/* TAB: EXPLORATORY GRAPH BUILDER */}
+          {tab === 'graph' && <GraphBuilderView />}
 
           {/* TAB 3: REGRESSION & CORRELATION */}
           {tab === 'regression' && (

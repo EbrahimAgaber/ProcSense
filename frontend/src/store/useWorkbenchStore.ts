@@ -16,6 +16,10 @@ import {
   DEFAULT_TAG_REGISTRY,
   inferInstrumentClass,
 } from '../data/defaultCstrFlowsheet';
+import {
+  buildDefaultSingleCstrSheet,
+  buildTwoSheetPlantTemplate,
+} from '../data/defaultPlantFlowsheet';
 import type {
   ActiveModule,
   AlarmSeverity,
@@ -25,8 +29,10 @@ import type {
   DOEDesignType,
   DOEFactorSpec,
   DOERunRow,
+  DrawingTitleBlock,
   EdgeStreamType,
   FddSubTab,
+  FlowsheetSheet,
   NoiseStressTestResult,
   PCAContribution,
   PCAResult,
@@ -39,12 +45,15 @@ import type {
   RegressionResult,
   RibbonTabId,
   RSMResult,
+  SheetDiscipline,
   SPCResult,
   StatsSubTab,
+  StreamData,
   SupervisedFDDResult,
   TagSpec,
 } from '../types';
 import { DEFAULT_APPEARANCE } from '../utils/appearance';
+import { createDefaultTitleBlock } from '../utils/flowsheetValidation';
 
 export interface LiveNodeOverlay {
   value?: number;
@@ -60,20 +69,35 @@ export interface PIDHistorySnapshot {
   nodes: PIDNode[];
   edges: PIDEdge[];
   tagRegistry: Record<string, TagSpec>;
+  sheets: FlowsheetSheet[];
+  activeSheetId: string;
 }
 
 const MAX_HISTORY = 40;
+
+function syncActiveSheet(
+  sheets: FlowsheetSheet[],
+  activeSheetId: string,
+  nodes: PIDNode[],
+  edges: PIDEdge[]
+): FlowsheetSheet[] {
+  return sheets.map((sh) => (sh.id === activeSheetId ? { ...sh, nodes, edges } : sh));
+}
 
 function withHistory(state: {
   nodes: PIDNode[];
   edges: PIDEdge[];
   tagRegistry: Record<string, TagSpec>;
+  sheets: FlowsheetSheet[];
+  activeSheetId: string;
   historyPast: PIDHistorySnapshot[];
 }): { historyPast: PIDHistorySnapshot[]; historyFuture: PIDHistorySnapshot[] } {
   const snapshot: PIDHistorySnapshot = {
     nodes: state.nodes,
     edges: state.edges,
     tagRegistry: state.tagRegistry,
+    sheets: state.sheets,
+    activeSheetId: state.activeSheetId,
   };
   return {
     historyPast: [...state.historyPast.slice(-(MAX_HISTORY - 1)), snapshot],
@@ -95,7 +119,9 @@ interface WorkbenchState {
   appearance: AppearanceSettings;
   pidCanvasCommand: PidCanvasCommand | null;
 
-  // Persisted P&ID & Tag Registry
+  // Persisted P&ID / PFD Multi-Sheet & Tag Registry
+  sheets: FlowsheetSheet[];
+  activeSheetId: string;
   nodes: PIDNode[];
   edges: PIDEdge[];
   tagRegistry: Record<string, TagSpec>;
@@ -109,6 +135,15 @@ interface WorkbenchState {
   replayIndex: number;
   isPlaying: boolean;
   playbackSpeed: number;
+
+  // Runtime Phase 3 Live Monitoring State (non-persisted)
+  monitorMode: 'replay' | 'live';
+  liveDrawerOpen: boolean;
+  liveStream: import('../types').LiveStreamSummary | null;
+  liveConnected: boolean;
+  liveBuffer: Record<string, unknown>[];
+  liveLatestTick: import('../types').LiveTickEvent | null;
+  liveAlarms: import('../types').LiveAlarmRecord[];
 
   // Runtime FDD & Stats Results
   pcaResult: PCAResult | null;
@@ -134,6 +169,14 @@ interface WorkbenchState {
   projectName: string;
 
   // Actions
+  setMonitorMode: (mode: 'replay' | 'live') => void;
+  setLiveDrawerOpen: (open: boolean) => void;
+  setLiveStream: (stream: import('../types').LiveStreamSummary | null) => void;
+  setLiveConnected: (connected: boolean) => void;
+  setLiveBuffer: (rows: Record<string, unknown>[]) => void;
+  pushLiveTick: (tick: import('../types').LiveTickEvent) => void;
+  setLiveAlarms: (alarms: import('../types').LiveAlarmRecord[]) => void;
+  clearLiveState: () => void;
   setActiveModule: (m: ActiveModule) => void;
   setActiveRibbonTab: (tab: RibbonTabId) => void;
   setFddActiveTab: (tab: FddSubTab) => void;
@@ -149,6 +192,26 @@ interface WorkbenchState {
   clearNodeVisualStyle: (nodeId: string) => void;
   applyStyleToAllNodes: (style: PIDNodeVisualStyle) => void;
   dispatchPidCommand: (type: PidCanvasCommandType) => void;
+
+  // Multi-Sheet, Stream H&MB & Off-Page Connector Actions
+  setActiveSheet: (sheetId: string) => void;
+  addSheet: (discipline?: SheetDiscipline, name?: string) => void;
+  duplicateSheet: (sheetId: string) => void;
+  renameSheet: (sheetId: string, name: string) => void;
+  setSheetDiscipline: (sheetId: string, discipline: SheetDiscipline) => void;
+  deleteSheet: (sheetId: string) => void;
+  updateSheetTitleBlock: (sheetId: string, patch: Partial<DrawingTitleBlock>) => void;
+  updateEdgeStream: (edgeId: string, streamPatch: Partial<StreamData>, sheetId?: string) => void;
+  updateNodeConnectorLink: (
+    nodeId: string,
+    patch: {
+      linkedSheetId?: string;
+      linkedConnectorTag?: string;
+      connectorDirection?: 'to' | 'from';
+      streamNo?: string;
+    }
+  ) => void;
+  loadTwoSheetPlantTemplate: () => void;
 
   onNodesChange: (changes: NodeChange<PIDNode>[]) => void;
   onEdgesChange: (changes: EdgeChange<PIDEdge>[]) => void;
@@ -166,6 +229,8 @@ interface WorkbenchState {
     edges: PIDEdge[];
     tagRegistry: Record<string, TagSpec>;
     faultNodeMap?: Record<string, string[]>;
+    sheets?: FlowsheetSheet[];
+    activeSheetId?: string;
   }) => void;
   undo: () => void;
   redo: () => void;
@@ -251,6 +316,14 @@ const KIND_PREFIX: Record<PIDNodeKind, string> = {
   heater: 'H',
   sis: 'SIS',
   psv: 'PSV',
+  offPageConnector: 'OPC',
+  checkValve: 'CV',
+  gateValve: 'GV',
+  mixer: 'M',
+  filter: 'F',
+  boiler: 'B',
+  flare: 'FL',
+  streamFlag: 'S',
 };
 
 const KIND_LABEL: Record<PIDNodeKind, string> = {
@@ -267,6 +340,14 @@ const KIND_LABEL: Record<PIDNodeKind, string> = {
   heater: 'Fired Heater',
   sis: 'SIS Interlock',
   psv: 'Pressure Safety Valve',
+  offPageConnector: 'Off-Page Link',
+  checkValve: 'Check Valve',
+  gateValve: 'Isolation Valve',
+  mixer: 'Inline Mixer',
+  filter: 'Process Filter',
+  boiler: 'Steam Boiler',
+  flare: 'Flare Stack',
+  streamFlag: 'Stream Flag',
 };
 
 const EDGE_STREAM_STYLES: Record<
@@ -279,6 +360,8 @@ const EDGE_STREAM_STYLES: Record<
   electrical: { color: '#7c3aed', strokeWidth: 1.75, strokeDasharray: '3 3' },
   pneumatic: { color: '#475569', strokeWidth: 1.85, strokeDasharray: '8 2 2 2' },
 };
+
+const INITIAL_DEFAULT_SHEET = buildDefaultSingleCstrSheet();
 
 let nextPidCommandId = 1;
 
@@ -297,8 +380,10 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       appearance: { ...DEFAULT_APPEARANCE },
       pidCanvasCommand: null,
 
-      nodes: DEFAULT_CSTR_NODES,
-      edges: DEFAULT_CSTR_EDGES,
+      sheets: [INITIAL_DEFAULT_SHEET],
+      activeSheetId: INITIAL_DEFAULT_SHEET.id,
+      nodes: INITIAL_DEFAULT_SHEET.nodes,
+      edges: INITIAL_DEFAULT_SHEET.edges,
       tagRegistry: DEFAULT_TAG_REGISTRY,
       faultNodeMap: DEFAULT_FAULT_NODE_MAP,
       historyPast: [],
@@ -309,6 +394,14 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       replayIndex: 0,
       isPlaying: false,
       playbackSpeed: 2,
+
+      monitorMode: 'replay',
+      liveDrawerOpen: false,
+      liveStream: null,
+      liveConnected: false,
+      liveBuffer: [],
+      liveLatestTick: null,
+      liveAlarms: [],
 
       pcaResult: null,
       pcaContribution: null,
@@ -335,6 +428,41 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       multiRsmResult: null,
       projectName: 'CSTR Unit-100 Audit',
 
+      setMonitorMode: (monitorMode) =>
+        set((state) => ({
+          monitorMode,
+          isPlaying: monitorMode === 'live' ? false : state.isPlaying,
+        })),
+      setLiveDrawerOpen: (liveDrawerOpen) => set({ liveDrawerOpen }),
+      setLiveStream: (liveStream) => set({ liveStream }),
+      setLiveConnected: (liveConnected) => set({ liveConnected }),
+      setLiveBuffer: (rows) => set({ liveBuffer: rows.slice(-300) }),
+      pushLiveTick: (tick) =>
+        set((state) => ({
+          liveLatestTick: tick,
+          liveAlarms: tick.activeAlarms,
+          liveBuffer: [...state.liveBuffer.slice(-299), tick.tags],
+          liveStream: state.liveStream
+            ? {
+                ...state.liveStream,
+                sampleCount: state.liveStream.sampleCount + 1,
+                activeFault: tick.fault,
+                lastTickAt: tick.timestamp,
+                activeAlarmsCount: tick.alarmSummary.active,
+                unackedAlarmsCount: tick.alarmSummary.unacked,
+              }
+            : null,
+        })),
+      setLiveAlarms: (liveAlarms) => set({ liveAlarms }),
+      clearLiveState: () =>
+        set({
+          liveStream: null,
+          liveConnected: false,
+          liveBuffer: [],
+          liveLatestTick: null,
+          liveAlarms: [],
+          monitorMode: 'replay',
+        }),
       setActiveModule: (activeModule) => set({ activeModule }),
       setActiveRibbonTab: (activeRibbonTab) => set({ activeRibbonTab }),
       setFddActiveTab: (fddActiveTab) => set({ fddActiveTab }),
@@ -356,9 +484,8 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           },
         })),
       updateNodeVisualStyle: (nodeId, patch) =>
-        set((state) => ({
-          ...withHistory(state),
-          nodes: state.nodes.map((n) =>
+        set((state) => {
+          const nextNodes = state.nodes.map((n) =>
             n.id === nodeId
               ? {
                   ...n,
@@ -371,12 +498,16 @@ export const useWorkbenchStore = create<WorkbenchState>()(
                   },
                 }
               : n
-          ),
-        })),
+          );
+          return {
+            ...withHistory(state),
+            nodes: nextNodes,
+            sheets: syncActiveSheet(state.sheets, state.activeSheetId, nextNodes, state.edges),
+          };
+        }),
       clearNodeVisualStyle: (nodeId) =>
-        set((state) => ({
-          ...withHistory(state),
-          nodes: state.nodes.map((n) =>
+        set((state) => {
+          const nextNodes = state.nodes.map((n) =>
             n.id === nodeId
               ? {
                   ...n,
@@ -386,24 +517,16 @@ export const useWorkbenchStore = create<WorkbenchState>()(
                   },
                 }
               : n
-          ),
-        })),
+          );
+          return {
+            ...withHistory(state),
+            nodes: nextNodes,
+            sheets: syncActiveSheet(state.sheets, state.activeSheetId, nextNodes, state.edges),
+          };
+        }),
       applyStyleToAllNodes: (style) =>
-        set((state) => ({
-          ...withHistory(state),
-          appearance: {
-            ...state.appearance,
-            ...(style.fontFamily !== undefined ? { fontFamily: style.fontFamily } : {}),
-            ...(style.fontSize !== undefined ? { fontSize: style.fontSize } : {}),
-            ...(style.bold !== undefined ? { bold: style.bold } : {}),
-            ...(style.italic !== undefined ? { italic: style.italic } : {}),
-            ...(style.underline !== undefined ? { underline: style.underline } : {}),
-            ...(style.textColor !== undefined ? { textColor: style.textColor } : {}),
-            ...(style.fillColor !== undefined ? { fillColor: style.fillColor } : {}),
-            ...(style.strokeColor !== undefined ? { strokeColor: style.strokeColor } : {}),
-            ...(style.strokeWidth !== undefined ? { strokeWidth: style.strokeWidth } : {}),
-          },
-          nodes: state.nodes.map((n) => ({
+        set((state) => {
+          const nextNodes = state.nodes.map((n) => ({
             ...n,
             data: {
               ...n.data,
@@ -412,28 +535,265 @@ export const useWorkbenchStore = create<WorkbenchState>()(
                 ...style,
               },
             },
-          })),
-        })),
+          }));
+          return {
+            ...withHistory(state),
+            appearance: {
+              ...state.appearance,
+              ...(style.fontFamily !== undefined ? { fontFamily: style.fontFamily } : {}),
+              ...(style.fontSize !== undefined ? { fontSize: style.fontSize } : {}),
+              ...(style.bold !== undefined ? { bold: style.bold } : {}),
+              ...(style.italic !== undefined ? { italic: style.italic } : {}),
+              ...(style.underline !== undefined ? { underline: style.underline } : {}),
+              ...(style.textColor !== undefined ? { textColor: style.textColor } : {}),
+              ...(style.fillColor !== undefined ? { fillColor: style.fillColor } : {}),
+              ...(style.strokeColor !== undefined ? { strokeColor: style.strokeColor } : {}),
+              ...(style.strokeWidth !== undefined ? { strokeWidth: style.strokeWidth } : {}),
+            },
+            nodes: nextNodes,
+            sheets: syncActiveSheet(state.sheets, state.activeSheetId, nextNodes, state.edges),
+          };
+        }),
       dispatchPidCommand: (type) => {
         nextPidCommandId += 1;
         set({ pidCanvasCommand: { id: nextPidCommandId, type } });
       },
 
+      // --- Multi-Sheet, Stream H&MB & Off-Page Connector Actions ---
+      setActiveSheet: (sheetId) =>
+        set((state) => {
+          const synced = syncActiveSheet(state.sheets, state.activeSheetId, state.nodes, state.edges);
+          const target = synced.find((s) => s.id === sheetId);
+          if (!target) return state;
+          return {
+            sheets: synced,
+            activeSheetId: target.id,
+            nodes: target.nodes,
+            edges: target.edges,
+            selectedNodeId: null,
+          };
+        }),
+
+      addSheet: (discipline = 'pid', name) =>
+        set((state) => {
+          const synced = syncActiveSheet(state.sheets, state.activeSheetId, state.nodes, state.edges);
+          const idx = synced.length + 1;
+          const unitNum = idx * 100;
+          const id = `sheet-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const sheetName = name?.trim() || `Unit ${unitNum} — Sheet ${idx} (${discipline.toUpperCase()})`;
+          const newSheet: FlowsheetSheet = {
+            id,
+            name: sheetName,
+            discipline,
+            nodes: [],
+            edges: [],
+            titleBlock: createDefaultTitleBlock({
+              drawingNumber: `${discipline.toUpperCase()}-${unitNum}-001`,
+              sheetTitle: sheetName,
+              plantName: synced[0]?.titleBlock.plantName || 'ProcSense Plant Complex',
+            }),
+          };
+          return {
+            ...withHistory(state),
+            sheets: [...synced, newSheet],
+            activeSheetId: id,
+            nodes: [],
+            edges: [],
+            selectedNodeId: null,
+          };
+        }),
+
+      duplicateSheet: (sheetId) =>
+        set((state) => {
+          const synced = syncActiveSheet(state.sheets, state.activeSheetId, state.nodes, state.edges);
+          const src = synced.find((s) => s.id === sheetId);
+          if (!src) return state;
+          const id = `sheet-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const suffix = Math.random().toString(36).slice(2, 5);
+          const idMap = new Map<string, string>();
+          const nextRegistry = { ...state.tagRegistry };
+          const clonedNodes: PIDNode[] = src.nodes.map((n) => {
+            const newNodeId = `${n.id}-${suffix}`;
+            idMap.set(n.id, newNodeId);
+            const newTagId = `${n.data.tagId}-${synced.length + 1}`;
+            const origSpec = state.tagRegistry[n.data.tagId];
+            if (origSpec) {
+              nextRegistry[newTagId] = {
+                ...origSpec,
+                tagId: newTagId,
+                nodeId: newNodeId,
+              };
+            }
+            return {
+              ...n,
+              id: newNodeId,
+              data: { ...n.data, tagId: newTagId },
+            };
+          });
+          const clonedEdges: PIDEdge[] = src.edges.map((e) => ({
+            ...e,
+            id: `${e.id}-${suffix}`,
+            source: idMap.get(e.source) ?? e.source,
+            target: idMap.get(e.target) ?? e.target,
+          }));
+          const copySheet: FlowsheetSheet = {
+            id,
+            name: `${src.name} (Copy)`,
+            discipline: src.discipline,
+            nodes: clonedNodes,
+            edges: clonedEdges,
+            titleBlock: {
+              ...src.titleBlock,
+              drawingNumber: `${src.titleBlock.drawingNumber}-C`,
+              sheetTitle: `${src.titleBlock.sheetTitle} (Copy)`,
+            },
+          };
+          return {
+            ...withHistory(state),
+            sheets: [...synced, copySheet],
+            activeSheetId: id,
+            nodes: clonedNodes,
+            edges: clonedEdges,
+            tagRegistry: nextRegistry,
+            selectedNodeId: null,
+          };
+        }),
+
+      renameSheet: (sheetId, name) =>
+        set((state) => {
+          const clean = name.trim();
+          if (!clean) return state;
+          return {
+            sheets: state.sheets.map((s) =>
+              s.id === sheetId
+                ? { ...s, name: clean, titleBlock: { ...s.titleBlock, sheetTitle: clean } }
+                : s
+            ),
+          };
+        }),
+
+      setSheetDiscipline: (sheetId, discipline) =>
+        set((state) => ({
+          sheets: state.sheets.map((s) => (s.id === sheetId ? { ...s, discipline } : s)),
+        })),
+
+      deleteSheet: (sheetId) =>
+        set((state) => {
+          if (state.sheets.length <= 1) return state;
+          const synced = syncActiveSheet(state.sheets, state.activeSheetId, state.nodes, state.edges);
+          const target = synced.find((s) => s.id === sheetId);
+          if (!target) return state;
+          const remaining = synced.filter((s) => s.id !== sheetId);
+          const removedIds = new Set(target.nodes.map((n) => n.id));
+          const nextRegistry = { ...state.tagRegistry };
+          for (const [k, v] of Object.entries(nextRegistry)) {
+            if (removedIds.has(v.nodeId)) delete nextRegistry[k];
+          }
+          const nextActive =
+            state.activeSheetId === sheetId ? remaining[0] : remaining.find((s) => s.id === state.activeSheetId) ?? remaining[0];
+          return {
+            ...withHistory(state),
+            sheets: remaining,
+            activeSheetId: nextActive.id,
+            nodes: nextActive.nodes,
+            edges: nextActive.edges,
+            tagRegistry: nextRegistry,
+            selectedNodeId: null,
+          };
+        }),
+
+      updateSheetTitleBlock: (sheetId, patch) =>
+        set((state) => ({
+          sheets: state.sheets.map((s) =>
+            s.id === sheetId ? { ...s, titleBlock: { ...s.titleBlock, ...patch } } : s
+          ),
+        })),
+
+      updateEdgeStream: (edgeId, streamPatch, sheetId) =>
+        set((state) => {
+          const targetSheetId = sheetId ?? state.activeSheetId;
+          const mapEdge = (e: PIDEdge): PIDEdge => {
+            if (e.id !== edgeId) return e;
+            const mergedStream: StreamData = { ...(e.data?.stream ?? {}), ...streamPatch };
+            const label = mergedStream.streamNo
+              ? mergedStream.lineNumber
+                ? `${mergedStream.streamNo} · ${mergedStream.lineNumber}`
+                : mergedStream.streamNo
+              : undefined;
+            return {
+              ...e,
+              label,
+              data: { ...(e.data ?? {}), stream: mergedStream },
+            };
+          };
+          const nextSheets = state.sheets.map((s) =>
+            s.id === targetSheetId ? { ...s, edges: s.edges.map(mapEdge) } : s
+          );
+          const nextEdges =
+            targetSheetId === state.activeSheetId ? state.edges.map(mapEdge) : state.edges;
+          return {
+            ...withHistory(state),
+            sheets: nextSheets,
+            edges: nextEdges,
+          };
+        }),
+
+      updateNodeConnectorLink: (nodeId, patch) =>
+        set((state) => {
+          const nextNodes = state.nodes.map((n) =>
+            n.id === nodeId
+              ? {
+                  ...n,
+                  data: {
+                    ...n.data,
+                    ...patch,
+                  },
+                }
+              : n
+          );
+          return {
+            ...withHistory(state),
+            nodes: nextNodes,
+            sheets: syncActiveSheet(state.sheets, state.activeSheetId, nextNodes, state.edges),
+          };
+        }),
+
+      loadTwoSheetPlantTemplate: () =>
+        set((state) => {
+          const tpl = buildTwoSheetPlantTemplate();
+          const active = tpl.sheets[0];
+          return {
+            ...withHistory(state),
+            sheets: tpl.sheets,
+            activeSheetId: tpl.activeSheetId,
+            nodes: active.nodes,
+            edges: active.edges,
+            tagRegistry: tpl.tagRegistry,
+            faultNodeMap: tpl.faultNodeMap,
+            selectedNodeId: null,
+            projectName: 'Unit 100-200 Reaction & Distillation Complex',
+          };
+        }),
+
       onNodesChange: (changes) =>
         set((state) => {
           const hasRemoval = changes.some((c) => c.type === 'remove');
+          const nextNodes = applyNodeChanges(changes, state.nodes);
           return {
             ...(hasRemoval ? withHistory(state) : {}),
-            nodes: applyNodeChanges(changes, state.nodes),
+            nodes: nextNodes,
+            sheets: syncActiveSheet(state.sheets, state.activeSheetId, nextNodes, state.edges),
           };
         }),
 
       onEdgesChange: (changes) =>
         set((state) => {
           const hasRemoval = changes.some((c) => c.type === 'remove');
+          const nextEdges = applyEdgeChanges(changes, state.edges);
           return {
             ...(hasRemoval ? withHistory(state) : {}),
-            edges: applyEdgeChanges(changes, state.edges),
+            edges: nextEdges,
+            sheets: syncActiveSheet(state.sheets, state.activeSheetId, state.nodes, nextEdges),
           };
         }),
 
@@ -460,9 +820,11 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             },
             data: { streamType: state.edgeDrawMode },
           };
+          const nextEdges = addEdge(newEdge, state.edges);
           return {
             ...withHistory(state),
-            edges: addEdge(newEdge, state.edges),
+            edges: nextEdges,
+            sheets: syncActiveSheet(state.sheets, state.activeSheetId, state.nodes, nextEdges),
           };
         }),
 
@@ -483,7 +845,16 @@ export const useWorkbenchStore = create<WorkbenchState>()(
               tagId,
               kind,
               label: KIND_LABEL[kind],
-              subtitle: kind === 'sensor' ? 'units' : kind === 'controller' ? 'PID' : '',
+              subtitle:
+                kind === 'sensor'
+                  ? 'units'
+                  : kind === 'controller'
+                    ? 'PID'
+                    : kind === 'offPageConnector'
+                      ? 'Link Sheet'
+                      : '',
+              ...(kind === 'offPageConnector' ? { connectorDirection: 'to' as const } : {}),
+              ...(kind === 'streamFlag' ? { streamNo: tagId } : {}),
             },
           };
           const newSpec: TagSpec = {
@@ -494,9 +865,11 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             units: kind === 'sensor' ? 'K' : kind === 'controller' || kind === 'valve' ? '%' : '',
             instrumentClass: inferInstrumentClass(tagId),
           };
+          const nextNodes = [...state.nodes, newNode];
           return {
             ...withHistory(state),
-            nodes: [...state.nodes, newNode],
+            nodes: nextNodes,
+            sheets: syncActiveSheet(state.sheets, state.activeSheetId, nextNodes, state.edges),
             tagRegistry: { ...state.tagRegistry, [tagId]: newSpec },
             selectedNodeId: nodeId,
           };
@@ -510,10 +883,13 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           for (const [k, v] of Object.entries(nextRegistry)) {
             if (v.nodeId === targetId) delete nextRegistry[k];
           }
+          const nextNodes = state.nodes.filter((n) => n.id !== targetId);
+          const nextEdges = state.edges.filter((e) => e.source !== targetId && e.target !== targetId);
           return {
             ...withHistory(state),
-            nodes: state.nodes.filter((n) => n.id !== targetId),
-            edges: state.edges.filter((e) => e.source !== targetId && e.target !== targetId),
+            nodes: nextNodes,
+            edges: nextEdges,
+            sheets: syncActiveSheet(state.sheets, state.activeSheetId, nextNodes, nextEdges),
             tagRegistry: nextRegistry,
             selectedNodeId: null,
           };
@@ -536,7 +912,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           }
           nextRegistry[nextTagId] = merged;
 
-          const nextNodes = state.nodes.map((n) =>
+          const updateNode = (n: PIDNode): PIDNode =>
             n.id === existing.nodeId
               ? {
                   ...n,
@@ -547,15 +923,24 @@ export const useWorkbenchStore = create<WorkbenchState>()(
                     subtitle: merged.units || n.data.subtitle,
                   },
                 }
-              : n
-          );
-          return { ...withHistory(state), tagRegistry: nextRegistry, nodes: nextNodes };
+              : n;
+
+          const nextNodes = state.nodes.map(updateNode);
+          const nextSheets = state.sheets.map((sh) => ({
+            ...sh,
+            nodes: sh.nodes.map(updateNode),
+          }));
+          return {
+            ...withHistory(state),
+            tagRegistry: nextRegistry,
+            nodes: nextNodes,
+            sheets: nextSheets,
+          };
         }),
 
       updateNodeFailSafe: (nodeId, failSafe) =>
-        set((state) => ({
-          ...withHistory(state),
-          nodes: state.nodes.map((n) =>
+        set((state) => {
+          const nextNodes = state.nodes.map((n) =>
             n.id === nodeId
               ? {
                   ...n,
@@ -565,8 +950,13 @@ export const useWorkbenchStore = create<WorkbenchState>()(
                   },
                 }
               : n
-          ),
-        })),
+          );
+          return {
+            ...withHistory(state),
+            nodes: nextNodes,
+            sheets: syncActiveSheet(state.sheets, state.activeSheetId, nextNodes, state.edges),
+          };
+        }),
 
       mapColumnToTag: (tagId, column) =>
         set((state) => {
@@ -602,24 +992,51 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         })),
 
       resetToDefaultCstr: () =>
-        set((state) => ({
-          ...withHistory(state),
-          nodes: DEFAULT_CSTR_NODES,
-          edges: DEFAULT_CSTR_EDGES,
-          tagRegistry: DEFAULT_TAG_REGISTRY,
-          faultNodeMap: DEFAULT_FAULT_NODE_MAP,
-          selectedNodeId: null,
-        })),
+        set((state) => {
+          const sheet = buildDefaultSingleCstrSheet();
+          return {
+            ...withHistory(state),
+            sheets: [sheet],
+            activeSheetId: sheet.id,
+            nodes: sheet.nodes,
+            edges: sheet.edges,
+            tagRegistry: DEFAULT_TAG_REGISTRY,
+            faultNodeMap: DEFAULT_FAULT_NODE_MAP,
+            selectedNodeId: null,
+          };
+        }),
 
       importFlowsheetJson: (payload) =>
-        set((state) => ({
-          ...withHistory(state),
-          nodes: payload.nodes,
-          edges: payload.edges,
-          tagRegistry: payload.tagRegistry,
-          faultNodeMap: payload.faultNodeMap ?? get().faultNodeMap,
-          selectedNodeId: null,
-        })),
+        set((state) => {
+          const sheets: FlowsheetSheet[] =
+            payload.sheets && payload.sheets.length > 0
+              ? payload.sheets
+              : [
+                  {
+                    id: 'sheet-imported-1',
+                    name: 'Sheet 1 — Imported Flowsheet',
+                    discipline: 'pid',
+                    nodes: payload.nodes,
+                    edges: payload.edges,
+                    titleBlock: createDefaultTitleBlock({
+                      drawingNumber: 'PID-100-001',
+                      sheetTitle: 'Imported Process Flowsheet',
+                    }),
+                  },
+                ];
+          const active =
+            sheets.find((s) => s.id === payload.activeSheetId) ?? sheets[0];
+          return {
+            ...withHistory(state),
+            sheets,
+            activeSheetId: active.id,
+            nodes: active.nodes,
+            edges: active.edges,
+            tagRegistry: payload.tagRegistry,
+            faultNodeMap: payload.faultNodeMap ?? get().faultNodeMap,
+            selectedNodeId: null,
+          };
+        }),
 
       undo: () =>
         set((state) => {
@@ -629,11 +1046,15 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             nodes: state.nodes,
             edges: state.edges,
             tagRegistry: state.tagRegistry,
+            sheets: state.sheets,
+            activeSheetId: state.activeSheetId,
           };
           return {
             nodes: previous.nodes,
             edges: previous.edges,
             tagRegistry: previous.tagRegistry,
+            sheets: previous.sheets,
+            activeSheetId: previous.activeSheetId,
             historyPast: state.historyPast.slice(0, -1),
             historyFuture: [...state.historyFuture.slice(-(MAX_HISTORY - 1)), current],
             selectedNodeId: null,
@@ -648,11 +1069,15 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             nodes: state.nodes,
             edges: state.edges,
             tagRegistry: state.tagRegistry,
+            sheets: state.sheets,
+            activeSheetId: state.activeSheetId,
           };
           return {
             nodes: next.nodes,
             edges: next.edges,
             tagRegistry: next.tagRegistry,
+            sheets: next.sheets,
+            activeSheetId: next.activeSheetId,
             historyPast: [...state.historyPast.slice(-(MAX_HISTORY - 1)), current],
             historyFuture: state.historyFuture.slice(0, -1),
             selectedNodeId: null,
@@ -702,51 +1127,76 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       setProjectName: (projectName) => set({ projectName }),
 
       hydrateFromProjectImport: ({ projectName, snapshot, datasetInfo, rows }) =>
-        set((state) => ({
-          projectName,
-          nodes: snapshot.pid.nodes.length > 0 ? snapshot.pid.nodes : state.nodes,
-          edges: snapshot.pid.edges,
-          tagRegistry:
-            Object.keys(snapshot.pid.tagRegistry).length > 0
-              ? snapshot.pid.tagRegistry
-              : state.tagRegistry,
-          faultNodeMap:
-            snapshot.pid.faultNodeMap && Object.keys(snapshot.pid.faultNodeMap).length > 0
-              ? snapshot.pid.faultNodeMap
-              : state.faultNodeMap,
-          canvasTheme:
-            snapshot.pid.theme === 'dark'
-              ? 'dark'
-              : snapshot.pid.theme === 'light' || snapshot.pid.theme === 'blueprint'
-                ? 'blueprint'
-                : state.canvasTheme,
-          dataset: datasetInfo,
-          replayRows: rows,
-          replayIndex: 0,
-          isPlaying: false,
-          pcaResult: snapshot.analytics.pcaResult ?? null,
-          pcaContribution: null,
-          plsResult: snapshot.analytics.plsResult ?? null,
-          supervisedResult: snapshot.analytics.supervisedResult ?? null,
-          noiseResult: snapshot.analytics.noiseStressResult ?? null,
-          spcResult: snapshot.analytics.spcResult ?? null,
-          capabilityResult: snapshot.analytics.capabilityResult ?? null,
-          regressionResult: snapshot.analytics.regressionResult ?? null,
-          doeDesignType: snapshot.doe?.designType ?? state.doeDesignType,
-          doeFactors: snapshot.doe?.factors ?? state.doeFactors,
-          doeRuns: snapshot.doe?.runs ?? state.doeRuns,
-          doeResponseName: snapshot.doe?.responseName ?? state.doeResponseName,
-          doeMultiResponses: snapshot.doe?.multiResponses ?? [],
-          rsmResult: snapshot.doe?.rsmResult ?? null,
-          multiRsmResult: snapshot.doe?.multiRsmResult ?? null,
-          historyPast: [],
-          historyFuture: [],
-          selectedNodeId: null,
-        })),
+        set((state) => {
+          const importedSheets =
+            snapshot.pid.sheets && snapshot.pid.sheets.length > 0
+              ? snapshot.pid.sheets
+              : [
+                  {
+                    id: 'sheet-imported-1',
+                    name: projectName || 'Sheet 1 — P&ID',
+                    discipline: 'pid' as const,
+                    nodes: snapshot.pid.nodes.length > 0 ? snapshot.pid.nodes : state.nodes,
+                    edges: snapshot.pid.edges,
+                    titleBlock: createDefaultTitleBlock({
+                      drawingNumber: 'PID-100-001',
+                      sheetTitle: projectName || 'Process & Instrumentation Diagram',
+                    }),
+                  },
+                ];
+          const activeSheet =
+            importedSheets.find((s) => s.id === snapshot.pid.activeSheetId) ?? importedSheets[0];
+
+          return {
+            projectName,
+            sheets: importedSheets,
+            activeSheetId: activeSheet.id,
+            nodes: activeSheet.nodes,
+            edges: activeSheet.edges,
+            tagRegistry:
+              Object.keys(snapshot.pid.tagRegistry).length > 0
+                ? snapshot.pid.tagRegistry
+                : state.tagRegistry,
+            faultNodeMap:
+              snapshot.pid.faultNodeMap && Object.keys(snapshot.pid.faultNodeMap).length > 0
+                ? snapshot.pid.faultNodeMap
+                : state.faultNodeMap,
+            canvasTheme:
+              snapshot.pid.theme === 'dark'
+                ? 'dark'
+                : snapshot.pid.theme === 'light' || snapshot.pid.theme === 'blueprint'
+                  ? 'blueprint'
+                  : state.canvasTheme,
+            dataset: datasetInfo,
+            replayRows: rows,
+            replayIndex: 0,
+            isPlaying: false,
+            pcaResult: snapshot.analytics.pcaResult ?? null,
+            pcaContribution: null,
+            plsResult: snapshot.analytics.plsResult ?? null,
+            supervisedResult: snapshot.analytics.supervisedResult ?? null,
+            noiseResult: snapshot.analytics.noiseStressResult ?? null,
+            spcResult: snapshot.analytics.spcResult ?? null,
+            capabilityResult: snapshot.analytics.capabilityResult ?? null,
+            regressionResult: snapshot.analytics.regressionResult ?? null,
+            doeDesignType: snapshot.doe?.designType ?? state.doeDesignType,
+            doeFactors: snapshot.doe?.factors ?? state.doeFactors,
+            doeRuns: snapshot.doe?.runs ?? state.doeRuns,
+            doeResponseName: snapshot.doe?.responseName ?? state.doeResponseName,
+            doeMultiResponses: snapshot.doe?.multiResponses ?? [],
+            rsmResult: snapshot.doe?.rsmResult ?? null,
+            multiRsmResult: snapshot.doe?.multiRsmResult ?? null,
+            historyPast: [],
+            historyFuture: [],
+            selectedNodeId: null,
+          };
+        }),
     }),
     {
       name: 'piw-workbench-v3',
       partialize: (state) => ({
+        sheets: state.sheets,
+        activeSheetId: state.activeSheetId,
         nodes: state.nodes,
         edges: state.edges,
         tagRegistry: state.tagRegistry,
@@ -756,9 +1206,27 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       }),
       merge: (persistedState, currentState) => {
         const persisted = persistedState as Partial<WorkbenchState> | undefined;
+        let sheets = persisted?.sheets;
+        let activeSheetId = persisted?.activeSheetId;
+        if (!Array.isArray(sheets) || sheets.length === 0) {
+          const legacyNodes = persisted?.nodes ?? currentState.nodes;
+          const legacyEdges = persisted?.edges ?? currentState.edges;
+          const fallbackSheet: FlowsheetSheet = {
+            ...INITIAL_DEFAULT_SHEET,
+            nodes: legacyNodes,
+            edges: legacyEdges,
+          };
+          sheets = [fallbackSheet];
+          activeSheetId = fallbackSheet.id;
+        }
+        const activeSheet = sheets.find((s) => s.id === activeSheetId) ?? sheets[0];
         return {
           ...currentState,
           ...persisted,
+          sheets,
+          activeSheetId: activeSheet.id,
+          nodes: activeSheet.nodes,
+          edges: activeSheet.edges,
           appearance: {
             ...DEFAULT_APPEARANCE,
             ...(persisted?.appearance ?? {}),
@@ -772,15 +1240,28 @@ export const useWorkbenchStore = create<WorkbenchState>()(
 /** Compute live per-node overlay (values, alarms, gated PCA heat/root-cause & directed propagation). */
 export function computeLiveOverlays(state: Pick<
   WorkbenchState,
-  'replayRows' | 'replayIndex' | 'tagRegistry' | 'edges' | 'faultNodeMap' | 'pcaContribution' | 'supervisedResult'
->): Record<string, LiveNodeOverlay> {
+  | 'replayRows'
+  | 'replayIndex'
+  | 'tagRegistry'
+  | 'edges'
+  | 'faultNodeMap'
+  | 'pcaContribution'
+  | 'supervisedResult'
+> & {
+  monitorMode?: 'replay' | 'live';
+  liveLatestTick?: import('../types').LiveTickEvent | null;
+}): Record<string, LiveNodeOverlay> {
   const overlays: Record<string, LiveNodeOverlay> = {};
-  const row = state.replayRows[state.replayIndex];
+  const isLive = state.monitorMode === 'live' && Boolean(state.liveLatestTick);
+  const row = isLive ? state.liveLatestTick!.tags : state.replayRows[state.replayIndex];
   if (!row) return overlays;
 
-  // 1. Determine active fault label (prefer ML prediction if trained, else dataset fault_label)
+  // 1. Determine active fault label
   let activeFault: string | null = null;
-  if (state.supervisedResult && state.supervisedResult.predictions[state.replayIndex]) {
+  if (isLive) {
+    const lf = state.liveLatestTick!.fault;
+    if (lf && lf !== 'Normal' && lf !== 'External_Live') activeFault = lf;
+  } else if (state.supervisedResult && state.supervisedResult.predictions[state.replayIndex]) {
     const pred = state.supervisedResult.predictions[state.replayIndex];
     if (pred !== 'Normal' && pred !== '0') activeFault = pred;
   } else if (typeof row.fault_label === 'string' && row.fault_label !== 'Normal') {
@@ -790,7 +1271,13 @@ export function computeLiveOverlays(state: Pick<
   // 2. PCA contribution heat map gated strictly on active T² or SPE UCL exceedance
   const pcaColHeat: Record<string, number> = {};
   let topPcaRootCol: string | null = null;
-  if (
+  if (isLive) {
+    const livePca = state.liveLatestTick?.score?.pca;
+    if (livePca && livePca.isAlarmed && livePca.topSensor) {
+      topPcaRootCol = livePca.topSensor;
+      pcaColHeat[livePca.topSensor] = 1;
+    }
+  } else if (
     state.pcaContribution &&
     state.pcaContribution.row_index === state.replayIndex &&
     state.pcaContribution.is_alarmed
@@ -814,20 +1301,33 @@ export function computeLiveOverlays(state: Pick<
     for (const nid of state.faultNodeMap[activeFault]) rootCauseNodes.add(nid);
   }
 
+  const liveAlarmByTag = new Map<string, import('../types').LiveAlarmRecord>();
+  if (isLive && state.liveLatestTick?.activeAlarms) {
+    for (const a of state.liveLatestTick.activeAlarms) {
+      liveAlarmByTag.set(a.tagId, a);
+    }
+  }
+
   const alarmOrHotNodes = new Set<string>();
 
   for (const spec of Object.values(state.tagRegistry)) {
     let val: number | undefined;
-    if (spec.mappedColumn) {
-      const raw = row[spec.mappedColumn];
+    const colKey = spec.mappedColumn ?? (isLive && spec.tagId in row ? spec.tagId : undefined);
+    if (colKey) {
+      const raw = row[colKey];
       if (raw !== undefined && raw !== null && raw !== '') {
         const parsed = Number(raw);
         if (Number.isFinite(parsed)) val = parsed;
       }
     }
-    const alarm: AlarmSeverity = spec.mappedColumn ? evaluateAlarm(val, spec) : 'normal';
-    const heat = spec.mappedColumn ? pcaColHeat[spec.mappedColumn] ?? 0 : 0;
-    const isTopPca = Boolean(topPcaRootCol && spec.mappedColumn === topPcaRootCol);
+    const serverAlarm = liveAlarmByTag.get(spec.tagId);
+    let alarm: AlarmSeverity = colKey ? evaluateAlarm(val, spec) : 'normal';
+    if (serverAlarm && serverAlarm.state !== 'NORMAL') {
+      alarm = serverAlarm.severity === 'frozen' ? 'bad_quality' : serverAlarm.severity;
+    }
+
+    const heat = colKey ? pcaColHeat[colKey] ?? 0 : 0;
+    const isTopPca = Boolean(topPcaRootCol && colKey === topPcaRootCol);
     const isRoot = rootCauseNodes.has(spec.nodeId) || isTopPca;
 
     if (alarm !== 'normal' || isRoot || heat > 0.65) {
@@ -847,7 +1347,9 @@ export function computeLiveOverlays(state: Pick<
           : isTopPca
             ? 'Top PCA Contributor'
             : undefined
-        : undefined,
+        : serverAlarm?.severity === 'frozen'
+          ? 'Frozen Sensor'
+          : undefined,
     };
   }
 
@@ -861,8 +1363,10 @@ export function computeLiveOverlays(state: Pick<
   return overlays;
 }
 
-// Single-entry memoized cache so all 14 P&ID nodes + LiveReplayBar share one overlay computation per tick
+// Single-entry memoized cache so all P&ID nodes + LiveReplayBar share one overlay computation per tick
 let cachedOverlayKey: {
+  monitorMode: 'replay' | 'live';
+  liveLatestTick: import('../types').LiveTickEvent | null;
   replayRows: Record<string, unknown>[];
   replayIndex: number;
   tagRegistry: Record<string, TagSpec>;
@@ -876,6 +1380,8 @@ let cachedOverlays: Record<string, LiveNodeOverlay> = {};
 export function selectLiveOverlays(state: WorkbenchState): Record<string, LiveNodeOverlay> {
   if (
     cachedOverlayKey &&
+    cachedOverlayKey.monitorMode === state.monitorMode &&
+    cachedOverlayKey.liveLatestTick === state.liveLatestTick &&
     cachedOverlayKey.replayRows === state.replayRows &&
     cachedOverlayKey.replayIndex === state.replayIndex &&
     cachedOverlayKey.tagRegistry === state.tagRegistry &&
@@ -888,6 +1394,8 @@ export function selectLiveOverlays(state: WorkbenchState): Record<string, LiveNo
   }
 
   cachedOverlayKey = {
+    monitorMode: state.monitorMode,
+    liveLatestTick: state.liveLatestTick,
     replayRows: state.replayRows,
     replayIndex: state.replayIndex,
     tagRegistry: state.tagRegistry,

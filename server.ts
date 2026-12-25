@@ -25,8 +25,8 @@ export interface StartedApiServer {
   close: () => Promise<void>;
 }
 
-export function createApiApp(options: ApiRouterOptions = {}): Express {
-  const app = express();
+export function createApiApp(options: ApiRouterOptions = {}): Express & { stopLiveStreams?: () => void } {
+  const app = express() as Express & { stopLiveStreams?: () => void };
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
@@ -47,7 +47,11 @@ export function createApiApp(options: ApiRouterOptions = {}): Express {
         limit: 400,
         standardHeaders: true,
         legacyHeaders: false,
-        skip: (req) => req.path === '/health' || req.path === '/session',
+        skip: (req) =>
+          req.path === '/health' ||
+          req.path === '/session' ||
+          req.path.endsWith('/events') ||
+          req.path.endsWith('/ingest'),
         message: { detail: 'Rate limit exceeded. Please try again shortly.' },
       })
     );
@@ -78,7 +82,9 @@ export function createApiApp(options: ApiRouterOptions = {}): Express {
     next(err);
   });
 
-  app.use('/api', createApiRouter(options));
+  const apiRouter = createApiRouter(options);
+  app.stopLiveStreams = apiRouter.stopLiveStreams;
+  app.use('/api', apiRouter);
   return app;
 }
 
@@ -133,6 +139,7 @@ export async function startApiServer(
     url,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        app.stopLiveStreams?.();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };

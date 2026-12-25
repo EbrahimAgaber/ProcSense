@@ -919,3 +919,207 @@ export function solveOlsQR(
     predictVarianceFactor,
   };
 }
+
+/**
+ * Exact unbiased standard deviation correction constant c4(n) = sqrt(2/(n-1)) * Gamma(n/2) / Gamma((n-1)/2)
+ * for Xbar-S control charts (n >= 2).
+ */
+export function c4Constant(n: number): number {
+  const nn = Math.max(2, Math.floor(n));
+  return Math.sqrt(2 / (nn - 1)) * Math.exp(logGamma(nn / 2) - logGamma((nn - 1) / 2));
+}
+
+/**
+ * Compute average ranks (1-based) with tie handling and tie-correction sum sum(t_i^3 - t_i)
+ * for Mann-Whitney U, Kruskal-Wallis H, and Wilcoxon Signed-Rank tests.
+ */
+export function rankWithTies(values: number[]): { ranks: number[]; tieSum: number } {
+  const n = values.length;
+  const indexed = values.map((v, idx) => ({ v, idx })).sort((a, b) => a.v - b.v);
+  const ranks = new Array<number>(n);
+  let tieSum = 0;
+  let i = 0;
+  while (i < n) {
+    let j = i + 1;
+    while (j < n && indexed[j].v === indexed[i].v) j++;
+    const count = j - i;
+    const avgRank = 0.5 * (i + 1 + j);
+    for (let m = i; m < j; m++) {
+      ranks[indexed[m].idx] = avgRank;
+    }
+    if (count > 1) {
+      tieSum += count * count * count - count;
+    }
+    i = j;
+  }
+  return { ranks, tieSum };
+}
+
+// 16-point Gauss-Legendre nodes & weights on [-1, 1] for accurate numerical integration
+const GL16_X = [
+  -0.9894009349916499, -0.9445750230732326, -0.8656312023878318, -0.755404408355003,
+  -0.6178762444026438, -0.4580167776572274, -0.2816035507792589, -0.0950125098376374,
+   0.0950125098376374,  0.2816035507792589,  0.4580167776572274,  0.6178762444026438,
+   0.755404408355003,   0.8656312023878318,  0.9445750230732326,  0.9894009349916499,
+];
+const GL16_W = [
+  0.0271524594117541, 0.0622535239386479, 0.0951585116824928, 0.1246289712555339,
+  0.1495959888165767, 0.1691565193950025, 0.1826034150449236, 0.1894506104550685,
+  0.1894506104550685, 0.1826034150449236, 0.1691565193950025, 0.1495959888165767,
+  0.1246289712555339, 0.0951585116824928, 0.0622535239386479, 0.0271524594117541,
+];
+
+function rangeCdfNormal(w: number, k: number): number {
+  if (w <= 0) return 0;
+  // P(Range of k i.i.d. N(0,1) <= w) = k * integral_{-inf}^{inf} phi(z) * (Phi(z+w) - Phi(z))^{k-1} dz
+  // Split [-8, 8] into 4 sub-intervals with 16-pt Gauss-Legendre each (64 nodes total)
+  const edges = [-8, -3, 0, 3, 8];
+  const invSqrt2Pi = 0.3989422804014327;
+  let total = 0;
+  for (let seg = 0; seg < 4; seg++) {
+    const a = edges[seg];
+    const b = edges[seg + 1];
+    const half = 0.5 * (b - a);
+    const mid = 0.5 * (a + b);
+    let segSum = 0;
+    for (let i = 0; i < 16; i++) {
+      const z = mid + half * GL16_X[i];
+      const phi = invSqrt2Pi * Math.exp(-0.5 * z * z);
+      const diff = Math.max(0, normCdf(z + w) - normCdf(z));
+      segSum += GL16_W[i] * phi * Math.pow(diff, k - 1);
+    }
+    total += half * segSum;
+  }
+  return Math.max(0, Math.min(1, k * total));
+}
+
+/**
+ * Upper-tail p-value P(Q_{k, df} >= q) for the Studentized Range distribution (Tukey HSD).
+ * Integrates rangeCdfNormal(q * s, k) against the chi(df)/sqrt(df) density.
+ */
+export function studentizedRangePValue(q: number, k: number, df: number): number {
+  if (!Number.isFinite(q) || q <= 0 || k < 2) return 1;
+  if (df <= 0) return 1;
+  if (df > 200) {
+    return Math.max(0, Math.min(1, 1 - rangeCdfNormal(q, k)));
+  }
+
+  // Change of variable: s = sqrt(chi2 / df), density f(s) = 2 * (df/2)^(df/2) / Gamma(df/2) * s^(df-1) * exp(-df * s^2 / 2)
+  const halfDf = 0.5 * df;
+  const logConst = Math.log(2) + halfDf * Math.log(halfDf) - logGamma(halfDf);
+  // Integrate s over [max(1e-4, 1 - 6/sqrt(2*df)), 1 + 6/sqrt(2*df)] across 3 segments
+  const spread = 6.5 / Math.sqrt(Math.max(1, 2 * df));
+  const lo = Math.max(1e-4, 1 - spread);
+  const hi = 1 + spread + (df < 5 ? 2.5 : 0.4);
+  const segs = 4;
+  const step = (hi - lo) / segs;
+
+  let cdf = 0;
+  for (let seg = 0; seg < segs; seg++) {
+    const a = lo + seg * step;
+    const b = a + step;
+    const half = 0.5 * (b - a);
+    const mid = 0.5 * (a + b);
+    let segSum = 0;
+    for (let i = 0; i < 16; i++) {
+      const s = mid + half * GL16_X[i];
+      if (s <= 0) continue;
+      const logDens = logConst + (df - 1) * Math.log(s) - halfDf * s * s;
+      if (logDens < -60) continue;
+      const dens = Math.exp(logDens);
+      segSum += GL16_W[i] * dens * rangeCdfNormal(q * s, k);
+    }
+    cdf += half * segSum;
+  }
+
+  return Math.max(0, Math.min(1, 1 - cdf));
+}
+
+export function boxCoxTransformValue(x: number, lambda: number, shift = 0): number {
+  const xs = x + shift;
+  if (xs <= 0) return Number.NaN;
+  if (Math.abs(lambda) < 1e-6) return Math.log(xs);
+  return (Math.pow(xs, lambda) - 1) / lambda;
+}
+
+/**
+ * Maximum Profile Log-Likelihood Box-Cox transformation estimator over lambda in [-3, 3].
+ * Automatically applies a minimal positive shift if any observation <= 0.
+ */
+export function fitOptimalBoxCox(values: number[]): {
+  lambda: number;
+  roundedLambda: number;
+  shift: number;
+  transformed: number[];
+  logLikelihood: number;
+} {
+  const n = values.length;
+  if (n < 5) {
+    return { lambda: 1, roundedLambda: 1, shift: 0, transformed: [...values], logLikelihood: 0 };
+  }
+  let minVal = Infinity;
+  for (const v of values) if (v < minVal) minVal = v;
+  const shift = minVal <= 0 ? Math.abs(minVal) + 1.0 : 0;
+  const shifted = values.map((v) => v + shift);
+  const sumLog = shifted.reduce((s, v) => s + Math.log(v), 0);
+
+  const profileLL = (lam: number): number => {
+    const t = shifted.map((v) => (Math.abs(lam) < 1e-6 ? Math.log(v) : (Math.pow(v, lam) - 1) / lam));
+    const mean = t.reduce((s, v) => s + v, 0) / n;
+    let sse = 0;
+    for (let i = 0; i < n; i++) {
+      const d = t[i] - mean;
+      sse += d * d;
+    }
+    const variance = Math.max(sse / n, 1e-18);
+    return -0.5 * n * Math.log(variance) + (lam - 1) * sumLog;
+  };
+
+  // Coarse grid over [-3, 3] step 0.1
+  let bestLam = 1;
+  let bestLL = -Infinity;
+  for (let lam = -3.0; lam <= 3.0001; lam += 0.1) {
+    const ll = profileLL(lam);
+    if (ll > bestLL) {
+      bestLL = ll;
+      bestLam = lam;
+    }
+  }
+
+  // Golden-section refinement on [bestLam - 0.15, bestLam + 0.15]
+  let a = Math.max(-3, bestLam - 0.15);
+  let b = Math.min(3, bestLam + 0.15);
+  const phi = 0.6180339887498949;
+  for (let iter = 0; iter < 30; iter++) {
+    const c = b - phi * (b - a);
+    const d = a + phi * (b - a);
+    if (profileLL(c) > profileLL(d)) {
+      b = d;
+    } else {
+      a = c;
+    }
+  }
+  const optLam = roundTo(0.5 * (a + b), 4);
+  const optLL = roundTo(profileLL(optLam), 4);
+
+  // Standard Minitab/JMP clean rounded lambda suggestion
+  const standardLambdas = [-2, -1, -0.5, 0, 0.5, 1, 2];
+  let roundedLambda = 1;
+  let minDist = Infinity;
+  for (const cand of standardLambdas) {
+    const dist = Math.abs(optLam - cand);
+    if (dist < minDist) {
+      minDist = dist;
+      roundedLambda = cand;
+    }
+  }
+
+  const transformed = values.map((v) => boxCoxTransformValue(v, optLam, shift));
+  return {
+    lambda: optLam,
+    roundedLambda,
+    shift: roundTo(shift, 5),
+    transformed,
+    logLikelihood: optLL,
+  };
+}

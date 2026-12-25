@@ -7,6 +7,7 @@ import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { ProjectLibraryModal } from './components/common/ProjectLibraryModal';
 import { QuickStartModal } from './components/common/QuickStartModal';
 import { PIDStudio } from './components/pid/PIDStudio';
+import { LiveMonitorDrawer } from './components/replay/LiveMonitorDrawer';
 import { LiveReplayBar } from './components/replay/LiveReplayBar';
 import { WorkbenchRibbon } from './components/ribbon/WorkbenchRibbon';
 import { useWorkbenchStore } from './store/useWorkbenchStore';
@@ -376,7 +377,10 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* Bottom Live P&ID Replay Bar */}
+      {/* Phase 3 Live Equipment Monitor & ISA-18.2 Alarm Drawer */}
+      <LiveMonitorDrawer onNotify={handleNotify} />
+
+      {/* Bottom Live P&ID Replay / Live Monitor Bar */}
       <LiveReplayBar />
 
       {/* Guided 60-Second Consultancy Audit Tour */}

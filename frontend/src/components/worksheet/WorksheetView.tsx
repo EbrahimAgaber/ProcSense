@@ -48,6 +48,10 @@ export const WorksheetView: React.FC = () => {
   const [windowFilteredRows, setWindowFilteredRows] = useState(0);
   const [cleanStrategy, setCleanStrategy] = useState<'ffill' | 'mean' | 'median' | 'drop'>('ffill');
   const [showMapper, setShowMapper] = useState(true);
+  const [formulaOpen, setFormulaOpen] = useState(false);
+  const [formulaName, setFormulaName] = useState('delta_T');
+  const [formulaExpr, setFormulaExpr] = useState('[TT-101] - [TT-102]');
+  const [formulaBusy, setFormulaBusy] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -439,6 +443,19 @@ export const WorksheetView: React.FC = () => {
               </div>
 
               <button
+                type="button"
+                onClick={() => setFormulaOpen((v) => !v)}
+                aria-pressed={formulaOpen}
+                className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  formulaOpen
+                    ? 'border-piw-accentBorder bg-piw-accentSoft text-piw-accent'
+                    : 'border-piw-borderStrong bg-piw-surface text-piw-inkSecondary hover:bg-piw-hover hover:text-piw-ink'
+                }`}
+              >
+                <span className="font-mono font-bold">f(x)</span> Formula Col
+              </button>
+
+              <button
                 onClick={() => setShowMapper((v) => !v)}
                 aria-pressed={showMapper}
                 className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
@@ -453,6 +470,54 @@ export const WorksheetView: React.FC = () => {
           )}
         </div>
       </div>
+
+      {formulaOpen && dataset && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-piw-border bg-blue-50/50 px-4 py-2 text-xs">
+          <span className="font-mono text-[11px] font-bold text-piw-accent">Derived Column f(x)</span>
+          <input
+            type="text"
+            value={formulaName}
+            onChange={(e) => setFormulaName(e.target.value)}
+            placeholder="New column name"
+            className="w-36 rounded-md border border-piw-borderStrong bg-white px-2 py-1 font-mono text-xs focus:border-piw-accent focus:outline-none"
+          />
+          <span className="font-mono text-slate-400">=</span>
+          <input
+            type="text"
+            value={formulaExpr}
+            onChange={(e) => setFormulaExpr(e.target.value)}
+            placeholder="e.g. [TT-101] - [TT-102], diff([TT-101]), rolling_mean([FT-101], 10), zscore([PT-101])"
+            className="min-w-[280px] flex-1 rounded-md border border-piw-borderStrong bg-white px-2.5 py-1 font-mono text-xs focus:border-piw-accent focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={formulaBusy || !formulaName.trim() || !formulaExpr.trim()}
+            onClick={async () => {
+              setFormulaBusy(true);
+              setError(null);
+              try {
+                const updated = await api.runFormulaColumn({
+                  dataset_id: dataset.dataset_id,
+                  new_column: formulaName.trim(),
+                  expression: formulaExpr.trim(),
+                });
+                await loadFullRowsAndSet(updated);
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Formula evaluation failed.');
+              } finally {
+                setFormulaBusy(false);
+              }
+            }}
+            className="rounded-md bg-piw-accent px-3 py-1 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+          >
+            {formulaBusy ? 'Computing…' : 'Add Column'}
+          </button>
+          <span className="text-[10.5px] text-piw-inkMuted">
+            Supports: <code className="font-mono">[Col]</code>, <code className="font-mono">+ - * / ^</code>,{' '}
+            <code className="font-mono">ln, log, exp, sqrt, abs, diff, lag, rolling_mean, zscore, if</code>
+          </span>
+        </div>
+      )}
 
       {error && (
         <div

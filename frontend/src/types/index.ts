@@ -13,7 +13,81 @@ export type PIDNodeKind =
   | 'separator'
   | 'heater'
   | 'sis'
-  | 'psv';
+  | 'psv'
+  | 'offPageConnector'
+  | 'checkValve'
+  | 'gateValve'
+  | 'mixer'
+  | 'filter'
+  | 'boiler'
+  | 'flare'
+  | 'streamFlag';
+
+export type SheetDiscipline = 'pfd' | 'pid';
+
+export interface DrawingTitleBlock {
+  drawingNumber: string;
+  sheetTitle: string;
+  plantName: string;
+  revision: string;
+  drawnBy: string;
+  checkedBy: string;
+  approvedBy: string;
+  issueDate: string;
+  scale: string;
+  notes?: string;
+}
+
+export interface StreamData {
+  streamNo?: string;
+  name?: string;
+  phase?: 'Liquid' | 'Vapor' | 'Two-Phase' | 'Solid';
+  massFlowKgH?: number | null;
+  temperatureC?: number | null;
+  pressureBar?: number | null;
+  compositionSummary?: string;
+  lineNumber?: string;
+  nominalSize?: string;
+  pipeSpec?: string;
+  insulation?: string;
+}
+
+export interface FlowsheetSheet {
+  id: string;
+  name: string;
+  discipline: SheetDiscipline;
+  nodes: PIDNode[];
+  edges: PIDEdge[];
+  titleBlock: DrawingTitleBlock;
+}
+
+export type PDFPagePreset =
+  | 'a4'
+  | 'a3'
+  | 'a2'
+  | 'a1'
+  | 'ansi_a'
+  | 'ansi_b'
+  | 'ansi_c'
+  | 'ansi_d'
+  | 'custom';
+
+export interface PDFExportOptions {
+  preset: PDFPagePreset;
+  orientation: 'landscape' | 'portrait';
+  unit: 'mm' | 'in';
+  customWidth: number;
+  customHeight: number;
+  mode: 'fit-single' | 'all-sheets' | 'tiled-poster';
+  tileCols: number;
+  tileRows: number;
+  dpi: 150 | 200 | 300;
+  includeTitleBlock: boolean;
+  includeZoneGrid: boolean;
+  includeLegend: boolean;
+  includeStreamTable: boolean;
+  includeEquipmentIndex: boolean;
+}
 
 export type InstrumentClass = 'TT' | 'LT' | 'FT' | 'PT' | 'AT' | 'OP' | 'CUSTOM';
 
@@ -44,7 +118,7 @@ export type RibbonTabId = 'home' | 'pid' | 'analytics' | 'view';
 
 export type FddSubTab = 'pca' | 'pls' | 'supervised' | 'noise';
 
-export type StatsSubTab = 'spc' | 'capability' | 'regression';
+export type StatsSubTab = 'spc' | 'capability' | 'hypothesis' | 'msa' | 'regression' | 'graph';
 
 export type PidCanvasCommandType =
   | 'fitView'
@@ -53,6 +127,7 @@ export type PidCanvasCommandType =
   | 'exportPng'
   | 'exportSvg'
   | 'exportPdf'
+  | 'openPdfModal'
   | 'importJson';
 
 export interface PidCanvasCommand {
@@ -101,10 +176,14 @@ export interface PIDNodeData extends Record<string, unknown> {
   subtitle?: string;
   failSafe?: 'FC' | 'FO' | 'FL';
   visualStyle?: PIDNodeVisualStyle;
+  linkedSheetId?: string;
+  linkedConnectorTag?: string;
+  connectorDirection?: 'to' | 'from';
+  streamNo?: string;
 }
 
 export type PIDNode = Node<PIDNodeData>;
-export type PIDEdge = Edge<{ streamType?: EdgeStreamType }>;
+export type PIDEdge = Edge<{ streamType?: EdgeStreamType; stream?: StreamData }>;
 
 export interface ColumnSummary {
   name: string;
@@ -273,7 +352,7 @@ export interface NoiseStressTestResult {
 
 export type ActiveModule = 'pid' | 'worksheet' | 'fdd' | 'stats' | 'doe';
 
-export type SPCChartType = 'imr' | 'xbar_r' | 'ewma' | 'cusum';
+export type SPCChartType = 'imr' | 'xbar_r' | 'xbar_s' | 'ewma' | 'cusum' | 'p' | 'np' | 'c' | 'u';
 
 export interface SPCViolation {
   index: number;
@@ -359,6 +438,154 @@ export interface CapabilityResult {
     cp: number | null;
     cpk: number | null;
   };
+  box_cox?: {
+    lambda: number;
+    rounded_lambda: number;
+    shift: number;
+    ad_pvalue_before: number;
+    ad_pvalue_after: number;
+    cp_transformed: number | null;
+    cpk_transformed: number | null;
+    pp_transformed: number | null;
+    ppk_transformed: number | null;
+  };
+}
+
+export type HypothesisTestType =
+  | 'one_sample_t'
+  | 'two_sample_t'
+  | 'paired_t'
+  | 'one_way_anova'
+  | 'two_way_anova'
+  | 'mann_whitney'
+  | 'kruskal_wallis'
+  | 'wilcoxon_signed_rank'
+  | 'chi_square';
+
+export interface HypothesisResult {
+  test_type: HypothesisTestType;
+  test_title: string;
+  alpha: number;
+  statistic_name: string;
+  statistic: number;
+  df: number | string;
+  p_value: number;
+  reject_null: boolean;
+  effect_size_name?: string;
+  effect_size?: number;
+  ci_low?: number | null;
+  ci_high?: number | null;
+  levene_f?: number | null;
+  levene_p?: number | null;
+  summary_text: string;
+  groups?: Array<{
+    group: string;
+    n: number;
+    mean: number;
+    std: number;
+    median: number;
+    q25: number;
+    q75: number;
+    ci_low: number;
+    ci_high: number;
+    letters?: string;
+  }>;
+  anova_table?: Array<{
+    source: string;
+    df: number;
+    ss: number;
+    ms: number | null;
+    f_stat: number | null;
+    p_value: number | null;
+  }>;
+  pairwise?: Array<{
+    group_a: string;
+    group_b: string;
+    diff: number;
+    std_error: number;
+    statistic: number;
+    p_value: number;
+    p_bonferroni: number;
+    significant: boolean;
+  }>;
+  contingency?: {
+    row_labels: string[];
+    col_labels: string[];
+    observed: number[][];
+    expected: number[][];
+  };
+  interaction_grid?: {
+    factor_a_levels: string[];
+    factor_b_levels: string[];
+    means: Array<Array<number | null>>;
+  };
+}
+
+export interface PowerAnalysisResult {
+  test_type: 'one_sample_t' | 'two_sample_t' | 'paired_t' | 'one_way_anova' | 'two_proportion';
+  solve_for: 'sample_size' | 'power';
+  alpha: number;
+  effect_size: number;
+  sample_size_per_group: number;
+  total_sample_size: number;
+  achieved_power: number;
+  curve_n: number[];
+  curve_power: number[];
+  summary: string;
+}
+
+export interface GageRRResult {
+  n_parts: number;
+  n_operators: number;
+  n_replicates: number;
+  n_total: number;
+  interaction_pooled: boolean;
+  interaction_p: number | null;
+  ndc: number;
+  pct_study_var_grr: number;
+  pct_tolerance_grr: number | null;
+  verdict: 'Acceptable' | 'Marginal' | 'Unacceptable';
+  verdict_note: string;
+  anova_table: Array<{
+    source: string;
+    df: number;
+    ss: number;
+    ms: number;
+    f_stat: number | null;
+    p_value: number | null;
+  }>;
+  variance_components: Array<{
+    source: string;
+    var_comp: number;
+    pct_contribution: number;
+    std_dev: number;
+    study_var_6s: number;
+    pct_study_var: number;
+    pct_tolerance: number | null;
+  }>;
+  charts: {
+    operators: string[];
+    parts: string[];
+    by_part_means: number[];
+    by_operator_means: number[];
+    interaction_means: number[][];
+    r_chart: {
+      labels: string[];
+      operator_labels: string[];
+      ranges: number[];
+      r_bar: number;
+      ucl_r: number;
+      lcl_r: number;
+    };
+    xbar_chart: {
+      labels: string[];
+      operator_labels: string[];
+      means: number[];
+      x_double_bar: number;
+      ucl_x: number;
+      lcl_x: number;
+    };
+  };
 }
 
 export interface RegressionCoefficient {
@@ -409,7 +636,15 @@ export interface RegressionResult {
 
 // --- Phase 4: DOE & Response Surface Methodology (RSM) ---
 
-export type DOEDesignType = 'full_factorial' | 'fractional_factorial' | 'ccd_rotatable' | 'ccd_face' | 'box_behnken';
+export type DOEDesignType =
+  | 'full_factorial'
+  | 'fractional_factorial'
+  | 'ccd_rotatable'
+  | 'ccd_face'
+  | 'box_behnken'
+  | 'plackett_burman'
+  | 'definitive_screening'
+  | 'mixture_simplex';
 export type RSMModelOrder = 'linear' | '2fi' | 'quadratic';
 export type OptimizationGoal = 'maximize' | 'minimize' | 'target';
 
@@ -419,14 +654,18 @@ export interface DOEFactorSpec {
   units: string;
   low: number;
   high: number;
+  type?: 'continuous' | 'categorical';
+  levels?: string[];
 }
 
 export interface DOERunRow {
   std_order: number;
   run_order: number;
   point_type: 'Corner' | 'Axial' | 'Center';
+  block?: number;
   coded: Record<string, number>;
   natural: Record<string, number>;
+  categorical?: Record<string, string>;
   response: number | null;
   responses?: Record<string, number | null>;
 }
@@ -582,7 +821,7 @@ export interface ProjectListItem {
   name: string;
   createdAt: string;
   updatedAt: string;
-  schemaVersion: '1.0';
+  schemaVersion: '1.0' | '1.1';
   hasDataset: boolean;
   datasetFilename: string | null;
 }
@@ -591,7 +830,7 @@ export interface ProjectImportResponse {
   project: ProjectListItem;
   storage_backend: 'filesystem' | 'memory';
   snapshot: {
-    schemaVersion: '1.0';
+    schemaVersion: '1.0' | '1.1';
     metadata: {
       id: string;
       name: string;
@@ -606,6 +845,8 @@ export interface ProjectImportResponse {
       tagRegistry: Record<string, TagSpec>;
       faultNodeMap?: Record<string, string[]>;
       theme?: 'dark' | 'light' | 'blueprint';
+      sheets?: FlowsheetSheet[];
+      activeSheetId?: string;
     };
     dataset: {
       datasetId: string;
@@ -635,4 +876,80 @@ export interface ProjectImportResponse {
   rows: Record<string, unknown>[];
 }
 
+// --- Phase 3: Live Real-Time Equipment Monitoring & Streaming FDD ---
 
+export type LiveStreamKind = 'simulator_cstr' | 'simulator_column' | 'http_push';
+export type ISA182State = 'NORMAL' | 'UNACK_ALARM' | 'ACK_ALARM' | 'RTN_UNACK';
+export type LiveAlarmSeverity = 'normal' | 'lo' | 'hi' | 'lolo' | 'hihi' | 'bad_quality' | 'frozen';
+
+export interface LiveAlarmRecord {
+  id: string;
+  tagId: string;
+  column: string;
+  severity: LiveAlarmSeverity;
+  state: ISA182State;
+  value: number | null;
+  limit: number | null;
+  message: string;
+  triggeredAt: string;
+  updatedAt: string;
+  acknowledgedAt: string | null;
+  shelvedUntil: string | null;
+}
+
+export interface LiveOnlineScore {
+  pca?: {
+    modelId: string;
+    modelName: string;
+    t2: number;
+    t2Limit: number;
+    spe: number;
+    speLimit: number;
+    isAlarmed: boolean;
+    topSensor: string | null;
+  };
+  pls?: {
+    modelId: string;
+    modelName: string;
+    targetColumn: string;
+    predicted: number;
+    t2: number;
+    t2Limit: number;
+    extrapolating: boolean;
+  };
+}
+
+export interface LiveTickEvent {
+  type: 'tick';
+  streamId: string;
+  seq: number;
+  timestamp: string;
+  fault: string;
+  tags: Record<string, unknown>;
+  score: LiveOnlineScore | null;
+  activeAlarms: LiveAlarmRecord[];
+  alarmSummary: {
+    unacked: number;
+    active: number;
+    shelved: number;
+  };
+}
+
+export interface LiveStreamSummary {
+  streamId: string;
+  name: string;
+  kind: LiveStreamKind;
+  running: boolean;
+  intervalMs: number;
+  sampleCount: number;
+  maxBuffer: number;
+  activeFault: string;
+  availableFaults: string[];
+  pcaModelId: string | null;
+  plsModelId: string | null;
+  streamKey: string;
+  createdAt: string;
+  lastTickAt: string | null;
+  activeAlarmsCount: number;
+  unackedAlarmsCount: number;
+}

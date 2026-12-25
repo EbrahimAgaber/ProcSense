@@ -50,12 +50,15 @@ const SERIES_FILLS = [
 const DESIGN_LABELS: Record<DOEDesignType, string> = {
   ccd_rotatable: 'Central Composite (Rotatable)',
   ccd_face: 'Central Composite (Face-Centered)',
-  box_behnken: 'Box-Behnken Design (3–4 Factors)',
-  full_factorial: '2ᵏ Full Factorial',
-  fractional_factorial: '2ᵏ⁻¹ Fractional Factorial',
+  box_behnken: 'Box-Behnken Design (3–7 Factors)',
+  full_factorial: '2ᵏ Full Factorial (2–6 Factors)',
+  fractional_factorial: '2ᵏ⁻ᵖ Fractional Factorial (3–8 Factors)',
+  plackett_burman: 'Plackett-Burman Screening (3–8 Factors)',
+  definitive_screening: 'Definitive Screening Design — DSD (3–8 Factors)',
+  mixture_simplex: 'Simplex-Centroid Mixture (3–5 Components)',
 };
 
-const FACTOR_IDS = ['A', 'B', 'C', 'D'];
+const FACTOR_IDS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
 
 function formatPValue(p: number | null | undefined): string {
   if (p === null || p === undefined || !Number.isFinite(p)) return '—';
@@ -552,7 +555,7 @@ export const DOERSMView: React.FC = () => {
   };
 
   const addFactor = () => {
-    if (factors.length >= 4) return;
+    if (factors.length >= 8) return;
     const nextId = FACTOR_IDS[factors.length];
     const presets: Record<string, DOEFactorSpec> = {
       C: { id: 'C', name: 'Coolant Flow (FT-102)', units: 'L/min', low: 60, high: 100 },
@@ -1062,7 +1065,7 @@ export const DOERSMView: React.FC = () => {
 
                 <button
                   onClick={addFactor}
-                  disabled={factors.length >= 4}
+                  disabled={factors.length >= 8}
                   className="inline-flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-xs font-medium text-piw-ink transition-colors hover:bg-piw-subtle disabled:opacity-40 whitespace-nowrap"
                 >
                   <Plus className="h-3.5 w-3.5" />

@@ -75,6 +75,11 @@ export function extractBearerToken(req: Request): string | null {
     const token = header.slice(7).trim();
     return token.length > 0 ? token : null;
   }
+  // Browser EventSource cannot send custom Authorization headers: permit ?token= on SSE endpoints only
+  if (req.method === 'GET' && req.path.endsWith('/events') && typeof req.query.token === 'string') {
+    const qTok = req.query.token.trim();
+    return qTok.length > 0 ? qTok : null;
+  }
   return null;
 }
 

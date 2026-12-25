@@ -301,13 +301,14 @@ export interface SupervisedModelEntry {
 
 // --- Phase 3: SPC & Stats (Minitab Core) ---
 
-export type SPCChartType = 'imr' | 'xbar_r' | 'ewma' | 'cusum';
+export type SPCChartType = 'imr' | 'xbar_r' | 'xbar_s' | 'ewma' | 'cusum' | 'p' | 'np' | 'c' | 'u';
 
 export interface SPCRequest {
   dataset_id: string;
   column: string;
   chart_type?: SPCChartType;
   subgroup_size?: number;
+  sample_size_column?: string | null;
   ewma_lambda?: number;
   ewma_L?: number;
   cusum_k?: number;
@@ -367,6 +368,7 @@ export interface CapabilityRequest {
   label_column?: string | null;
   normal_label?: string | null;
   normal_only?: boolean;
+  use_box_cox?: boolean;
 }
 
 export interface CapabilityResponse {
@@ -409,6 +411,17 @@ export interface CapabilityResponse {
     p99865: number;
     cp: number | null;
     cpk: number | null;
+  };
+  box_cox?: {
+    lambda: number;
+    rounded_lambda: number;
+    shift: number;
+    ad_pvalue_before: number;
+    ad_pvalue_after: number;
+    cp_transformed: number | null;
+    cpk_transformed: number | null;
+    pp_transformed: number | null;
+    ppk_transformed: number | null;
   };
 }
 
@@ -469,24 +482,36 @@ export interface RegressionResponse {
 
 // --- Phase 4: DOE & Response Surface Methodology (RSM) ---
 
-export type DOEDesignType = 'full_factorial' | 'fractional_factorial' | 'ccd_rotatable' | 'ccd_face' | 'box_behnken';
+export type DOEDesignType =
+  | 'full_factorial'
+  | 'fractional_factorial'
+  | 'ccd_rotatable'
+  | 'ccd_face'
+  | 'box_behnken'
+  | 'plackett_burman'
+  | 'definitive_screening'
+  | 'mixture_simplex';
 export type RSMModelOrder = 'linear' | '2fi' | 'quadratic';
 export type OptimizationGoal = 'maximize' | 'minimize' | 'target';
 
 export interface DOEFactorSpec {
-  id: string; // e.g. 'A', 'B', 'C', 'D'
+  id: string; // e.g. 'A'..'H'
   name: string;
   units: string;
   low: number;
   high: number;
+  type?: 'continuous' | 'categorical';
+  levels?: string[]; // optional discrete level labels when type === 'categorical'
 }
 
 export interface DOERunRow {
   std_order: number;
   run_order: number;
   point_type: 'Corner' | 'Axial' | 'Center';
+  block?: number;
   coded: Record<string, number>;
   natural: Record<string, number>;
+  categorical?: Record<string, string>;
   response: number | null;
   responses?: Record<string, number | null>;
 }
@@ -495,6 +520,7 @@ export interface DOEGenerateRequest {
   design_type: DOEDesignType;
   factors: DOEFactorSpec[];
   center_points?: number;
+  blocks?: number;
   randomize?: boolean;
   seed?: number;
 }
@@ -695,7 +721,7 @@ export interface ProjectSnapshotMetadata {
 }
 
 export interface ProjectSnapshot {
-  schemaVersion: '1.0';
+  schemaVersion: '1.0' | '1.1';
   metadata: ProjectSnapshotMetadata;
   pid: {
     nodes: unknown[];
@@ -704,6 +730,8 @@ export interface ProjectSnapshot {
     faultNodeMap?: Record<string, string[]>;
     theme?: 'dark' | 'light' | 'blueprint';
     viewport?: { x: number; y: number; zoom: number } | null;
+    sheets?: unknown[];
+    activeSheetId?: string;
   };
   dataset: {
     datasetId: string;
@@ -737,7 +765,7 @@ export interface ProjectListItem {
   name: string;
   createdAt: string;
   updatedAt: string;
-  schemaVersion: '1.0';
+  schemaVersion: '1.0' | '1.1';
   hasDataset: boolean;
   datasetFilename: string | null;
 }

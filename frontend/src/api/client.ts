@@ -511,6 +511,7 @@ export const api = {
       column: string;
       chart_type: SPCChartType;
       subgroup_size?: number;
+      sample_size_column?: string;
       ewma_lambda?: number;
       ewma_L?: number;
       cusum_k?: number;
@@ -543,6 +544,7 @@ export const api = {
       label_column?: string;
       normal_label?: string;
       normal_only?: boolean;
+      use_box_cox?: boolean;
     },
     signal?: AbortSignal
   ): Promise<CapabilityResultWithAcf> {
@@ -573,11 +575,73 @@ export const api = {
     });
   },
 
+  async runFormulaColumn(payload: {
+    dataset_id: string;
+    new_column: string;
+    expression: string;
+  }): Promise<DatasetInfo> {
+    return authFetch<DatasetInfo>('/data/formula', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async runHypothesisTest(payload: {
+    dataset_id: string;
+    test_type: import('../types').HypothesisTestType;
+    value_column: string;
+    second_column?: string | null;
+    group_column?: string | null;
+    mu0?: number;
+    alpha?: number;
+    equal_variances?: boolean;
+  }): Promise<import('../types').HypothesisResult> {
+    return authFetch<import('../types').HypothesisResult>('/stats/hypothesis', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async runPowerAnalysis(payload: {
+    test_type: 'one_sample_t' | 'two_sample_t' | 'paired_t' | 'one_way_anova' | 'two_proportion';
+    solve_for: 'sample_size' | 'power';
+    alpha?: number;
+    power?: number;
+    sample_size?: number;
+    effect_size: number;
+    groups?: number;
+    p1?: number;
+  }): Promise<import('../types').PowerAnalysisResult> {
+    return authFetch<import('../types').PowerAnalysisResult>('/stats/power', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async runGageRR(payload: {
+    dataset_id: string;
+    part_column: string;
+    operator_column: string;
+    measurement_column: string;
+    tolerance?: number | null;
+    alpha_pool?: number;
+  }): Promise<import('../types').GageRRResult> {
+    return authFetch<import('../types').GageRRResult>('/stats/gage-rr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  },
+
   async generateDoe(
     payload: {
       design_type: DOEDesignType;
       factors: DOEFactorSpec[];
       center_points?: number;
+      blocks?: number;
       randomize?: boolean;
       seed?: number;
     },
@@ -772,5 +836,154 @@ export const api = {
         signal,
       }
     );
+  },
+
+  // --- Phase 3: Live Equipment Monitoring & Streaming FDD ---
+
+  async createLiveStream(
+    payload: {
+      name?: string;
+      kind: import('../types').LiveStreamKind;
+      interval_ms?: number;
+      max_buffer?: number;
+      alarm_limits?: Array<{
+        column: string;
+        tag_id: string;
+        lo?: number | null;
+        hi?: number | null;
+        lolo?: number | null;
+        hihi?: number | null;
+      }>;
+      pca_model_id?: string | null;
+      pls_model_id?: string | null;
+    },
+    signal?: AbortSignal
+  ): Promise<{ stream: import('../types').LiveStreamSummary }> {
+    return authFetch('/live/streams', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async listLiveStreams(
+    signal?: AbortSignal
+  ): Promise<{ streams: import('../types').LiveStreamSummary[] }> {
+    return authFetch('/live/streams', { signal });
+  },
+
+  async getLiveEventsUrl(streamId: string): Promise<{ url: string; apiBase: string }> {
+    const [apiBase, token] = await Promise.all([getApiBase(), ensureSession()]);
+    return {
+      apiBase,
+      url: `${apiBase}/live/streams/${encodeURIComponent(streamId)}/events?token=${encodeURIComponent(token)}`,
+    };
+  },
+
+  async injectLiveFault(
+    streamId: string,
+    fault: string,
+    signal?: AbortSignal
+  ): Promise<{ stream: import('../types').LiveStreamSummary }> {
+    return authFetch(`/live/streams/${encodeURIComponent(streamId)}/fault`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fault }),
+      signal,
+    });
+  },
+
+  async bindLiveModels(
+    streamId: string,
+    payload: {
+      pca_model_id?: string | null;
+      pls_model_id?: string | null;
+      alarm_limits?: Array<{
+        column: string;
+        tag_id: string;
+        lo?: number | null;
+        hi?: number | null;
+        lolo?: number | null;
+        hihi?: number | null;
+      }>;
+    },
+    signal?: AbortSignal
+  ): Promise<{ stream: import('../types').LiveStreamSummary }> {
+    return authFetch(`/live/streams/${encodeURIComponent(streamId)}/models`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async ingestLiveSamples(
+    streamId: string,
+    payload:
+      | { timestamp?: string; tags: Record<string, unknown> }
+      | { samples: Array<{ timestamp?: string; tags: Record<string, unknown> }> },
+    signal?: AbortSignal
+  ): Promise<{ accepted: number; latest: import('../types').LiveTickEvent | null }> {
+    return authFetch(`/live/streams/${encodeURIComponent(streamId)}/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async getLiveAlarms(
+    streamId: string,
+    signal?: AbortSignal
+  ): Promise<{ alarms: import('../types').LiveAlarmRecord[] }> {
+    return authFetch(`/live/streams/${encodeURIComponent(streamId)}/alarms`, { signal });
+  },
+
+  async ackLiveAlarm(
+    streamId: string,
+    tagId?: string,
+    signal?: AbortSignal
+  ): Promise<{ active_alarms: import('../types').LiveAlarmRecord[] }> {
+    return authFetch(`/live/streams/${encodeURIComponent(streamId)}/alarms/ack`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(tagId ? { tag_id: tagId } : {}),
+      signal,
+    });
+  },
+
+  async shelveLiveAlarm(
+    streamId: string,
+    tagId: string,
+    minutes = 15,
+    signal?: AbortSignal
+  ): Promise<{ active_alarms: import('../types').LiveAlarmRecord[] }> {
+    return authFetch(`/live/streams/${encodeURIComponent(streamId)}/alarms/shelve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tag_id: tagId, minutes }),
+      signal,
+    });
+  },
+
+  async snapshotLiveStream(
+    streamId: string,
+    signal?: AbortSignal
+  ): Promise<{ dataset_info: DatasetInfo; rows: Record<string, unknown>[] }> {
+    return authFetch(`/live/streams/${encodeURIComponent(streamId)}/snapshot`, {
+      method: 'POST',
+      signal,
+    });
+  },
+
+  async stopLiveStream(
+    streamId: string,
+    signal?: AbortSignal
+  ): Promise<{ deleted: boolean; stream_id: string }> {
+    return authFetch(`/live/streams/${encodeURIComponent(streamId)}`, {
+      method: 'DELETE',
+      signal,
+    });
   },
 };

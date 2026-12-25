@@ -5,6 +5,9 @@
  * and Multiple Linear Regression (OLS, ANOVA, VIF, Pearson Correlation).
  */
 import {
+  boxCoxTransformValue,
+  c4Constant,
+  fitOptimalBoxCox,
   fUpperPValue,
   invertMatrix,
   normCdf,
@@ -412,6 +415,7 @@ export function computeSpcChart(params: {
   baselineMask?: boolean[];
   chartType: SPCChartType;
   subgroupSize?: number;
+  sampleSizes?: number[];
   ewmaLambda?: number;
   ewmaL?: number;
   cusumK?: number;
@@ -616,6 +620,257 @@ export function computeSpcChart(params: {
         lcl: roundTo(rLcl, 5),
         ooc_mask: rOoc,
       },
+      violations: violations.slice(0, 200),
+      ...acfMeta,
+    };
+  }
+
+  if (chartType === 'xbar_s') {
+    const k = Math.max(2, Math.min(25, Math.round(subgroupSize)));
+    const c4 = c4Constant(k);
+    const a3 = 3 / (c4 * Math.sqrt(k));
+    const sFactor = (3 / c4) * Math.sqrt(Math.max(0, 1 - c4 * c4));
+    const b3 = Math.max(0, 1 - sFactor);
+    const b4 = 1 + sFactor;
+    const nGroups = Math.floor(values.length / k);
+    if (nGroups < 2) {
+      throw new ValidationError(`Not enough rows (${values.length}) to form at least 2 subgroups of size ${k}.`);
+    }
+
+    const xbars: number[] = [];
+    const stds: number[] = [];
+    const groupX: (string | number)[] = [];
+    const groupRowIndices: number[] = [];
+    const groupIsBaseline: boolean[] = [];
+
+    for (let g = 0; g < nGroups; g++) {
+      const start = g * k;
+      const slice = values.slice(start, start + k);
+      const gm = calcMean(slice);
+      const gs = calcSampleStd(slice, gm);
+      xbars.push(gm);
+      stds.push(gs);
+      groupX.push(timestamps[start]);
+      groupRowIndices.push(rowIndices[start]);
+      if (baselineMask) {
+        let baseVotes = 0;
+        for (let j = start; j < start + k; j++) if (baselineMask[j]) baseVotes++;
+        groupIsBaseline.push(baseVotes >= Math.ceil(k / 2));
+      } else {
+        groupIsBaseline.push(true);
+      }
+    }
+
+    const baseXbars = xbars.filter((_, i) => groupIsBaseline[i]);
+    const baseStds = stds.filter((_, i) => groupIsBaseline[i]);
+    const effXbars = baseXbars.length >= 2 ? baseXbars : xbars;
+    const effStds = baseStds.length >= 2 ? baseStds : stds;
+
+    const xDoubleBar = calcMean(effXbars);
+    const sBar = calcMean(effStds);
+    const sigmaSubgroupWithin = Math.max(sBar / c4, 1e-9);
+    const sigmaXbar = Math.max((a3 * sBar) / 3, 1e-9);
+
+    const xUcl = xDoubleBar + a3 * sBar;
+    const xLcl = xDoubleBar - a3 * sBar;
+    const sUcl = b4 * sBar;
+    const sLcl = b3 * sBar;
+
+    const { oocMask, violations } = evaluateControlRules(
+      xbars,
+      groupX,
+      groupRowIndices,
+      xDoubleBar,
+      sigmaXbar
+    );
+    const sOoc = stds.map((s) => s > sUcl || s < sLcl);
+    const oocCount = oocMask.filter(Boolean).length;
+
+    return {
+      column,
+      chart_type: 'xbar_s',
+      n_points: nGroups,
+      baseline_count: effXbars.length * k,
+      mean: roundTo(xDoubleBar, 5),
+      sigma_within: roundTo(sigmaSubgroupWithin, 5),
+      sigma_overall: roundTo(sigmaOverall, 5),
+      ooc_count: oocCount,
+      ooc_rate: roundTo(oocCount / nGroups, 4),
+      primary_chart: {
+        title: `Xbar Subgroup Mean Chart (n=${k}, S-based) — ${column}`,
+        y_label: `Subgroup Mean (${column})`,
+        x: groupX,
+        row_indices: groupRowIndices,
+        values: xbars.map((v) => roundTo(v, 5)),
+        cl: roundTo(xDoubleBar, 5),
+        ucl: roundTo(xUcl, 5),
+        lcl: roundTo(xLcl, 5),
+        ooc_mask: oocMask,
+      },
+      secondary_chart: {
+        title: `Subgroup Std Dev (S) Chart (n=${k}) — ${column}`,
+        y_label: 'Subgroup Std Dev (S)',
+        x: groupX,
+        row_indices: groupRowIndices,
+        values: stds.map((v) => roundTo(v, 5)),
+        cl: roundTo(sBar, 5),
+        ucl: roundTo(sUcl, 5),
+        lcl: roundTo(sLcl, 5),
+        ooc_mask: sOoc,
+      },
+      violations: violations.slice(0, 200),
+      ...acfMeta,
+    };
+  }
+
+  if (chartType === 'p' || chartType === 'np' || chartType === 'c' || chartType === 'u') {
+    const nArr =
+      params.sampleSizes && params.sampleSizes.length === values.length
+        ? params.sampleSizes.map((ni) => Math.max(1, Math.round(ni)))
+        : new Array<number>(values.length).fill(Math.max(1, Math.round(subgroupSize || 100)));
+
+    const cleanCounts = values.map((v) => Math.max(0, v));
+    const totalDefects = cleanCounts.reduce((s, v) => s + v, 0);
+    const totalUnits = nArr.reduce((s, v) => s + v, 0);
+
+    const plotted: number[] = [];
+    const uclArr: number[] = [];
+    const lclArr: number[] = [];
+    const oocMask: boolean[] = [];
+    const violations: SPCViolation[] = [];
+    let cl = 0;
+    let yLabel = '';
+
+    if (chartType === 'p') {
+      const pBar = Math.max(0, Math.min(1, totalDefects / Math.max(1, totalUnits)));
+      cl = pBar;
+      yLabel = 'Fraction Nonconforming (p)';
+      for (let i = 0; i < cleanCounts.length; i++) {
+        const pi = Math.min(1, cleanCounts[i] / nArr[i]);
+        const sd = Math.sqrt(Math.max(1e-12, (pBar * (1 - pBar)) / nArr[i]));
+        const ucl = Math.min(1, pBar + 3 * sd);
+        const lcl = Math.max(0, pBar - 3 * sd);
+        const ooc = pi > ucl || pi < lcl;
+        plotted.push(roundTo(pi, 5));
+        uclArr.push(roundTo(ucl, 5));
+        lclArr.push(roundTo(lcl, 5));
+        oocMask.push(ooc);
+        if (ooc) {
+          violations.push({
+            index: i,
+            row_index: rowIndices[i],
+            timestamp: timestamps[i],
+            value: roundTo(pi, 4),
+            rule: 'Attribute p (3σ)',
+            description: pi > ucl ? 'Proportion exceeded UCL' : 'Proportion fell below LCL',
+            severity: 'crit',
+          });
+        }
+      }
+    } else if (chartType === 'np') {
+      const nFixed = Math.max(1, Math.round(calcMean(nArr)));
+      const pBar = Math.max(0, Math.min(1, totalDefects / Math.max(1, totalUnits)));
+      cl = nFixed * pBar;
+      yLabel = 'Count Nonconforming (np)';
+      const sd = Math.sqrt(Math.max(1e-12, nFixed * pBar * (1 - pBar)));
+      const ucl = Math.min(nFixed, cl + 3 * sd);
+      const lcl = Math.max(0, cl - 3 * sd);
+      for (let i = 0; i < cleanCounts.length; i++) {
+        const v = cleanCounts[i];
+        const ooc = v > ucl || v < lcl;
+        plotted.push(roundTo(v, 4));
+        uclArr.push(roundTo(ucl, 4));
+        lclArr.push(roundTo(lcl, 4));
+        oocMask.push(ooc);
+        if (ooc) {
+          violations.push({
+            index: i,
+            row_index: rowIndices[i],
+            timestamp: timestamps[i],
+            value: roundTo(v, 4),
+            rule: 'Attribute np (3σ)',
+            description: v > ucl ? 'Defectives count exceeded UCL' : 'Defectives count fell below LCL',
+            severity: 'crit',
+          });
+        }
+      }
+    } else if (chartType === 'c') {
+      const cBar = totalDefects / Math.max(1, cleanCounts.length);
+      cl = cBar;
+      yLabel = 'Defects Count (c)';
+      const sd = Math.sqrt(Math.max(1e-12, cBar));
+      const ucl = cBar + 3 * sd;
+      const lcl = Math.max(0, cBar - 3 * sd);
+      for (let i = 0; i < cleanCounts.length; i++) {
+        const v = cleanCounts[i];
+        const ooc = v > ucl || v < lcl;
+        plotted.push(roundTo(v, 4));
+        uclArr.push(roundTo(ucl, 4));
+        lclArr.push(roundTo(lcl, 4));
+        oocMask.push(ooc);
+        if (ooc) {
+          violations.push({
+            index: i,
+            row_index: rowIndices[i],
+            timestamp: timestamps[i],
+            value: roundTo(v, 4),
+            rule: 'Attribute c (3σ)',
+            description: v > ucl ? 'Defects count exceeded UCL' : 'Defects count fell below LCL',
+            severity: 'crit',
+          });
+        }
+      }
+    } else {
+      const uBar = totalDefects / Math.max(1, totalUnits);
+      cl = uBar;
+      yLabel = 'Defects per Unit (u)';
+      for (let i = 0; i < cleanCounts.length; i++) {
+        const ui = cleanCounts[i] / nArr[i];
+        const sd = Math.sqrt(Math.max(1e-12, uBar / nArr[i]));
+        const ucl = uBar + 3 * sd;
+        const lcl = Math.max(0, uBar - 3 * sd);
+        const ooc = ui > ucl || ui < lcl;
+        plotted.push(roundTo(ui, 5));
+        uclArr.push(roundTo(ucl, 5));
+        lclArr.push(roundTo(lcl, 5));
+        oocMask.push(ooc);
+        if (ooc) {
+          violations.push({
+            index: i,
+            row_index: rowIndices[i],
+            timestamp: timestamps[i],
+            value: roundTo(ui, 4),
+            rule: 'Attribute u (3σ)',
+            description: ui > ucl ? 'Defects/unit exceeded UCL' : 'Defects/unit fell below LCL',
+            severity: 'crit',
+          });
+        }
+      }
+    }
+
+    const oocCount = oocMask.filter(Boolean).length;
+    return {
+      column,
+      chart_type: chartType,
+      n_points: plotted.length,
+      baseline_count: plotted.length,
+      mean: roundTo(cl, 5),
+      sigma_within: roundTo(calcSampleStd(plotted), 5),
+      sigma_overall: roundTo(calcSampleStd(plotted), 5),
+      ooc_count: oocCount,
+      ooc_rate: roundTo(oocCount / Math.max(1, plotted.length), 4),
+      primary_chart: {
+        title: `${chartType.toUpperCase()}-Chart (Attribute SPC) — ${column}`,
+        y_label: yLabel,
+        x: timestamps,
+        row_indices: rowIndices,
+        values: plotted,
+        cl: roundTo(cl, 5),
+        ucl: uclArr,
+        lcl: lclArr,
+        ooc_mask: oocMask,
+      },
+      secondary_chart: null,
       violations: violations.slice(0, 200),
       ...acfMeta,
     };
@@ -941,6 +1196,45 @@ export function computeCapability(params: {
   const acf1 = computeLag1Autocorrelation(values, rowIndices);
   const autocorrelationWarning = buildAutocorrelationWarning(acf1);
 
+  // Box-Cox optimal power transformation capability (Minitab / JMP Non-Normal Capability)
+  let boxCoxBlock: CapabilityResponseWithAcf['box_cox'] | undefined;
+  try {
+    const bc = fitOptimalBoxCox(values);
+    const adAfter = andersonDarlingNormality(bc.transformed);
+    const bcMean = calcMean(bc.transformed);
+    const bcStdOverall = Math.max(calcSampleStd(bc.transformed, bcMean), 1e-12);
+    const bcMrBar = calcMeanMovingRangeContiguous(bc.transformed, rowIndices);
+    const bcStdWithin = Math.max(bcMrBar / D2_INDIVIDUALS, 1e-12);
+    const bcLsl = hasLsl ? boxCoxTransformValue(lsl, bc.lambda, bc.shift) : Number.NaN;
+    const bcUsl = hasUsl ? boxCoxTransformValue(usl, bc.lambda, bc.shift) : Number.NaN;
+    const bcHasLsl = hasLsl && Number.isFinite(bcLsl);
+    const bcHasUsl = hasUsl && Number.isFinite(bcUsl);
+    const bcCp = bcHasLsl && bcHasUsl ? (bcUsl - bcLsl) / (6 * bcStdWithin) : Number.NaN;
+    const bcCpu = bcHasUsl ? (bcUsl - bcMean) / (3 * bcStdWithin) : Number.NaN;
+    const bcCpl = bcHasLsl ? (bcMean - bcLsl) / (3 * bcStdWithin) : Number.NaN;
+    const bcCpk =
+      bcHasLsl && bcHasUsl ? Math.min(bcCpu, bcCpl) : bcHasUsl ? bcCpu : bcCpl;
+    const bcPp = bcHasLsl && bcHasUsl ? (bcUsl - bcLsl) / (6 * bcStdOverall) : Number.NaN;
+    const bcPpu = bcHasUsl ? (bcUsl - bcMean) / (3 * bcStdOverall) : Number.NaN;
+    const bcPpl = bcHasLsl ? (bcMean - bcLsl) / (3 * bcStdOverall) : Number.NaN;
+    const bcPpk =
+      bcHasLsl && bcHasUsl ? Math.min(bcPpu, bcPpl) : bcHasUsl ? bcPpu : bcPpl;
+
+    boxCoxBlock = {
+      lambda: bc.lambda,
+      rounded_lambda: bc.roundedLambda,
+      shift: bc.shift,
+      ad_pvalue_before: ad.pValue,
+      ad_pvalue_after: adAfter.pValue,
+      cp_transformed: Number.isFinite(bcCp) ? roundTo(bcCp, 3) : null,
+      cpk_transformed: Number.isFinite(bcCpk) ? roundTo(bcCpk, 3) : null,
+      pp_transformed: Number.isFinite(bcPp) ? roundTo(bcPp, 3) : null,
+      ppk_transformed: Number.isFinite(bcPpk) ? roundTo(bcPpk, 3) : null,
+    };
+  } catch {
+    boxCoxBlock = undefined;
+  }
+
   return {
     column,
     n,
@@ -982,6 +1276,7 @@ export function computeCapability(params: {
       cp: nnCp,
       cpk: nnCpk,
     },
+    ...(boxCoxBlock ? { box_cox: boxCoxBlock } : {}),
     acf1,
     ...(autocorrelationWarning ? { autocorrelation_warning: autocorrelationWarning } : {}),
   };
@@ -1241,10 +1536,20 @@ export function runSpcAnalysis(
     ? Math.max(winStart, Math.min(rows.length - 1, Math.floor(req.baseline_end_row ?? rows.length - 1)))
     : rows.length - 1;
 
+  const sampleSizeCol =
+    req.sample_size_column && columns.includes(req.sample_size_column)
+      ? req.sample_size_column
+      : null;
+  const sampleSizes: number[] = [];
+
   for (let i = 0; i < rows.length; i++) {
     const v = parseNumeric(rows[i][req.column]);
     if (Number.isNaN(v)) continue;
     values.push(v);
+    if (sampleSizeCol) {
+      const sz = parseNumeric(rows[i][sampleSizeCol]);
+      sampleSizes.push(Number.isFinite(sz) && sz > 0 ? sz : req.subgroup_size ?? 100);
+    }
     const rawTs = tsCol ? rows[i][tsCol] : i;
     timestamps.push(typeof rawTs === 'number' || typeof rawTs === 'string' ? rawTs : i);
     rowIndices.push(i);
@@ -1265,6 +1570,7 @@ export function runSpcAnalysis(
     baselineMask,
     chartType: req.chart_type ?? 'imr',
     subgroupSize: req.subgroup_size ?? 5,
+    sampleSizes: sampleSizeCol ? sampleSizes : undefined,
     ewmaLambda: req.ewma_lambda ?? 0.2,
     ewmaL: req.ewma_L ?? 3.0,
     cusumK: req.cusum_k ?? 0.5,

@@ -6,7 +6,7 @@ dist-electron/
 release/
 frontend/node_modules/
 frontend/dist/
-data/
+/data/
 .procsense_data/
 *.log
 npm-debug.log*

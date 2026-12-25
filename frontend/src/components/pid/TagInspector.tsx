@@ -889,6 +889,82 @@ export const TagInspector: React.FC = () => {
               </div>
             </div>
 
+            {/* Off-Page Connector / Stream Flag Configuration */}
+            {(selectedEntry.kind === 'offPageConnector' || selectedEntry.kind === 'streamFlag') &&
+              selectedNode && (
+                <div className="border-t border-piw-border pt-3 space-y-2">
+                  <div className="text-[11px] font-semibold text-piw-ink">
+                    {selectedEntry.kind === 'offPageConnector'
+                      ? 'Cross-Sheet Connector Link'
+                      : 'PFD Stream Flag'}
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10.5px] font-medium text-piw-inkSecondary">
+                      Stream Number (e.g. S-103)
+                    </label>
+                    <input
+                      type="text"
+                      value={selectedNode.data.streamNo ?? ''}
+                      onChange={(e) =>
+                        useWorkbenchStore
+                          .getState()
+                          .updateNodeConnectorLink(selectedNode.id, { streamNo: e.target.value })
+                      }
+                      placeholder="S-103"
+                      className={`${inputClass} font-mono`}
+                    />
+                  </div>
+                  {selectedEntry.kind === 'offPageConnector' && (
+                    <>
+                      <div>
+                        <label className="mb-1 block text-[10.5px] font-medium text-piw-inkSecondary">
+                          Direction
+                        </label>
+                        <select
+                          value={selectedNode.data.connectorDirection ?? 'to'}
+                          onChange={(e) =>
+                            useWorkbenchStore
+                              .getState()
+                              .updateNodeConnectorLink(selectedNode.id, {
+                                connectorDirection: e.target.value as 'to' | 'from',
+                              })
+                          }
+                          className={inputClass}
+                        >
+                          <option value="to">TO Sheet (Outgoing)</option>
+                          <option value="from">FROM Sheet (Incoming)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[10.5px] font-medium text-piw-inkSecondary">
+                          Linked Plant Sheet
+                        </label>
+                        <select
+                          value={selectedNode.data.linkedSheetId ?? ''}
+                          onChange={(e) =>
+                            useWorkbenchStore
+                              .getState()
+                              .updateNodeConnectorLink(selectedNode.id, {
+                                linkedSheetId: e.target.value || undefined,
+                              })
+                          }
+                          className={inputClass}
+                        >
+                          <option value="">None</option>
+                          {useWorkbenchStore
+                            .getState()
+                            .sheets.map((sh) => (
+                              <option key={sh.id} value={sh.id}>
+                                {sh.titleBlock.drawingNumber} — {sh.name}
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
             {/* Dataset Column Mapping */}
             <div className="border-t border-piw-border pt-3">
               <label htmlFor="tag-col-map" className="mb-1.5 block text-[11px] font-semibold text-piw-ink">

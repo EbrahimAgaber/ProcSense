@@ -127,8 +127,12 @@ export const noiseStressTestSchema = z.object({
 export const spcRequestSchema = z.object({
   dataset_id: z.string().trim().min(1).max(100),
   column: z.string().trim().min(1).max(128),
-  chart_type: z.enum(['imr', 'xbar_r', 'ewma', 'cusum']).optional().default('imr'),
-  subgroup_size: z.number().int().min(2).max(10).optional().default(5),
+  chart_type: z
+    .enum(['imr', 'xbar_r', 'xbar_s', 'ewma', 'cusum', 'p', 'np', 'c', 'u'])
+    .optional()
+    .default('imr'),
+  subgroup_size: z.number().int().min(1).max(10000).optional().default(5),
+  sample_size_column: z.string().max(128).nullable().optional(),
   ewma_lambda: finiteNumber.min(0.05).max(0.8).optional().default(0.2),
   ewma_L: finiteNumber.min(1.5).max(5.0).optional().default(3.0),
   cusum_k: finiteNumber.gt(0).max(3.0).optional().default(0.5),
@@ -151,6 +155,7 @@ export const capabilityRequestSchema = z.object({
   label_column: z.string().max(128).nullable().optional(),
   normal_label: z.string().max(128).nullable().optional(),
   normal_only: z.boolean().optional().default(false),
+  use_box_cox: z.boolean().optional().default(false),
 }).refine((d) => d.usl > d.lsl, { message: 'USL must be strictly greater than LSL.' });
 
 export const regressionRequestSchema = z.object({
@@ -162,6 +167,64 @@ export const regressionRequestSchema = z.object({
   normal_only: z.boolean().optional().default(false),
 });
 
+export const hypothesisRequestSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100),
+  test_type: z.enum([
+    'one_sample_t',
+    'two_sample_t',
+    'paired_t',
+    'one_way_anova',
+    'two_way_anova',
+    'mann_whitney',
+    'kruskal_wallis',
+    'wilcoxon_signed_rank',
+    'chi_square',
+  ]),
+  value_column: z.string().trim().min(1).max(128),
+  second_column: z.string().max(128).nullable().optional(),
+  group_column: z.string().max(128).nullable().optional(),
+  mu0: finiteNumber.optional().default(0),
+  alpha: finiteNumber.gt(0.0001).lt(0.5).optional().default(0.05),
+  equal_variances: z.boolean().optional().default(false),
+});
+
+export const powerAnalysisSchema = z.object({
+  test_type: z.enum(['one_sample_t', 'two_sample_t', 'paired_t', 'one_way_anova', 'two_proportion']),
+  solve_for: z.enum(['sample_size', 'power']),
+  alpha: finiteNumber.gt(0.0001).lt(0.5).optional().default(0.05),
+  power: finiteNumber.gt(0.05).lt(0.9999).optional().default(0.8),
+  sample_size: z.number().int().min(2).max(100000).optional().default(20),
+  effect_size: finiteNumber.refine((v) => Math.abs(v) > 1e-4, 'Effect size must be non-zero.'),
+  groups: z.number().int().min(2).max(20).optional().default(3),
+  p1: finiteNumber.gt(0.01).lt(0.99).optional().default(0.5),
+});
+
+export const gageRRSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100),
+  part_column: z.string().trim().min(1).max(128),
+  operator_column: z.string().trim().min(1).max(128),
+  measurement_column: z.string().trim().min(1).max(128),
+  tolerance: finiteNumber.positive().nullable().optional(),
+  alpha_pool: finiteNumber.gt(0.001).lt(0.99).optional().default(0.25),
+});
+
+export const formulaColumnSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100),
+  new_column: z.string().trim().min(1).max(100),
+  expression: z.string().trim().min(1).max(500),
+});
+
+const doeDesignTypeEnum = z.enum([
+  'full_factorial',
+  'fractional_factorial',
+  'ccd_rotatable',
+  'ccd_face',
+  'box_behnken',
+  'plackett_burman',
+  'definitive_screening',
+  'mixture_simplex',
+]);
+
 const doeFactorSpecSchema = z
   .object({
     id: safeKeySchema,
@@ -169,13 +232,17 @@ const doeFactorSpecSchema = z
     units: z.string().max(32),
     low: finiteNumber,
     high: finiteNumber,
+    type: z.enum(['continuous', 'categorical']).optional().default('continuous'),
+    levels: z.array(z.string().trim().min(1).max(64)).min(2).max(6).optional(),
   })
-  .refine((f) => f.high > f.low, { message: 'Factor high must be strictly greater than low.' });
+  .refine((f) => f.type === 'categorical' || f.high > f.low, {
+    message: 'Factor high must be strictly greater than low.',
+  });
 
 const doeFactorsArraySchema = z
   .array(doeFactorSpecSchema)
   .min(2, 'DOE requires at least 2 factors.')
-  .max(4, 'DOE supports at most 4 factors.')
+  .max(8, 'DOE supports at most 8 factors.')
   .refine(
     (factors) => new Set(factors.map((f) => f.id)).size === factors.length,
     'Duplicate DOE factor IDs are not allowed.'
@@ -192,22 +259,19 @@ const doeRunRowSchema = z.object({
   std_order: z.number().int().min(1).max(10000),
   run_order: z.number().int().min(1).max(10000),
   point_type: z.enum(['Corner', 'Axial', 'Center']),
+  block: z.number().int().min(1).max(10).optional(),
   coded: safeNumericRecordSchema,
   natural: safeNumericRecordSchema,
+  categorical: z.record(z.string(), z.string()).optional(),
   response: finiteNumber.nullable(),
   responses: safeNullableNumericRecordSchema.optional(),
 });
 
 export const doeGenerateSchema = z.object({
-  design_type: z.enum([
-    'full_factorial',
-    'fractional_factorial',
-    'ccd_rotatable',
-    'ccd_face',
-    'box_behnken',
-  ]),
+  design_type: doeDesignTypeEnum,
   factors: doeFactorsArraySchema,
   center_points: z.number().int().min(0).max(10).optional().default(3),
+  blocks: z.number().int().min(1).max(4).optional().default(1),
   randomize: z.boolean().optional().default(false),
   seed: z.number().int().min(0).max(2147483647).optional(),
 });
@@ -295,13 +359,16 @@ const projectMetadataSchema = z.object({
 });
 
 export const projectSnapshotSchema = z.object({
-  schemaVersion: z.literal('1.0'),
+  schemaVersion: z.union([z.literal('1.0'), z.literal('1.1')]),
   metadata: projectMetadataSchema,
   pid: z.object({
     nodes: z.array(z.unknown()).max(2000),
     edges: z.array(z.unknown()).max(5000),
     tagRegistry: z.record(z.string(), z.unknown()),
-    theme: z.enum(['dark', 'light']).optional(),
+    faultNodeMap: z.record(z.string(), z.array(z.string())).optional(),
+    theme: z.enum(['dark', 'light', 'blueprint']).optional(),
+    sheets: z.array(z.unknown()).max(50).optional(),
+    activeSheetId: z.string().max(100).optional(),
   }),
   dataset: z
     .object({
@@ -340,13 +407,7 @@ export const projectSnapshotSchema = z.object({
   }),
   doe: z
     .object({
-      designType: z.enum([
-        'full_factorial',
-        'fractional_factorial',
-        'ccd_rotatable',
-        'ccd_face',
-        'box_behnken',
-      ]),
+      designType: doeDesignTypeEnum,
       factors: doeFactorsArraySchema,
       runs: z.array(doeRunRowSchema).max(500),
       responseName: z.string().max(128),
@@ -368,7 +429,10 @@ export const projectSaveRequestSchema = z.object({
     nodes: z.array(z.unknown()).max(2000),
     edges: z.array(z.unknown()).max(5000),
     tagRegistry: z.record(z.string(), z.unknown()),
-    theme: z.enum(['dark', 'light']).optional(),
+    faultNodeMap: z.record(z.string(), z.array(z.string())).optional(),
+    theme: z.enum(['dark', 'light', 'blueprint']).optional(),
+    sheets: z.array(z.unknown()).max(50).optional(),
+    activeSheetId: z.string().max(100).optional(),
   }),
   analytics: z
     .object({
@@ -384,13 +448,7 @@ export const projectSaveRequestSchema = z.object({
     .default({}),
   doe: z
     .object({
-      designType: z.enum([
-        'full_factorial',
-        'fractional_factorial',
-        'ccd_rotatable',
-        'ccd_face',
-        'box_behnken',
-      ]),
+      designType: doeDesignTypeEnum,
       factors: doeFactorsArraySchema,
       runs: z.array(doeRunRowSchema).max(500),
       responseName: z.string().max(128),
@@ -401,6 +459,53 @@ export const projectSaveRequestSchema = z.object({
     .nullable()
     .optional()
     .default(null),
+});
+
+export const createLiveStreamSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  kind: z.enum(['simulator_cstr', 'simulator_column', 'http_push']),
+  interval_ms: z.number().int().min(250).max(30000).optional().default(1000),
+  max_buffer: z.number().int().min(100).max(20000).optional().default(2000),
+  alarm_limits: z.array(tagAlarmLimitSchema).max(200).optional().default([]),
+  pca_model_id: z.string().trim().min(1).max(100).nullable().optional(),
+  pls_model_id: z.string().trim().min(1).max(100).nullable().optional(),
+});
+
+const liveSampleItemSchema = z.object({
+  timestamp: z.string().trim().max(64).optional(),
+  source: z.string().trim().max(64).optional(),
+  tags: z
+    .record(z.string(), cellValueSchema)
+    .refine(
+      (rec) => Object.keys(rec).every(assertSafeKey),
+      'Telemetry tags object contains forbidden prototype key.'
+    ),
+});
+
+export const liveIngestSchema = z.union([
+  z.object({
+    samples: z.array(liveSampleItemSchema).min(1).max(500),
+  }),
+  liveSampleItemSchema,
+]);
+
+export const liveFaultSchema = z.object({
+  fault: z.string().trim().min(1).max(100),
+});
+
+export const liveBindModelsSchema = z.object({
+  pca_model_id: z.string().trim().min(1).max(100).nullable().optional(),
+  pls_model_id: z.string().trim().min(1).max(100).nullable().optional(),
+  alarm_limits: z.array(tagAlarmLimitSchema).max(200).optional(),
+});
+
+export const liveAckAlarmSchema = z.object({
+  tag_id: z.string().trim().min(1).max(128).optional(),
+});
+
+export const liveShelveAlarmSchema = z.object({
+  tag_id: z.string().trim().min(1).max(128),
+  minutes: finiteNumber.min(0).max(1440).default(15),
 });
 
 export function parseOrThrow<T>(schema: z.ZodType<T>, input: unknown): T {

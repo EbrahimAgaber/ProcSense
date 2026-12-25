@@ -83,7 +83,10 @@ const FDD_METHODS: Array<{ id: FddSubTab; label: string }> = [
 const SPC_TOOLS: Array<{ id: StatsSubTab; label: string }> = [
   { id: 'spc', label: 'Control Charts' },
   { id: 'capability', label: 'Capability (Cp/Cpk)' },
+  { id: 'hypothesis', label: 'Hypothesis & ANOVA' },
+  { id: 'msa', label: 'Gage R&R (MSA)' },
   { id: 'regression', label: 'Regression' },
+  { id: 'graph', label: 'Graph Builder' },
 ];
 
 const DOE_STEPS: Array<{ id: 'design' | 'anova' | 'surface'; label: string }> = [
@@ -228,16 +231,28 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
   };
 
   const handleSaveJson = () => {
-    const payload = JSON.stringify({ nodes, edges, tagRegistry, faultNodeMap }, null, 2);
+    const st = useWorkbenchStore.getState();
+    const payload = JSON.stringify(
+      {
+        sheets: st.sheets,
+        activeSheetId: st.activeSheetId,
+        nodes: st.nodes,
+        edges: st.edges,
+        tagRegistry: st.tagRegistry,
+        faultNodeMap: st.faultNodeMap,
+      },
+      null,
+      2
+    );
     const blob = new Blob([payload], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'flowsheet_pid.json';
+    a.download = 'flowsheet_plant.json';
     a.click();
     URL.revokeObjectURL(url);
     setExportMenuOpen(false);
-    onNotify('ok', 'Saved flowsheet_pid.json.');
+    onNotify('ok', `Saved flowsheet_plant.json (${st.sheets.length} sheet${st.sheets.length === 1 ? '' : 's'}).`);
   };
 
   const handleImportJsonChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -821,13 +836,13 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
         <button
           type="button"
           onClick={() => {
-            dispatchPidCommand('exportPdf');
+            dispatchPidCommand('openPdfModal');
             setExportMenuOpen(false);
           }}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-[12px] text-slate-700 hover:bg-slate-100"
+          className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-[12px] font-medium text-piw-accent hover:bg-blue-50"
         >
-          <FileText className="h-3.5 w-3.5 text-slate-500" />
-          <span>Export as PDF Drawing</span>
+          <FileText className="h-3.5 w-3.5 text-piw-accent" />
+          <span>Printable PDF (A4/A3/Custom)…</span>
         </button>
 
         <div className="my-1.5 border-t border-slate-100" />
@@ -837,7 +852,7 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
           className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-[12px] text-slate-700 hover:bg-slate-100"
         >
           <FileJson className="h-3.5 w-3.5 text-slate-500" />
-          <span>Save Flowsheet JSON</span>
+          <span>Save Plant Flowsheet JSON</span>
         </button>
         <button
           type="button"
@@ -852,6 +867,18 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
         </button>
 
         <div className="my-1.5 border-t border-slate-100" />
+        <button
+          type="button"
+          onClick={() => {
+            useWorkbenchStore.getState().loadTwoSheetPlantTemplate();
+            setExportMenuOpen(false);
+            onNotify('ok', 'Loaded 2-Sheet Reaction + Distillation Plant Complex (PID-100 & PID-200).');
+          }}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-[12px] text-slate-700 hover:bg-slate-100"
+        >
+          <Workflow className="h-3.5 w-3.5 text-piw-accent" />
+          <span>Load 2-Sheet Plant Complex</span>
+        </button>
         <button
           type="button"
           onClick={() => {
