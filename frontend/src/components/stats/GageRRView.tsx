@@ -4,6 +4,7 @@ import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { GageRRResult } from '../../types';
 import { PlotlyChart } from '../common/PlotlyChart';
+import { TableExportButtons } from '../common/TableExportButtons';
 import { AttributeAgreementPanel, ReliabilitySurvivalPanel } from './ReliabilityAndAttributePanel';
 
 export const GageRRView: React.FC = () => {
@@ -359,7 +360,23 @@ export const GageRRView: React.FC = () => {
 
           {/* Variance Components Table */}
           <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5">
-            <div className="mb-2 text-xs font-bold text-piw-ink">Gage R&amp;R Variance Components</div>
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="text-xs font-bold text-piw-ink">Gage R&amp;R Variance Components</div>
+              <TableExportButtons
+                filename="gage_rr_variance_components"
+                caption="Gage R&R Variance Components (AIAG ANOVA)"
+                headers={['Source', 'VarComp', '%Contribution', 'StdDev (SD)', 'StudyVar (6xSD)', '%StudyVar', '%Tolerance']}
+                rows={result.variance_components.map((row) => [
+                  row.source.trim(),
+                  row.var_comp.toFixed(5),
+                  `${row.pct_contribution.toFixed(2)}%`,
+                  row.std_dev.toFixed(4),
+                  row.study_var_6s.toFixed(4),
+                  `${row.pct_study_var.toFixed(2)}%`,
+                  row.pct_tolerance !== null ? `${row.pct_tolerance.toFixed(2)}%` : '',
+                ])}
+              />
+            </div>
             <table className="w-full text-left text-[11px]">
               <thead className="border-b border-piw-border text-[10px] uppercase text-piw-inkMuted">
                 <tr>
@@ -393,8 +410,23 @@ export const GageRRView: React.FC = () => {
           {/* Two-Way ANOVA Table (AIAG 4th Ed.) */}
           {result.anova_table && result.anova_table.length > 0 && (
             <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5">
-              <div className="mb-2 text-xs font-bold text-piw-ink">
-                Two-Way ANOVA Table (AIAG 4th Ed.)
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="text-xs font-bold text-piw-ink">
+                  Two-Way ANOVA Table (AIAG 4th Ed.)
+                </div>
+                <TableExportButtons
+                  filename="gage_rr_anova_table"
+                  caption="Gage R&R Two-Way ANOVA (AIAG 4th Ed.)"
+                  headers={['Source', 'DF', 'SS', 'MS', 'F', 'p-value']}
+                  rows={result.anova_table.map((row) => [
+                    row.source,
+                    row.df,
+                    row.ss.toFixed(5),
+                    row.ms !== null ? row.ms.toFixed(5) : '',
+                    row.f_stat !== null ? row.f_stat.toFixed(3) : '',
+                    row.p_value !== null ? row.p_value.toFixed(4) : '',
+                  ])}
+                />
               </div>
               <table className="w-full text-left text-[11px]">
                 <thead className="border-b border-piw-border text-[10px] uppercase text-piw-inkMuted">

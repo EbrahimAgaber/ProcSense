@@ -4,6 +4,7 @@ import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { HypothesisResult, HypothesisTestType, PowerAnalysisResult } from '../../types';
 import { PlotlyChart } from '../common/PlotlyChart';
+import { TableExportButtons } from '../common/TableExportButtons';
 
 const TEST_OPTIONS: Array<{ id: HypothesisTestType; label: string; group: string }> = [
   { id: 'one_way_anova', label: 'One-Way ANOVA + Tukey HSD', group: 'ANOVA' },
@@ -478,7 +479,22 @@ export const HypothesisView: React.FC = () => {
               {/* ANOVA Table */}
               {result.anova_table && (
                 <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5">
-                  <div className="mb-2 text-xs font-bold text-piw-ink">Analysis of Variance (ANOVA)</div>
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-piw-ink">Analysis of Variance (ANOVA)</div>
+                    <TableExportButtons
+                      filename="hypothesis_anova_table"
+                      caption="Analysis of Variance (ANOVA)"
+                      headers={['Source', 'DF', 'SS', 'MS', 'F', 'p-value']}
+                      rows={result.anova_table.map((row) => [
+                        row.source,
+                        row.df,
+                        row.ss.toFixed(4),
+                        row.ms !== null ? row.ms.toFixed(4) : '',
+                        row.f_stat !== null ? row.f_stat.toFixed(3) : '',
+                        fmtP(row.p_value),
+                      ])}
+                    />
+                  </div>
                   <table className="w-full text-left text-[11px]">
                     <thead className="border-b border-piw-border text-[10px] uppercase text-piw-inkMuted">
                       <tr>
@@ -509,8 +525,23 @@ export const HypothesisView: React.FC = () => {
               {/* Pairwise Tukey HSD / Dunn Post-Hoc */}
               {result.pairwise && result.pairwise.length > 0 && (
                 <div className="rounded-xl border border-piw-border bg-piw-surface p-3.5">
-                  <div className="mb-2 text-xs font-bold text-piw-ink">
-                    Pairwise Post-Hoc Comparisons ({result.test_type === 'kruskal_wallis' ? "Dunn's Bonferroni" : 'Tukey-Kramer HSD & Bonferroni'})
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-piw-ink">
+                      Pairwise Post-Hoc Comparisons ({result.test_type === 'kruskal_wallis' ? "Dunn's Bonferroni" : 'Tukey-Kramer HSD & Bonferroni'})
+                    </div>
+                    <TableExportButtons
+                      filename="hypothesis_posthoc_comparisons"
+                      caption="Pairwise Post-Hoc Comparisons"
+                      headers={['Comparison', 'Diff', 'Stat (q / Z)', 'p (Tukey/Raw)', 'p (Bonferroni)', 'Significant']}
+                      rows={result.pairwise.map((p) => [
+                        `${p.group_a} vs. ${p.group_b}`,
+                        p.diff.toFixed(4),
+                        p.statistic.toFixed(3),
+                        fmtP(p.p_value),
+                        fmtP(p.p_bonferroni),
+                        p.significant ? 'Yes' : 'No',
+                      ])}
+                    />
                   </div>
                   <div className="max-h-56 overflow-auto">
                     <table className="w-full text-left text-[11px]">

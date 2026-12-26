@@ -25,6 +25,12 @@ import type {
   RSMModelOrder,
 } from '../../types';
 import { PlotlyChart } from '../common/PlotlyChart';
+import { TableExportButtons } from '../common/TableExportButtons';
+import {
+  buildDoeRunSheetCsv,
+  buildDoeRunSheetTable,
+  parseDoeRunSheetMatrix,
+} from '../../utils/doeRunSheetIo';
 import { MonteCarloRsmPanel } from './MonteCarloRsmPanel';
 
 type DOETab = 'design' | 'anova' | 'surface';
@@ -657,34 +663,37 @@ export const DOERSMView: React.FC = () => {
 
   const exportRunSheetCsv = () => {
     if (runs.length === 0) return;
-    const headers = [
-      'StdOrder',
-      'RunOrder',
-      'PointType',
-      ...factors.map((f) => `${f.id}_${f.name}${f.units ? ` (${f.units})` : ''}`),
-      responseName,
-    ];
-    const lines = [
-      headers.map(csvEscape).join(','),
-      ...runs.map((r) =>
-        [
-          r.std_order,
-          r.run_order,
-          r.point_type,
-          ...factors.map((f) => r.natural[f.id] ?? ''),
-          r.response ?? '',
-        ]
-          .map(csvEscape)
-          .join(',')
-      ),
-    ];
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const csv = buildDoeRunSheetCsv(factors, runs, responseName, multiResponses);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `doe_run_sheet_${designType}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const exportRunSheetXlsx = async () => {
+    if (runs.length === 0) return;
+    try {
+      const { headers, rows } = buildDoeRunSheetTable(factors, runs, responseName, multiResponses);
+      const sheetData = [
+        headers.map((h) => ({ type: String, value: h, fontWeight: 'bold' as const })),
+        ...rows.map((row) =>
+          row.map((cell) =>
+            typeof cell === 'number'
+              ? { type: Number, value: cell }
+              : { type: String, value: String(cell) }
+          )
+        ),
+      ];
+      const { default: writeXlsxFile } = await import('write-excel-file/browser');
+      await writeXlsxFile(sheetData, { sheet: 'DOE_Run_Sheet' }).toFile(
+        `doe_run_sheet_${designType}.xlsx`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export Excel run sheet.');
+    }
   };
 
   const handleImportRunSheetCsv = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -694,138 +703,26 @@ export const DOERSMView: React.FC = () => {
     setError(null);
     setImportNotice(null);
     try {
-      const text = await file.text();
-      const rows = parseCsvLines(text);
-      if (rows.length < 2) {
-        throw new Error('CSV must include a header row and at least one run row.');
+      const lower = file.name.toLowerCase();
+      let rawMatrix: unknown[][];
+      if (lower.endsWith('.xlsx')) {
+        const { readSheet } = await import('read-excel-file/browser');
+        rawMatrix = (await readSheet(file)) as unknown as unknown[][];
+      } else {
+        const text = await file.text();
+        rawMatrix = parseCsvLines(text);
       }
-      const headers = rows[0];
-      const lowerHeaders = headers.map((h) => h.toLowerCase());
-
-      const stdCol = lowerHeaders.findIndex((h) => h === 'stdorder' || h === 'std' || h === 'std_order');
-      const runCol = lowerHeaders.findIndex((h) => h === 'runorder' || h === 'run' || h === 'run_order');
-      const typeCol = lowerHeaders.findIndex((h) => h === 'pointtype' || h === 'point_type' || h === 'type');
-
-      const usedCols = new Set<number>([stdCol, runCol, typeCol].filter((i) => i >= 0));
-      const factorCols: Record<string, number> = {};
-      const missingFactors: string[] = [];
-
-      for (const f of factors) {
-        const fid = f.id.toLowerCase();
-        const fname = f.name.toLowerCase();
-        const baseName = f.name.split('(')[0].trim().toLowerCase();
-        const exportedHeader = `${f.id}_${f.name}${f.units ? ` (${f.units})` : ''}`.toLowerCase();
-
-        const colIdx = lowerHeaders.findIndex((h, idx) => {
-          if (usedCols.has(idx)) return false;
-          return (
-            h === exportedHeader ||
-            h === fid ||
-            h === fname ||
-            h.startsWith(`${fid}_`) ||
-            h.startsWith(`${fid}:`) ||
-            (baseName.length >= 2 && h.includes(baseName))
-          );
-        });
-
-        if (colIdx < 0) {
-          missingFactors.push(`${f.id} (${f.name})`);
-        } else {
-          factorCols[f.id] = colIdx;
-          usedCols.add(colIdx);
-        }
-      }
-
-      if (missingFactors.length > 0) {
-        throw new Error(
-          `CSV is missing columns matching current factors: ${missingFactors.join(', ')}.`
-        );
-      }
-
-      const respLower = responseName.trim().toLowerCase();
-      let respCol = lowerHeaders.findIndex(
-        (h, idx) =>
-          !usedCols.has(idx) &&
-          (h === respLower ||
-            (respLower.length > 0 && h.includes(respLower)) ||
-            h === 'response' ||
-            h === 'y')
-      );
-      if (respCol < 0) {
-        const remaining = headers.map((_, idx) => idx).filter((idx) => !usedCols.has(idx));
-        if (remaining.length === 1) {
-          respCol = remaining[0];
-        }
-      }
-
-      const parsedRuns: DOERunRow[] = [];
-      for (let rIdx = 1; rIdx < rows.length; rIdx++) {
-        const cells = rows[rIdx];
-        const natural: Record<string, number> = {};
-        const coded: Record<string, number> = {};
-
-        for (const f of factors) {
-          const rawVal = cells[factorCols[f.id]] ?? '';
-          const numVal = Number(rawVal);
-          if (rawVal === '' || !Number.isFinite(numVal)) {
-            throw new Error(`Row ${rIdx + 1}: invalid numeric value "${rawVal}" for factor ${f.id}.`);
-          }
-          natural[f.id] = numVal;
-          coded[f.id] = naturalToCodedVal(numVal, f);
-        }
-
-        let responseVal: number | null = null;
-        if (respCol >= 0) {
-          const rawResp = (cells[respCol] ?? '').trim();
-          if (rawResp !== '') {
-            const parsedResp = Number(rawResp);
-            if (!Number.isFinite(parsedResp)) {
-              throw new Error(`Row ${rIdx + 1}: invalid response value "${rawResp}".`);
-            }
-            responseVal = parsedResp;
-          }
-        }
-
-        const parsedStd = stdCol >= 0 ? Number(cells[stdCol]) : NaN;
-        const parsedRun = runCol >= 0 ? Number(cells[runCol]) : NaN;
-        const rawType = typeCol >= 0 ? (cells[typeCol] ?? '').toLowerCase() : '';
-        let pointType: 'Corner' | 'Axial' | 'Center';
-        if (rawType.includes('center')) {
-          pointType = 'Center';
-        } else if (rawType.includes('axial') || rawType.includes('star')) {
-          pointType = 'Axial';
-        } else if (rawType.includes('corner') || rawType.includes('fact')) {
-          pointType = 'Corner';
-        } else {
-          const codedVals = Object.values(coded);
-          if (codedVals.every((v) => Math.abs(v) < 1e-3)) {
-            pointType = 'Center';
-          } else if (codedVals.some((v) => Math.abs(v) > 1.05)) {
-            pointType = 'Axial';
-          } else {
-            pointType = 'Corner';
-          }
-        }
-
-        parsedRuns.push({
-          std_order: Number.isFinite(parsedStd) && parsedStd > 0 ? Math.round(parsedStd) : rIdx,
-          run_order: Number.isFinite(parsedRun) && parsedRun > 0 ? Math.round(parsedRun) : rIdx,
-          point_type: pointType,
-          coded,
-          natural,
-          response: responseVal,
-        });
-      }
-
-      if (parsedRuns.length === 0) {
-        throw new Error('No valid experimental runs found in CSV.');
-      }
-
-      setRuns(parsedRuns);
+      const parsed = parseDoeRunSheetMatrix(rawMatrix, factors, responseName, multiResponses);
+      setRuns(parsed.runs);
       setRsmResult(null);
-      setImportNotice(`Imported ${parsedRuns.length} runs from ${file.name}.`);
+      setMultiRsmResult(null);
+      const respSummary =
+        parsed.matchedResponses.length > 0
+          ? ` (${parsed.matchedResponses.length} response column(s)${parsed.missingResponseCount > 0 ? `, ${parsed.missingResponseCount} blank/failed cell(s) kept as null` : ''})`
+          : '';
+      setImportNotice(`Imported ${parsed.runs.length} runs from ${file.name}${respSummary}.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to parse CSV run sheet.');
+      setError(err instanceof Error ? err.message : 'Failed to parse CSV/XLSX run sheet.');
     }
   };
 
@@ -1383,17 +1280,18 @@ export const DOERSMView: React.FC = () => {
                   <input
                     ref={csvInputRef}
                     type="file"
-                    accept=".csv"
+                    accept=".csv,.xlsx"
                     onChange={(e) => void handleImportRunSheetCsv(e)}
                     className="hidden"
                   />
                   <button
                     type="button"
                     onClick={() => csvInputRef.current?.click()}
+                    title="Import completed experimental run sheet (.csv or .xlsx), including multi-response columns and blank/failed runs"
                     className="inline-flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-xs font-medium text-piw-ink transition-colors hover:bg-piw-subtle whitespace-nowrap"
                   >
                     <Upload className="h-3.5 w-3.5" />
-                    Import CSV
+                    Import CSV / XLSX
                   </button>
                   <button
                     type="button"
@@ -1403,6 +1301,15 @@ export const DOERSMView: React.FC = () => {
                   >
                     <Download className="h-3.5 w-3.5" />
                     Export CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void exportRunSheetXlsx()}
+                    disabled={runs.length === 0}
+                    className="inline-flex items-center gap-1 rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1 text-xs font-medium text-piw-ink transition-colors hover:bg-piw-subtle disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Export XLSX
                   </button>
                 </div>
               </div>
@@ -1830,7 +1737,23 @@ export const DOERSMView: React.FC = () => {
                 {/* Coded Coefficients & ANOVA Tables */}
                 <div className={`grid grid-cols-1 gap-4 ${splitView ? '' : 'xl:grid-cols-2'}`}>
                   <div className="rounded-lg border border-piw-border bg-piw-surface p-4 shadow-card">
-                    <h3 className="mb-3 text-xs font-semibold text-piw-ink">Coded Regression Coefficients</h3>
+                    <div className="mb-3 flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-piw-ink">Coded Regression Coefficients</h3>
+                      <TableExportButtons
+                        filename={`rsm_coefficients_${rsmResult.response_name.replace(/[^a-z0-9]+/gi, '_')}`}
+                        caption={`RSM Coded Regression Coefficients (${rsmResult.response_name})`}
+                        headers={['Term', 'Effect', 'Coef', 'SE', 't-Stat', 'p-Value', 'Status']}
+                        rows={rsmResult.terms.map((t) => [
+                          t.term,
+                          t.effect !== null ? t.effect.toFixed(3) : '',
+                          t.coef.toFixed(4),
+                          t.std_error.toFixed(4),
+                          t.t_stat.toFixed(2),
+                          formatPValue(t.p_value),
+                          t.kind === 'intercept' ? '' : t.significant ? 'Sig.' : 'Not sig.',
+                        ])}
+                      />
+                    </div>
                     <div className="overflow-x-auto">
                       <table className="w-full border-collapse text-left text-xs">
                         <thead>
@@ -1874,9 +1797,24 @@ export const DOERSMView: React.FC = () => {
                   </div>
 
                   <div className="rounded-lg border border-piw-border bg-piw-surface p-4 shadow-card">
-                    <h3 className="mb-3 text-xs font-semibold text-piw-ink">
-                      Analysis of Variance (ANOVA &amp; Lack-of-Fit)
-                    </h3>
+                    <div className="mb-3 flex items-center justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-piw-ink">
+                        Analysis of Variance (ANOVA &amp; Lack-of-Fit)
+                      </h3>
+                      <TableExportButtons
+                        filename={`rsm_anova_${rsmResult.response_name.replace(/[^a-z0-9]+/gi, '_')}`}
+                        caption={`RSM ANOVA & Lack-of-Fit (${rsmResult.response_name})`}
+                        headers={['Source', 'DF', 'Adj SS', 'Adj MS', 'F-Value', 'p-Value']}
+                        rows={rsmResult.anova.map((row) => [
+                          row.source.trim(),
+                          row.df,
+                          row.ss.toFixed(4),
+                          row.ms !== null ? row.ms.toFixed(4) : '',
+                          row.f_stat !== null ? row.f_stat.toFixed(3) : '',
+                          row.p_value !== null ? formatPValue(row.p_value) : '',
+                        ])}
+                      />
+                    </div>
                     <div className="overflow-x-auto">
                       <table className="w-full border-collapse text-left text-xs">
                         <thead>
