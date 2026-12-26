@@ -7,7 +7,7 @@ import {
   type Request,
   type Response,
 } from 'express';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import multer from 'multer';
 import writeXlsxFile, { type Row as XlsxRow } from 'write-excel-file/node';
 import {
@@ -189,8 +189,17 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
     });
   });
 
-  router.post('/session', (_req: Request, res: Response) => {
-    const issued = createSessionToken();
+  router.post('/session', (req: Request, res: Response) => {
+    let existingSessionId: string | undefined;
+    const bearer = extractBearerToken(req);
+    if (bearer) {
+      try {
+        existingSessionId = verifySessionToken(bearer);
+      } catch {
+        // Expired or invalid token: issue a fresh session cleanly
+      }
+    }
+    const issued = createSessionToken(existingSessionId);
     res.json({
       token: issued.token,
       session_id: issued.sessionId,

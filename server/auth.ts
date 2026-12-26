@@ -41,11 +41,18 @@ function signPayload(payloadB64: string): string {
   return crypto.createHmac('sha256', SECRET_KEY).update(payloadB64).digest('base64url');
 }
 
-export function createSessionToken(): { token: string; sessionId: string; expiresAt: number } {
-  const isSingleTenant = process.env.PROCSENSE_SINGLE_TENANT === '1';
+export function createSessionToken(existingSessionId?: string): {
+  token: string;
+  sessionId: string;
+  expiresAt: number;
+} {
+  const isSingleTenant =
+    process.env.PROCSENSE_SINGLE_TENANT === '1' || process.env.PROCSENSE_SINGLE_TENANT === 'true';
   const sessionId = isSingleTenant
     ? LOCAL_WORKSTATION_SESSION_ID
-    : `sess_${crypto.randomBytes(12).toString('hex')}`;
+    : existingSessionId && existingSessionId.startsWith('sess_')
+      ? existingSessionId
+      : `sess_${crypto.randomBytes(12).toString('hex')}`;
   const expiresAt = Date.now() + SESSION_TTL_MS;
   const payloadB64 = Buffer.from(JSON.stringify({ sid: sessionId, exp: expiresAt })).toString('base64url');
   const sig = signPayload(payloadB64);

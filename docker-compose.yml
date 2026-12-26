@@ -16,8 +16,15 @@ services:
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
       TRAINING_TIMEOUT_MS: ${TRAINING_TIMEOUT_MS:-60000}
       SESSION_SECRET: ${SESSION_SECRET:-}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-12}
+      # Default to persistent single-workstation library (set 0 for multi-user classroom isolation)
+      PROCSENSE_SINGLE_TENANT: ${PROCSENSE_SINGLE_TENANT:-1}
+      CLASSROOM_MODE: ${CLASSROOM_MODE:-false}
+      SESSION_RATE_LIMIT: ${SESSION_RATE_LIMIT:-}
+      API_RATE_LIMIT: ${API_RATE_LIMIT:-}
+      MODBUS_ALLOWED_HOSTS: ${MODBUS_ALLOWED_HOSTS:-}
     volumes:
-      - ./data:/app/data
+      - procsense_data:/app/data
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -27,3 +34,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+
+volumes:
+  procsense_data:

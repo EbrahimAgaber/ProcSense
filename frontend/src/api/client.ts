@@ -183,16 +183,26 @@ function clearStoredSession(): void {
   }
 }
 
+const SESSION_RENEW_WINDOW_MS = 2 * 60 * 60 * 1000; // Proactively renew when < 2h remain
+
 async function ensureSession(forceRefresh = false): Promise<string> {
+  let candidateToRenew: string | null = null;
   if (!forceRefresh && !sessionToken) {
     const stored = loadStoredSession();
     if (stored && Date.now() < stored.expiresAt - 60_000) {
-      sessionToken = stored.token;
-      sessionExpiresAt = stored.expiresAt;
+      if (stored.expiresAt - Date.now() < SESSION_RENEW_WINDOW_MS) {
+        candidateToRenew = stored.token;
+      } else {
+        sessionToken = stored.token;
+        sessionExpiresAt = stored.expiresAt;
+      }
     }
   }
-  if (!forceRefresh && sessionToken && Date.now() < sessionExpiresAt - 60_000) {
+  if (!forceRefresh && sessionToken && Date.now() < sessionExpiresAt - SESSION_RENEW_WINDOW_MS) {
     return sessionToken;
+  }
+  if (!forceRefresh && sessionToken && Date.now() < sessionExpiresAt - 60_000) {
+    candidateToRenew = sessionToken;
   }
   if (forceRefresh) {
     sessionToken = null;
@@ -200,8 +210,12 @@ async function ensureSession(forceRefresh = false): Promise<string> {
     clearStoredSession();
   }
   if (!pendingSessionPromise) {
+    const headers: Record<string, string> = {};
+    if (candidateToRenew) {
+      headers.Authorization = `Bearer ${candidateToRenew}`;
+    }
     pendingSessionPromise = getApiBase()
-      .then((apiBase) => fetch(`${apiBase}/session`, { method: 'POST' }))
+      .then((apiBase) => fetch(`${apiBase}/session`, { method: 'POST', headers }))
       .then(async (res) => {
         if (!res.ok) {
           throw new Error(`Failed to initialize API session (HTTP ${res.status}).`);
@@ -222,11 +236,18 @@ async function ensureSession(forceRefresh = false): Promise<string> {
 async function handleResponse<T>(res: Response): Promise<T> {
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
-    try {
-      const err = await res.json();
-      detail = err.detail || JSON.stringify(err);
-    } catch {
-      detail = await res.text();
+    const raw = await res.text().catch(() => '');
+    if (raw.trim().length > 0) {
+      try {
+        const err = JSON.parse(raw) as { detail?: unknown };
+        detail =
+          typeof err.detail === 'string' && err.detail.trim().length > 0
+            ? err.detail
+            : raw.slice(0, 240);
+      } catch {
+        const plain = raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        detail = plain ? `HTTP ${res.status}: ${plain.slice(0, 240)}` : `HTTP ${res.status}`;
+      }
     }
     throw new Error(detail);
   }
