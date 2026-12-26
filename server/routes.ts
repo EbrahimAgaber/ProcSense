@@ -23,6 +23,10 @@ import {
   type AuthenticatedRequest,
 } from './auth.ts';
 import {
+  generateCustomOptimalDesignInWorker,
+  identifyFopdtInWorker,
+  runBatchMpcaInWorker,
+  runMonteCarloRsmInWorker,
   runNoiseStressTestInWorker,
   trainSupervisedInWorker,
 } from './computeWorker.ts';
@@ -75,16 +79,10 @@ import {
   runSpcAnalysis,
 } from './statsService.ts';
 import { computeAlarmRationalization } from './alarmAnalyticsService.ts';
-import { runBatchMpca } from './batchService.ts';
 import {
   assessControlLoopPerformance,
-  identifyFopdtModel,
   simulatePidClosedLoop,
 } from './controlLoopService.ts';
-import {
-  generateCustomOptimalDesign,
-  runMonteCarloRsmSimulator,
-} from './customDoeService.ts';
 import {
   computeAttributeAgreement,
   computeLogisticRegression,
@@ -544,14 +542,24 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
   router.post(
     '/fdd/batch-mpca',
     heavyComputeLimiter,
-    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
       try {
         const body = parseOrThrow(batchMpcaSchema, req.body);
         const ds = store.getDataset(body.dataset_id, req.sessionId);
-        const result = runBatchMpca(ds.table, body);
+        const result = await runBatchMpcaInWorker(ds.table, body, {
+          timeoutMs: options.trainingTimeoutMs,
+          signal: ac.signal,
+        });
         res.json(result);
       } catch (err) {
-        next(err);
+        if (!res.headersSent) next(err);
+      } finally {
+        res.off('close', onClose);
       }
     }
   );
@@ -887,13 +895,23 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
   router.post(
     '/doe/custom-optimal',
     heavyComputeLimiter,
-    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
       try {
         const body = parseOrThrow(customOptimalDoeSchema, req.body);
-        const result = generateCustomOptimalDesign(body);
+        const result = await generateCustomOptimalDesignInWorker(body, {
+          timeoutMs: options.trainingTimeoutMs,
+          signal: ac.signal,
+        });
         res.json(result);
       } catch (err) {
-        next(err);
+        if (!res.headersSent) next(err);
+      } finally {
+        res.off('close', onClose);
       }
     }
   );
@@ -901,13 +919,23 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
   router.post(
     '/doe/monte-carlo',
     heavyComputeLimiter,
-    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
       try {
         const body = parseOrThrow(monteCarloRsmSchema, req.body);
-        const result = runMonteCarloRsmSimulator(body);
+        const result = await runMonteCarloRsmInWorker(body, {
+          timeoutMs: options.trainingTimeoutMs,
+          signal: ac.signal,
+        });
         res.json(result);
       } catch (err) {
-        next(err);
+        if (!res.headersSent) next(err);
+      } finally {
+        res.off('close', onClose);
       }
     }
   );
@@ -1266,14 +1294,24 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
   router.post(
     '/control/fopdt-id',
     heavyComputeLimiter,
-    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      const ac = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on('close', onClose);
       try {
         const body = parseOrThrow(fopdtIdSchema, req.body);
         const ds = store.getDataset(body.dataset_id, req.sessionId);
-        const result = identifyFopdtModel(ds.table, body);
+        const result = await identifyFopdtInWorker(ds.table, body, {
+          timeoutMs: options.trainingTimeoutMs,
+          signal: ac.signal,
+        });
         res.json(result);
       } catch (err) {
-        next(err);
+        if (!res.headersSent) next(err);
+      } finally {
+        res.off('close', onClose);
       }
     }
   );

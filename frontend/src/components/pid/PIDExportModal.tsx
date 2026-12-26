@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Check, FileText, Loader2, Printer, X } from 'lucide-react';
 import type { PDFExportOptions, PDFPagePreset } from '../../types';
 import {
@@ -27,6 +27,18 @@ export const PIDExportModal: React.FC<PIDExportModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const dims = useMemo(() => resolvePageDimensionsMm(opts), [opts]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 

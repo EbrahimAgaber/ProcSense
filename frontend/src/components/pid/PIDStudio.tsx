@@ -405,7 +405,13 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
 
           {/* Floating subtle Drawing Stamp */}
           {!compact && activeSheet && (
-            <div className="pointer-events-none absolute left-3 top-2.5 z-10 flex items-center gap-2 rounded-md border border-slate-200/80 bg-white/90 px-2.5 py-1 text-[10.5px] shadow-xs backdrop-blur-xs">
+            <div
+              className={`pointer-events-none absolute left-3 top-2.5 z-10 flex items-center gap-2 rounded-md border px-2.5 py-1 text-[10.5px] shadow-xs backdrop-blur-xs ${
+                isBlueprint
+                  ? 'border-slate-200/80 bg-white/90 text-slate-800'
+                  : 'border-slate-700 bg-slate-900/90 text-slate-100'
+              }`}
+            >
               <span
                 className={`rounded px-1.5 py-0.2 font-mono text-[9.5px] font-bold uppercase ${
                   isPfdMode ? 'bg-emerald-100 text-emerald-800' : 'bg-blue-100 text-blue-800'
@@ -413,19 +419,34 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
               >
                 {activeSheet.discipline}
               </span>
-              <span className="font-mono font-semibold text-slate-800">
+              <span className="font-mono font-semibold">
                 {activeSheet.titleBlock.drawingNumber}
               </span>
-              <span className="text-slate-300">|</span>
-              <span className="text-slate-600">{activeSheet.titleBlock.sheetTitle}</span>
-              <span className="font-mono text-slate-400">({activeSheet.titleBlock.revision})</span>
+              <span className={isBlueprint ? 'text-slate-400' : 'text-slate-600'}>|</span>
+              <span className={isBlueprint ? 'text-slate-700' : 'text-slate-200'}>
+                {activeSheet.titleBlock.sheetTitle}
+              </span>
+              <span className={`font-mono ${isBlueprint ? 'text-slate-600' : 'text-slate-300'}`}>
+                ({activeSheet.titleBlock.revision})
+              </span>
             </div>
           )}
 
           {/* Floating Blueprint Underlay Controls (Opacity, Scale, Clear) */}
           {!compact && activeUnderlay && (
-            <div className="absolute right-3 top-2.5 z-10 flex items-center gap-2 rounded-lg border border-blue-200 bg-white/95 px-2.5 py-1 text-[10.5px] text-slate-700 shadow-sm backdrop-blur-xs">
-              <span className="max-w-[140px] truncate font-semibold text-blue-800" title={activeUnderlay.filename}>
+            <div
+              className={`absolute right-3 top-2.5 z-10 flex items-center gap-2 rounded-lg border px-2.5 py-1 text-[10.5px] shadow-sm backdrop-blur-xs ${
+                isBlueprint
+                  ? 'border-blue-200 bg-white/95 text-slate-700'
+                  : 'border-slate-700 bg-slate-900/95 text-slate-200'
+              }`}
+            >
+              <span
+                className={`max-w-[140px] truncate font-semibold ${
+                  isBlueprint ? 'text-blue-800' : 'text-blue-300'
+                }`}
+                title={activeUnderlay.filename}
+              >
                 Underlay: {activeUnderlay.filename}
               </span>
               <label className="inline-flex items-center gap-1">

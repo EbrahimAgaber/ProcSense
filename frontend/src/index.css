@@ -64,26 +64,49 @@
   background: #94a3b8;
 }
 
-/* React Flow precision drafting controls */
+/* React Flow precision drafting controls (light & dark themes) */
 .react-flow__controls {
-  border: 1px solid #e2e6ec !important;
   border-radius: 8px !important;
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06) !important;
   overflow: hidden;
 }
-.react-flow__controls-button {
+.react-flow.light .react-flow__controls {
+  border: 1px solid #e2e6ec !important;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06) !important;
+}
+.react-flow.light .react-flow__controls-button {
   background: #ffffff !important;
   border-bottom: 1px solid #e2e6ec !important;
   color: #334155 !important;
 }
-.react-flow__controls-button:hover {
+.react-flow.light .react-flow__controls-button:hover {
   background: #f1f4f8 !important;
   color: #0f172a !important;
 }
+.react-flow.dark .react-flow__controls {
+  border: 1px solid #334155 !important;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35) !important;
+}
+.react-flow.dark .react-flow__controls-button {
+  background: #0f172a !important;
+  border-bottom: 1px solid #334155 !important;
+  color: #e2e8f0 !important;
+  fill: #e2e8f0 !important;
+}
+.react-flow.dark .react-flow__controls-button:hover {
+  background: #1e293b !important;
+  color: #ffffff !important;
+}
 .react-flow__minimap {
-  border: 1px solid #e2e6ec !important;
   border-radius: 8px !important;
+}
+.react-flow.light .react-flow__minimap {
+  border: 1px solid #e2e6ec !important;
   box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06) !important;
+}
+.react-flow.dark .react-flow__minimap {
+  background: #0f172a !important;
+  border: 1px solid #334155 !important;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35) !important;
 }
 .react-flow__attribution {
   display: none;

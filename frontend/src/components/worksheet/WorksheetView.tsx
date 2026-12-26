@@ -616,8 +616,15 @@ export const WorksheetView: React.FC = () => {
                           <th
                             key={header.id}
                             aria-sort={ariaSort}
+                            tabIndex={0}
                             onClick={header.column.getToggleSortingHandler()}
-                            className="cursor-pointer select-none whitespace-nowrap border-b border-r border-piw-border px-2.5 py-2 transition-colors hover:bg-piw-subtle"
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                header.column.toggleSorting();
+                              }
+                            }}
+                            className="cursor-pointer select-none whitespace-nowrap border-b border-r border-piw-border px-2.5 py-2 transition-colors hover:bg-piw-subtle focus:outline-none focus:ring-2 focus:ring-inset focus:ring-piw-accent"
                           >
                             <div className="flex items-center justify-between gap-2">
                               {flexRender(header.column.columnDef.header, header.getContext())}

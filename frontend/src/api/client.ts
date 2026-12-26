@@ -254,23 +254,54 @@ async function handleResponse<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 90_000;
+
 async function authFetch<T>(
   path: string,
   init: RequestInit = {},
-  retryOn401 = true
+  retryOn401 = true,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
 ): Promise<T> {
   const [apiBase, token] = await Promise.all([getApiBase(), ensureSession()]);
   const headers = new Headers(init.headers ?? {});
   headers.set('Authorization', `Bearer ${token}`);
 
-  const res = await fetch(`${apiBase}${path}`, {
-    ...init,
-    headers,
-  });
+  const controller = new AbortController();
+  const callerSignal = init.signal;
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s.`));
+  }, timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(`${apiBase}${path}`, {
+      ...init,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (controller.signal.aborted && !callerSignal?.aborted) {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. Please try again or reduce dataset size.`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (callerSignal) {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    }
+  }
 
   if (res.status === 401 && retryOn401) {
     await ensureSession(true);
-    return authFetch<T>(path, init, false);
+    return authFetch<T>(path, init, false, timeoutMs);
   }
   return handleResponse<T>(res);
 }

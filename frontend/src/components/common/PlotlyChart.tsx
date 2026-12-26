@@ -66,14 +66,30 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
     const el = containerRef.current;
     if (!el) return;
 
+    let rafId: number | null = null;
     const ro = new ResizeObserver(() => {
-      if (containerRef.current && (containerRef.current as unknown as { data?: unknown }).data) {
-        Plotly.Plots.resize(containerRef.current);
-      }
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        const target = containerRef.current;
+        if (
+          target &&
+          target.clientWidth > 0 &&
+          target.clientHeight > 0 &&
+          (target as unknown as { data?: unknown }).data
+        ) {
+          try {
+            Plotly.Plots.resize(target);
+          } catch {
+            // Ignore resize errors during unmount transitions
+          }
+        }
+      });
     });
     ro.observe(el);
 
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       ro.disconnect();
       Plotly.purge(el);
     };

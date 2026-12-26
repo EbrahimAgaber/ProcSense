@@ -232,3 +232,65 @@ test('Sprint2-Snapshot: POST /api/projects/save preserves createdAt on update an
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('Sprint3-Workers: /doe/custom-optimal and /doe/monte-carlo execute cleanly in worker_threads', async () => {
+  const app = express();
+  app.use(express.json({ limit: '5mb' }));
+  app.use('/api', createApiRouter({ disableRateLimit: true, dataDir: ':memory:' }));
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}/api`;
+
+  try {
+    const sessRes = await fetch(`${base}/session`, { method: 'POST' });
+    const { token } = (await sessRes.json()) as { token: string };
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+    const factors = [
+      { id: 'A', name: 'Temp', low: 330, high: 370, units: 'K' },
+      { id: 'B', name: 'Flow', low: 80, high: 120, units: 'L/min' },
+    ];
+
+    const optRes = await fetch(`${base}/doe/custom-optimal`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        factors,
+        n_runs: 10,
+        criterion: 'D',
+        model_order: 'quadratic',
+      }),
+    });
+    assert.equal(optRes.status, 200);
+    const optJson = (await optRes.json()) as { runs: unknown[]; d_efficiency_pct: number };
+    assert.equal(optJson.runs.length, 10);
+    assert.ok(optJson.d_efficiency_pct > 0);
+
+    const mcRes = await fetch(`${base}/doe/monte-carlo`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        factors,
+        terms: [
+          { term: 'Intercept', coef: 85 },
+          { term: 'A', coef: 3.5 },
+          { term: 'B', coef: -1.2 },
+        ],
+        rmse: 0.45,
+        nominal_natural: { A: 350, B: 100 },
+        factor_noise_std_natural: { A: 1.5, B: 2.0 },
+        lsl: 78,
+        usl: 92,
+        n_samples: 2000,
+      }),
+    });
+    assert.equal(mcRes.status, 200);
+    const mcJson = (await mcRes.json()) as { n_samples: number; defect_rate_pct: number };
+    assert.equal(mcJson.n_samples, 2000);
+    assert.ok(mcJson.defect_rate_pct >= 0 && mcJson.defect_rate_pct <= 100);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

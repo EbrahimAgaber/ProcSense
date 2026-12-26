@@ -107,18 +107,18 @@ export const PIDPalette: React.FC = () => {
     >
       <div className="mb-2 flex items-center justify-between px-0.5">
         <span className="text-[12.5px] font-semibold text-slate-900">Symbols</span>
-        <span className="font-mono text-[9.5px] font-medium text-slate-400">ISA-5.1 · {PALETTE_ITEMS.length}</span>
+        <span className="font-mono text-[9.5px] font-medium text-slate-600">ISA-5.1 · {PALETTE_ITEMS.length}</span>
       </div>
 
       <div className="relative mb-2.5">
-        <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
+        <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
         <input
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder="Filter symbols…"
           aria-label="Filter flowsheet symbols"
-          className="w-full rounded-md border border-slate-200 bg-slate-50/80 py-1 pl-6 pr-2 text-[11px] text-slate-800 placeholder:text-slate-400 focus:border-piw-accent focus:bg-white focus:outline-none"
+          className="w-full rounded-md border border-slate-200 bg-slate-50/80 py-1 pl-6 pr-2 text-[11px] text-slate-800 placeholder:text-slate-500 focus:border-piw-accent focus:bg-white focus:outline-none"
         />
       </div>
 
@@ -128,7 +128,7 @@ export const PIDPalette: React.FC = () => {
           if (items.length === 0) return null;
           return (
             <div key={grp}>
-              <div className="mb-1.5 px-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+              <div className="mb-1.5 px-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-600">
                 {grp}
               </div>
               <div className="grid grid-cols-2 gap-1.5">
@@ -151,7 +151,7 @@ export const PIDPalette: React.FC = () => {
                     <span className="w-full truncate text-[10.5px] font-medium text-slate-800 leading-tight">
                       {item.label}
                     </span>
-                    <span className="font-mono text-[9px] text-slate-400 leading-none">
+                    <span className="font-mono text-[9px] text-slate-600 leading-none">
                       {item.code}
                     </span>
                   </button>
@@ -162,7 +162,7 @@ export const PIDPalette: React.FC = () => {
         })}
       </div>
 
-      <div className="mt-2 border-t border-slate-100 pt-2 text-center text-[10px] text-slate-400">
+      <div className="mt-2 border-t border-slate-100 pt-2 text-center text-[10px] text-slate-600">
         Drag or click any symbol to add
       </div>
     </aside>

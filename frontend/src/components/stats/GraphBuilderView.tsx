@@ -244,19 +244,26 @@ export const GraphBuilderView: React.FC = () => {
               </p>
             </div>
           </div>
-          {brushedRowIndices.length > 0 && (
-            <div className="flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-800">
-              <Brush className="h-3 w-3" />
-              <span>{brushedRowIndices.length} rows brushed (linked to Worksheet)</span>
-              <button
-                onClick={clearBrushedRows}
-                className="ml-1 rounded p-0.5 hover:bg-amber-200/70"
-                title="Clear linked selection"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {dataset && dataset.rows > replayRows.length && (
+              <div className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800">
+                Showing first {replayRows.length.toLocaleString()} of {dataset.rows.toLocaleString()} rows
+              </div>
+            )}
+            {brushedRowIndices.length > 0 && (
+              <div className="flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-800">
+                <Brush className="h-3 w-3" />
+                <span>{brushedRowIndices.length} rows brushed (linked to Worksheet)</span>
+                <button
+                  onClick={clearBrushedRows}
+                  className="ml-1 rounded p-0.5 hover:bg-amber-200/70"
+                  title="Clear linked selection"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
