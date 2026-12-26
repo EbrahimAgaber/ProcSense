@@ -4,6 +4,7 @@ import { api } from './api/client';
 import { AuditReportModal } from './components/common/AuditReportModal';
 import { AuditTourBar } from './components/common/AuditTourBar';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
+import { KeyboardShortcutsModal } from './components/common/KeyboardShortcutsModal';
 import { ProjectLibraryModal } from './components/common/ProjectLibraryModal';
 import { QuickStartModal } from './components/common/QuickStartModal';
 import { StartHomeView } from './components/home/StartHomeView';
@@ -13,7 +14,10 @@ import { LiveReplayBar } from './components/replay/LiveReplayBar';
 import { WorkbenchRibbon } from './components/ribbon/WorkbenchRibbon';
 import { useWorkbenchStore } from './store/useWorkbenchStore';
 import type { ActiveModule } from './types';
+import type { DesktopOpenProjectResult } from './types/desktop';
 import { FONT_STACK_MAP } from './utils/appearance';
+import type { ShortcutActionId } from './utils/keyboardShortcuts';
+import { openDesktopProjectPayload, saveDesktopProjectFile } from './utils/projectFileIo';
 
 const WorksheetView = lazy(() =>
   import('./components/worksheet/WorksheetView').then((m) => ({ default: m.WorksheetView }))
@@ -53,6 +57,9 @@ export const App: React.FC = () => {
   const setActiveModule = useWorkbenchStore((s) => s.setActiveModule);
   const splitView = useWorkbenchStore((s) => s.splitView);
   const createBlankProject = useWorkbenchStore((s) => s.createBlankProject);
+  const projectName = useWorkbenchStore((s) => s.projectName);
+  const activeFilePath = useWorkbenchStore((s) => s.activeFilePath);
+  const isDirty = useWorkbenchStore((s) => s.isDirty);
   const fontFamily = useWorkbenchStore((s) => s.appearance.fontFamily);
   const fontSize = useWorkbenchStore((s) => s.appearance.fontSize);
   const density = useWorkbenchStore((s) => s.appearance.density);
@@ -64,6 +71,7 @@ export const App: React.FC = () => {
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [projectLibraryOpen, setProjectLibraryOpen] = useState(false);
   const [quickStartOpen, setQuickStartOpen] = useState(false);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
   const [tourActive, setTourActive] = useState(false);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [showWelcomeStrip, setShowWelcomeStrip] = useState<boolean>(() => {
@@ -101,6 +109,107 @@ export const App: React.FC = () => {
   useEffect(() => {
     void useWorkbenchStore.getState().hydrateUnderlays();
   }, []);
+
+  const handleDesktopOpenPayload = useCallback(
+    async (payload: DesktopOpenProjectResult) => {
+      try {
+        const opened = await openDesktopProjectPayload(payload);
+        setHasEnteredWorkbench(true);
+        setAppView('workbench');
+        handleNotify(
+          'ok',
+          `Opened "${opened.projectName}" from ${opened.filePath}${opened.rowCount > 0 ? ` (${opened.rowCount.toLocaleString()} rows)` : ''}.`
+        );
+      } catch (err) {
+        handleNotify(
+          'err',
+          err instanceof Error ? err.message : 'Failed to open .procsense project file.'
+        );
+      }
+    },
+    [handleNotify]
+  );
+
+  const handleDesktopOpenDialog = useCallback(async () => {
+    const bridge = window.procsenseDesktop;
+    if (!bridge?.isDesktop) {
+      setProjectLibraryOpen(true);
+      return;
+    }
+    try {
+      const dialogRes = await bridge.openProjectDialog();
+      if (!dialogRes) return;
+      await handleDesktopOpenPayload(dialogRes);
+    } catch (err) {
+      handleNotify(
+        'err',
+        err instanceof Error ? err.message : 'Failed to open .procsense project file.'
+      );
+    }
+  }, [handleDesktopOpenPayload, handleNotify]);
+
+  const handleDesktopQuickSave = useCallback(
+    async (saveAs: boolean, closeAfter = false) => {
+      const bridge = window.procsenseDesktop;
+      if (!bridge?.isDesktop) {
+        setProjectLibraryOpen(true);
+        return;
+      }
+      try {
+        const res = await saveDesktopProjectFile({ saveAs });
+        if (res.saved && res.filePath) {
+          handleNotify('ok', `Saved "${res.projectName}" to ${res.filePath}.`);
+          if (closeAfter) {
+            bridge.confirmCloseAfterSave();
+          }
+        }
+      } catch (err) {
+        handleNotify(
+          'err',
+          err instanceof Error ? err.message : 'Failed to save .procsense project file.'
+        );
+      }
+    },
+    [handleNotify]
+  );
+
+  // Sync native desktop window title + unsaved-changes dirty flag (or browser tab title)
+  useEffect(() => {
+    if (isDesktop) {
+      window.procsenseDesktop?.setDocumentState({
+        projectName,
+        filePath: activeFilePath,
+        isDirty,
+      });
+    } else {
+      const baseTitle = 'ProcSense — P&ID · Worksheet · FDD · SPC & Stats · DOE & RSM';
+      document.title = isDirty ? `*${projectName || 'Untitled'} — ProcSense` : baseTitle;
+    }
+  }, [isDesktop, projectName, activeFilePath, isDirty]);
+
+  // Handle OS double-clicked .procsense files at startup and while running (single-instance / macOS open-file)
+  useEffect(() => {
+    const bridge = window.procsenseDesktop;
+    if (!bridge?.isDesktop) return;
+    let cancelled = false;
+    void bridge
+      .consumePendingOpenFile()
+      .then((pending) => {
+        if (!cancelled && pending) {
+          void handleDesktopOpenPayload(pending);
+        }
+      })
+      .catch(() => {
+        // Ignore pending file lookup failures on startup
+      });
+    const unsubscribe = bridge.onOpenProjectFile((payload) => {
+      void handleDesktopOpenPayload(payload);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [handleDesktopOpenPayload]);
 
   // Electron native menu IPC subscription
   useEffect(() => {
@@ -149,7 +258,18 @@ export const App: React.FC = () => {
           setActiveModule('doe');
           break;
         case 'file:open-project':
+          void handleDesktopOpenDialog();
+          break;
         case 'file:save-project':
+          void handleDesktopQuickSave(false);
+          break;
+        case 'file:save-project-as':
+          void handleDesktopQuickSave(true);
+          break;
+        case 'file:save-and-close':
+          void handleDesktopQuickSave(false, true);
+          break;
+        case 'file:project-library':
           setProjectLibraryOpen(true);
           break;
         case 'file:export-report':
@@ -171,6 +291,9 @@ export const App: React.FC = () => {
             if (st.activeModule === 'pid' || st.splitView) st.redo();
           }
           break;
+        case 'help:shortcuts':
+          setShortcutsModalOpen((prev) => !prev);
+          break;
         default:
           break;
       }
@@ -178,7 +301,93 @@ export const App: React.FC = () => {
     return () => {
       unsubscribe?.();
     };
-  }, [setActiveModule, createBlankProject]);
+  }, [setActiveModule, createBlankProject, handleDesktopOpenDialog, handleDesktopQuickSave]);
+
+  const executeShortcutAction = useCallback(
+    (actionId: ShortcutActionId) => {
+      switch (actionId) {
+        case 'file:home':
+          setAppView('home');
+          break;
+        case 'file:new-blank':
+          createBlankProject({
+            name: 'Untitled P&ID Flowsheet',
+            discipline: 'pid',
+            initialModule: 'pid',
+          });
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
+          break;
+        case 'file:open-project':
+          void handleDesktopOpenDialog();
+          break;
+        case 'file:save-project':
+          void handleDesktopQuickSave(false);
+          break;
+        case 'file:save-project-as':
+          void handleDesktopQuickSave(true);
+          break;
+        case 'file:project-library':
+          setProjectLibraryOpen(true);
+          break;
+        case 'file:export-report':
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
+          setReportModalOpen(true);
+          break;
+        case 'nav:pid':
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
+          setActiveModule('pid');
+          break;
+        case 'nav:worksheet':
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
+          setActiveModule('worksheet');
+          break;
+        case 'nav:fdd':
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
+          setActiveModule('fdd');
+          break;
+        case 'nav:stats':
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
+          setActiveModule('stats');
+          break;
+        case 'nav:doe':
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
+          setActiveModule('doe');
+          break;
+        case 'edit:undo': {
+          const st = useWorkbenchStore.getState();
+          st.undo();
+          break;
+        }
+        case 'edit:redo': {
+          const st = useWorkbenchStore.getState();
+          st.redo();
+          break;
+        }
+        case 'replay:toggle': {
+          const st = useWorkbenchStore.getState();
+          if (st.replayRows.length > 0) {
+            st.setIsPlaying(!st.isPlaying);
+          } else {
+            handleNotify('err', 'Load a historian dataset first to use Live Replay.');
+          }
+          break;
+        }
+        case 'view:toggle-ribbon': {
+          const st = useWorkbenchStore.getState();
+          st.setAppearance({ ribbonCollapsed: !st.appearance.ribbonCollapsed });
+          break;
+        }
+      }
+    },
+    [createBlankProject, handleDesktopOpenDialog, handleDesktopQuickSave, setActiveModule, handleNotify]
+  );
 
   // Synchronize Ribbon Appearance CSS variables onto documentElement
   useEffect(() => {
@@ -201,6 +410,12 @@ export const App: React.FC = () => {
         tag === 'SELECT' ||
         Boolean(target?.isContentEditable);
 
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key === 'F1') {
+        e.preventDefault();
+        setShortcutsModalOpen((prev) => !prev);
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         if (e.key === 'F1') {
           e.preventDefault();
@@ -213,6 +428,16 @@ export const App: React.FC = () => {
         if (e.shiftKey && key === 'e') {
           e.preventDefault();
           setReportModalOpen(true);
+          return;
+        }
+        if (e.shiftKey && key === 'h') {
+          e.preventDefault();
+          setAppView('home');
+          return;
+        }
+        if (e.shiftKey && key === 'l') {
+          e.preventDefault();
+          setProjectLibraryOpen(true);
           return;
         }
         if (!isTextInput && key === 'z') {
@@ -236,6 +461,16 @@ export const App: React.FC = () => {
           return;
         }
 
+        if (e.shiftKey && key === 's') {
+          e.preventDefault();
+          if (isDesktop) {
+            void handleDesktopQuickSave(true);
+          } else {
+            setProjectLibraryOpen(true);
+          }
+          return;
+        }
+
         if (!e.shiftKey) {
           if (key >= '1' && key <= '5') {
             e.preventDefault();
@@ -255,12 +490,20 @@ export const App: React.FC = () => {
           }
           if (key === 'o') {
             e.preventDefault();
-            setProjectLibraryOpen(true);
+            if (isDesktop) {
+              void handleDesktopOpenDialog();
+            } else {
+              setProjectLibraryOpen(true);
+            }
             return;
           }
           if (key === 's') {
             e.preventDefault();
-            setProjectLibraryOpen(true);
+            if (isDesktop) {
+              void handleDesktopQuickSave(false);
+            } else {
+              setProjectLibraryOpen(true);
+            }
             return;
           }
         }
@@ -285,7 +528,7 @@ export const App: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [setActiveModule, createBlankProject]);
+  }, [setActiveModule, createBlankProject, isDesktop, handleDesktopOpenDialog, handleDesktopQuickSave]);
 
   // Unsaved-changes beforeunload guard for web browsers (in Electron desktop, closing X exits cleanly)
   useEffect(() => {
@@ -363,6 +606,11 @@ export const App: React.FC = () => {
             }
           }}
         />
+        <KeyboardShortcutsModal
+          open={shortcutsModalOpen}
+          onClose={() => setShortcutsModalOpen(false)}
+          onRunAction={executeShortcutAction}
+        />
       </>
     );
   }
@@ -375,6 +623,7 @@ export const App: React.FC = () => {
         onOpenProjects={() => setProjectLibraryOpen(true)}
         onOpenAuditReport={() => setReportModalOpen(true)}
         onOpenQuickStart={() => setQuickStartOpen(true)}
+        onOpenShortcuts={() => setShortcutsModalOpen(true)}
         onNotify={handleNotify}
       />
 
@@ -494,6 +743,11 @@ export const App: React.FC = () => {
         onNotify={handleNotify}
       />
       <AuditReportModal open={reportModalOpen} onClose={() => setReportModalOpen(false)} />
+      <KeyboardShortcutsModal
+        open={shortcutsModalOpen}
+        onClose={() => setShortcutsModalOpen(false)}
+        onRunAction={executeShortcutAction}
+      />
     </div>
   );
 };

@@ -13,6 +13,7 @@ import {
 import { api } from '../../api/client';
 import { evaluateAlarm, useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { CapabilityResult, InstrumentClass, SPCResult } from '../../types';
+import { convertMeasurementToSystem } from '../../utils/unitConversion';
 
 type DrawerTab = 'trend' | 'config';
 
@@ -73,6 +74,8 @@ export const TagInspector: React.FC = () => {
   const setFocusedSpcColumn = useWorkbenchStore((s) => s.setFocusedSpcColumn);
   const setSpcResult = useWorkbenchStore((s) => s.setSpcResult);
   const setCapabilityResult = useWorkbenchStore((s) => s.setCapabilityResult);
+  const unitSystem = useWorkbenchStore((s) => s.unitSystem);
+  const syncedCursorEnabled = useWorkbenchStore((s) => s.syncedCursorEnabled);
 
   const isLiveMode = monitorMode === 'live' && Boolean(liveLatestTick || liveBuffer.length > 0);
   const activeRows = isLiveMode ? liveBuffer : replayRows;
@@ -248,6 +251,10 @@ export const TagInspector: React.FC = () => {
                 ? Number(raw)
                 : undefined;
             const alarm = colKey ? evaluateAlarm(num, spec) : 'normal';
+            const displayMeas =
+              num !== undefined
+                ? convertMeasurementToSystem(num, spec.units, unitSystem)
+                : null;
             return (
               <button
                 key={spec.tagId}
@@ -266,11 +273,11 @@ export const TagInspector: React.FC = () => {
                   </div>
                 </div>
                 <div className="pl-2 text-right font-mono tabular-nums">
-                  {num !== undefined ? (
+                  {displayMeas !== null && displayMeas.value !== null ? (
                     <>
                       <div className="text-[11px] font-semibold text-piw-ink">
-                        {num.toFixed(Math.abs(num) < 10 ? 2 : 1)}{' '}
-                        <span className="text-[10px] font-normal text-piw-inkMuted">{spec.units}</span>
+                        {displayMeas.value.toFixed(Math.abs(displayMeas.value) < 10 ? 2 : 1)}{' '}
+                        <span className="text-[10px] font-normal text-piw-inkMuted">{displayMeas.unit}</span>
                       </div>
                       <div className="text-[10px] text-piw-accent">{colKey}</div>
                     </>
@@ -341,7 +348,13 @@ export const TagInspector: React.FC = () => {
               : ''}
           </span>
           <span className="font-mono tabular-nums text-slate-500">
-            {scaleMin.toFixed(1)} – {scaleMax.toFixed(1)} {selectedEntry.units}
+            {(() => {
+              const loConv = convertMeasurementToSystem(scaleMin, selectedEntry.units, unitSystem);
+              const hiConv = convertMeasurementToSystem(scaleMax, selectedEntry.units, unitSystem);
+              const loVal = loConv.value ?? scaleMin;
+              const hiVal = hiConv.value ?? scaleMax;
+              return `${loVal.toFixed(1)} – ${hiVal.toFixed(1)} ${hiConv.unit}`;
+            })()}
           </span>
         </div>
 
@@ -567,15 +580,18 @@ export const TagInspector: React.FC = () => {
             points={pts.join(' ')}
           />
           {/* Replay scrubber vertical cursor */}
-          <line
-            x1={cursorX}
-            x2={cursorX}
-            y1={padT - 2}
-            y2={H - padB + 2}
-            stroke="#0F172A"
-            strokeWidth={1}
-            strokeOpacity={0.55}
-          />
+          {syncedCursorEnabled && (
+            <line
+              x1={cursorX}
+              x2={cursorX}
+              y1={padT - 2}
+              y2={H - padB + 2}
+              stroke="#2563EB"
+              strokeWidth={1.3}
+              strokeDasharray="2 2"
+              strokeOpacity={0.85}
+            />
+          )}
           {cursorY !== null && (
             <circle
               cx={cursorX}
@@ -618,14 +634,22 @@ export const TagInspector: React.FC = () => {
         </div>
 
         <div className="flex items-start gap-1 shrink-0">
-          {trendStats?.currentVal !== undefined && (
-            <div className="pr-1 text-right font-mono tabular-nums leading-tight">
-              <div className="text-[14px] font-bold text-slate-900">
-                {trendStats.currentVal.toFixed(Math.abs(trendStats.currentVal) < 10 ? 3 : 2)}
+          {trendStats?.currentVal !== undefined && (() => {
+            const curConv = convertMeasurementToSystem(
+              trendStats.currentVal,
+              selectedEntry.units,
+              unitSystem
+            );
+            const curNum = curConv.value ?? trendStats.currentVal;
+            return (
+              <div className="pr-1 text-right font-mono tabular-nums leading-tight">
+                <div className="text-[14px] font-bold text-slate-900">
+                  {curNum.toFixed(Math.abs(curNum) < 10 ? 3 : 2)}
+                </div>
+                <div className="text-[9.5px] text-slate-400">{curConv.unit}</div>
               </div>
-              <div className="text-[9.5px] text-slate-400">{selectedEntry.units}</div>
-            </div>
-          )}
+            );
+          })()}
           <button
             onClick={deleteSelectedNode}
             aria-label={`Delete ${selectedEntry.tagId}`}
@@ -688,7 +712,15 @@ export const TagInspector: React.FC = () => {
                 <div className="rounded-md border border-piw-border bg-piw-canvas px-2.5 py-2">
                   <div className="text-[10px] text-piw-inkMuted">Mean (μ)</div>
                   <div className="font-mono text-[12px] font-semibold tabular-nums text-piw-ink">
-                    {trendStats.mean.toFixed(2)} {selectedEntry.units}
+                    {(() => {
+                      const mConv = convertMeasurementToSystem(
+                        trendStats.mean,
+                        selectedEntry.units,
+                        unitSystem
+                      );
+                      const mNum = mConv.value ?? trendStats.mean;
+                      return `${mNum.toFixed(2)} ${mConv.unit}`;
+                    })()}
                   </div>
                 </div>
                 <div className="rounded-md border border-piw-border bg-piw-canvas px-2.5 py-2">

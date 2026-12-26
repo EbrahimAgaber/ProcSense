@@ -2,11 +2,16 @@ import React, { useMemo, useState } from 'react';
 import { Activity, Play, Sliders } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
-import type { ClpmResult, FopdtIdResult, PidSimulateResult } from '../../types';
 import { PlotlyChart } from '../common/PlotlyChart';
 
 export const ControlLoopLabPanel: React.FC = () => {
   const dataset = useWorkbenchStore((s) => s.dataset);
+  const simRes = useWorkbenchStore((s) => s.pidResult);
+  const setSimRes = useWorkbenchStore((s) => s.setPidResult);
+  const fopdtRes = useWorkbenchStore((s) => s.fopdtResult);
+  const setFopdtRes = useWorkbenchStore((s) => s.setFopdtResult);
+  const clpmRes = useWorkbenchStore((s) => s.clpmResult);
+  const setClpmRes = useWorkbenchStore((s) => s.setClpmResult);
   const numericCols = useMemo(
     () => (dataset?.columns ?? []).filter((c) => c.is_numeric).map((c) => c.name),
     [dataset]
@@ -25,18 +30,15 @@ export const ControlLoopLabPanel: React.FC = () => {
   const [tauD, setTauD] = useState('0');
   const [distStep, setDistStep] = useState('-0.4');
   const [stiction, setStiction] = useState('0');
-  const [simRes, setSimRes] = useState<PidSimulateResult | null>(null);
 
   // 2. Step-Test FOPDT ID state
   const [mvCol, setMvCol] = useState(numericCols[0] || '');
   const [pvCol, setPvCol] = useState(numericCols[1] || numericCols[0] || '');
-  const [fopdtRes, setFopdtRes] = useState<FopdtIdResult | null>(null);
 
   // 3. CLPM state
   const [clpmPv, setClpmPv] = useState(numericCols[1] || numericCols[0] || '');
   const [clpmSp, setClpmSp] = useState('');
   const [clpmOp, setClpmOp] = useState('');
-  const [clpmRes, setClpmRes] = useState<ClpmResult | null>(null);
 
   const runSim = async () => {
     setBusy(true);

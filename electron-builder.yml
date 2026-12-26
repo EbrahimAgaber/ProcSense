@@ -6,6 +6,7 @@ directories:
 files:
   - dist/**/*
   - dist-electron/**/*
+  - build/icon.png
   - sample_data/**/*
   - package.json
   - "!backend/**"
@@ -15,6 +16,7 @@ files:
   - "!**/*.test.ts"
 asar: true
 asarUnpack:
+  - build/icon.png
   - sample_data/**/*
   - dist-electron/server.mjs
   - dist-electron/worker.mjs
@@ -24,6 +26,7 @@ fileAssociations:
     description: ProcSense Process Intelligence Workbench Project
     role: Editor
 win:
+  icon: build/icon.ico
   target:
     - target: nsis
       arch:
@@ -36,6 +39,7 @@ nsis:
   createStartMenuShortcut: true
   shortcutName: ProcSense
 mac:
+  icon: build/icon.icns
   category: public.app-category.productivity
   target:
     - target: dmg
@@ -44,6 +48,7 @@ mac:
         - x64
   artifactName: "${productName}-${version}-${arch}.${ext}"
 linux:
+  icon: build/icon.png
   category: Science
   target:
     - target: AppImage

@@ -15,33 +15,17 @@ import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { ProjectListItem } from '../../types';
 import { ConfirmDialog } from './ConfirmDialog';
+import {
+  buildProjectSavePayload,
+  openDesktopProjectPayload,
+  readGzipStreamBounded,
+  saveDesktopProjectFile,
+} from '../../utils/projectFileIo';
 
 interface ProjectLibraryModalProps {
   open: boolean;
   onClose: () => void;
   onNotify: (kind: 'ok' | 'err', text: string) => void;
-}
-
-async function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const commaIdx = result.indexOf(',');
-      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
-    };
-    reader.onerror = () => reject(reader.error ?? new Error('Failed to encode project snapshot.'));
-    reader.readAsDataURL(blob);
-  });
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const binary = window.atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
 }
 
 export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
@@ -100,47 +84,6 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
 
   if (!open) return null;
 
-  const buildSavePayload = () => {
-    const st = useWorkbenchStore.getState();
-    return {
-      name: nameInput.trim() || 'ProcSense Project',
-      description: descInput.trim() || undefined,
-      dataset_id: st.dataset?.dataset_id ?? null,
-      pca_model_id: st.pcaResult?.model_id ?? null,
-      pls_model_id: st.plsResult?.model_id ?? null,
-      pid: {
-        nodes: st.nodes,
-        edges: st.edges,
-        tagRegistry: st.tagRegistry,
-        faultNodeMap: st.faultNodeMap,
-        sheets: st.sheets,
-        activeSheetId: st.activeSheetId,
-        theme: st.canvasTheme === 'dark' ? 'dark' : 'light',
-      },
-      analytics: {
-        pcaResult: st.pcaResult,
-        plsResult: st.plsResult,
-        supervisedResult: st.supervisedResult,
-        noiseStressResult: st.noiseResult,
-        spcResult: st.spcResult,
-        capabilityResult: st.capabilityResult,
-        regressionResult: st.regressionResult,
-      },
-      doe:
-        st.doeRuns.length > 0 || st.rsmResult || st.multiRsmResult
-          ? {
-              designType: st.doeDesignType,
-              factors: st.doeFactors,
-              runs: st.doeRuns,
-              responseName: st.doeResponseName,
-              multiResponses: st.doeMultiResponses,
-              rsmResult: st.rsmResult,
-              multiRsmResult: st.multiRsmResult,
-            }
-          : null,
-    };
-  };
-
   const triggerDownload = (blob: Blob, filename: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -154,9 +97,15 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
     setBusyAction(alsoDownload ? 'save-dl' : 'save');
     setLocalError(null);
     try {
+      await useWorkbenchStore.getState().hydrateUnderlays();
       const cleanName = nameInput.trim() || 'ProcSense Project';
       setProjectName(cleanName);
-      const saveRes = await api.saveProject(buildSavePayload());
+      const saveRes = await api.saveProject(
+        buildProjectSavePayload(useWorkbenchStore.getState(), {
+          name: cleanName,
+          description: descInput,
+        })
+      );
       markClean();
       if (alsoDownload) {
         const blob = await api.exportProjectBlob(saveRes.project.id, false);
@@ -232,35 +181,6 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
     }
   };
 
-  const readGzipStreamBounded = async (stream: ReadableStream<Uint8Array<ArrayBuffer>>): Promise<string> => {
-    if (typeof DecompressionStream === 'undefined') {
-      throw new Error('This runtime does not support gzip decompression. Please unzip the file first.');
-    }
-    const MAX_DECOMPRESSED_BYTES = 100 * 1024 * 1024;
-    const reader = (stream.pipeThrough(new DecompressionStream('gzip')) as ReadableStream<Uint8Array>).getReader();
-    const decoder = new TextDecoder('utf-8');
-    const chunks: string[] = [];
-    let totalBytes = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          totalBytes += value.byteLength;
-          if (totalBytes > MAX_DECOMPRESSED_BYTES) {
-            await reader.cancel();
-            throw new Error('Decompressed project file exceeds the 100 MB safety limit.');
-          }
-          chunks.push(decoder.decode(value, { stream: true }));
-        }
-      }
-      chunks.push(decoder.decode());
-      return chunks.join('');
-    } finally {
-      reader.releaseLock();
-    }
-  };
-
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -304,16 +224,15 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
     setLocalError(null);
     try {
       const cleanName = nameInput.trim() || 'ProcSense Project';
-      setProjectName(cleanName);
-      const saveRes = await api.saveProject(buildSavePayload());
-      const blob = await api.exportProjectBlob(saveRes.project.id, false);
-      const contentBase64 = await blobToBase64(blob);
-      const safeName = cleanName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'procsense_project';
-      const dialogRes = await bridge.saveProjectDialog(`${safeName}.procsense.json`, contentBase64);
+      const res = await saveDesktopProjectFile({
+        saveAs: true,
+        name: cleanName,
+        description: descInput,
+      });
       await fetchProjects();
       setDescInput('');
-      if (dialogRes?.filePath) {
-        onNotify('ok', `Saved "${cleanName}" to ${dialogRes.filePath}.`);
+      if (res.saved && res.filePath) {
+        onNotify('ok', `Saved "${res.projectName}" to ${res.filePath}.`);
       }
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Failed to save project via native dialog.');
@@ -330,26 +249,11 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
     try {
       const dialogRes = await bridge.openProjectDialog();
       if (!dialogRes) return;
-      const bytes = base64ToBytes(dialogRes.contentBase64);
-      let text: string;
-      if (dialogRes.isGzip) {
-        const blob = new Blob([bytes.buffer as ArrayBuffer]);
-        text = await readGzipStreamBounded(blob.stream());
-      } else {
-        text = new TextDecoder('utf-8').decode(bytes);
-      }
-      const parsed: unknown = JSON.parse(text);
-      const res = await api.importProject(parsed);
-      hydrateFromProjectImport({
-        projectName: res.project.name,
-        snapshot: res.snapshot,
-        datasetInfo: res.dataset_info,
-        rows: res.rows,
-      });
+      const opened = await openDesktopProjectPayload(dialogRes);
       await fetchProjects();
       onNotify(
         'ok',
-        `Opened "${res.project.name}" from ${dialogRes.filePath}${res.dataset_info ? ` (${res.dataset_info.rows.toLocaleString()} rows)` : ''}.`
+        `Opened "${opened.projectName}" from ${opened.filePath}${opened.rowCount > 0 ? ` (${opened.rowCount.toLocaleString()} rows)` : ''}.`
       );
       onClose();
     } catch (err) {

@@ -29,7 +29,12 @@ import {
   type SavedPcaModel,
   type SavedPlsModel,
 } from './modelRegistry.ts';
-import { ModbusTcpTelemetryAdapter, type ModbusTcpConfig } from './otConnectors.ts';
+import {
+  ModbusTcpTelemetryAdapter,
+  OpcUaRestTelemetryAdapter,
+  type ModbusTcpConfig,
+  type OpcUaRestConfig,
+} from './otConnectors.ts';
 import type { CellValue, TabularDataset, TagAlarmLimit } from './types.ts';
 
 export type LiveStreamKind =
@@ -37,7 +42,8 @@ export type LiveStreamKind =
   | 'simulator_column'
   | 'simulator_flowsheet'
   | 'http_push'
-  | 'modbus_tcp';
+  | 'modbus_tcp'
+  | 'opcua_rest';
 
 export interface LiveTelemetrySample {
   timestamp: string;
@@ -123,6 +129,7 @@ export interface CreateLiveStreamParams {
   plsModelId?: string | null;
   customTags?: CustomFlowsheetTagSpec[];
   modbusConfig?: ModbusTcpConfig;
+  opcuaConfig?: OpcUaRestConfig;
 }
 
 export interface LiveStreamSummary {
@@ -382,6 +389,17 @@ export class LiveMonitorHub {
         pollIntervalMs: params.modbusConfig.pollIntervalMs ?? intervalMs,
       });
       defaultName = `Modbus TCP (${params.modbusConfig.host}:${params.modbusConfig.port ?? 502})`;
+    } else if (params.kind === 'opcua_rest') {
+      if (!params.opcuaConfig) {
+        throw new ValidationError(
+          'opcua_rest requires a valid opcua_config (endpointUrl, nodes).'
+        );
+      }
+      adapter = new OpcUaRestTelemetryAdapter({
+        ...params.opcuaConfig,
+        pollIntervalMs: params.opcuaConfig.pollIntervalMs ?? intervalMs,
+      });
+      defaultName = `OPC-UA Poller (${new URL(params.opcuaConfig.endpointUrl).host})`;
     } else {
       adapter = new HttpPushTelemetryAdapter();
       defaultName = 'External Plant HTTP/JSON Push';

@@ -17,6 +17,7 @@ import {
   FolderOpen,
   Home,
   Image,
+  Keyboard,
   Loader2,
   Maximize2,
   Moon,
@@ -38,6 +39,7 @@ import type {
   StatsSubTab,
 } from '../../types';
 import { validateFlowsheetPayload } from '../../utils/flowsheetValidation';
+import { UNIT_SYSTEM_LIST } from '../../utils/unitConversion';
 import { BrandMark } from '../common/BrandLogo';
 import { InlineFontControls, InlineStyleControls } from './FontAppearanceGroup';
 
@@ -46,6 +48,7 @@ export interface WorkbenchRibbonProps {
   onOpenProjects: () => void;
   onOpenAuditReport: () => void;
   onOpenQuickStart: () => void;
+  onOpenShortcuts: () => void;
   onNotify: (kind: 'ok' | 'err', text: string) => void;
 }
 
@@ -80,6 +83,7 @@ const FDD_METHODS: Array<{ id: FddSubTab; label: string }> = [
   { id: 'pls', label: 'Soft Sensor (PLS)' },
   { id: 'batch', label: 'Batch MPCA' },
   { id: 'control', label: 'Control Lab' },
+  { id: 'alarms', label: 'Alarms (ISA-18.2)' },
   { id: 'supervised', label: 'Fault Classifier' },
   { id: 'noise', label: 'Noise Test' },
 ];
@@ -166,6 +170,7 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
   onOpenProjects,
   onOpenAuditReport,
   onOpenQuickStart,
+  onOpenShortcuts,
   onNotify,
 }) => {
   const activeModule = useWorkbenchStore((s) => s.activeModule);
@@ -205,6 +210,8 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
 
   const appearance = useWorkbenchStore((s) => s.appearance);
   const setAppearance = useWorkbenchStore((s) => s.setAppearance);
+  const unitSystem = useWorkbenchStore((s) => s.unitSystem);
+  const setUnitSystem = useWorkbenchStore((s) => s.setUnitSystem);
   const dispatchPidCommand = useWorkbenchStore((s) => s.dispatchPidCommand);
 
   const [sampleBusy, setSampleBusy] = useState(false);
@@ -340,18 +347,18 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
       />
 
       {/* BAND 1: Unified Clean App Header (46px) — Brand, QAT, Single 5-Workspace Switcher, Status */}
-      <div className="flex h-[46px] items-center justify-between gap-3 border-b border-slate-200/80 bg-white px-4">
+      <div className="flex h-[46px] items-center justify-between gap-2 border-b border-slate-200/80 bg-white px-3">
         {/* Left: Brand (Home button) + Active Project + Quiet Quick Access Toolbar */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={onGoHome}
             title="Home / Start Page — New Blank, Templates & Recent Projects"
             aria-label="Go to Home Start Page"
-            className="group flex items-center gap-2 rounded-lg px-1.5 py-1 transition-colors hover:bg-slate-100"
+            className="group flex items-center gap-1.5 rounded-lg px-1.5 py-1 transition-colors hover:bg-slate-100"
           >
             <BrandMark size="sm" />
-            <span className="font-display text-[14px] font-bold tracking-tight text-slate-900">
+            <span className="font-display text-[13.5px] font-bold tracking-tight text-slate-900">
               ProcSense
             </span>
           </button>
@@ -364,7 +371,7 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
               onClick={onGoHome}
               title="Home / Start Page"
               aria-label="Home"
-              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
+              className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
             >
               <Home className="h-3.5 w-3.5" />
               <span className="hidden 2xl:inline">Home</span>
@@ -374,10 +381,10 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
               onClick={onOpenProjects}
               title={`Project: ${projectName || 'Untitled Project'} — Open or Save (Ctrl+O / Ctrl+S)`}
               aria-label="Projects"
-              className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
+              className="inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-[11.5px] font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
             >
               <FolderOpen className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden xl:inline max-w-[140px] truncate">
+              <span className="hidden xl:inline max-w-[104px] 2xl:max-w-[145px] truncate">
                 {projectName || 'Untitled'}
               </span>
               {isDirty && (
@@ -412,10 +419,10 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
               onClick={onOpenAuditReport}
               title="Generate Client PDF / HTML Audit Report"
               aria-label="Audit Report"
-              className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
+              className="inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-[11.5px] font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
             >
               <FileText className="h-3.5 w-3.5" />
-              <span className="hidden xl:inline">Report</span>
+              <span className="hidden 2xl:inline">Report</span>
             </button>
           </div>
         </div>
@@ -434,7 +441,7 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
                 onClick={() => setActiveModule(id)}
                 title={tip}
                 aria-current={active ? 'page' : undefined}
-                className={`inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-[12px] transition-all whitespace-nowrap shrink-0 ${
+                className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[11.5px] transition-all whitespace-nowrap shrink-0 ${
                   active
                     ? 'bg-white font-semibold text-slate-900 shadow-xs'
                     : 'font-medium text-slate-600 hover:text-slate-900'
@@ -471,20 +478,51 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
             </div>
           )}
 
+          {/* Global Engineering Unit-Set Switcher (Metric / SI / Field) */}
+          <div
+            role="group"
+            aria-label="Global engineering unit set"
+            title="Global engineering unit set across P&ID readouts, H&MB stream table, and PDF deliverables"
+            className="inline-flex h-7 items-center rounded-md bg-slate-100/90 p-0.5 border border-slate-200/70"
+          >
+            {UNIT_SYSTEM_LIST.map((u) => {
+              const active = unitSystem === u.id;
+              return (
+                <button
+                  key={u.id}
+                  type="button"
+                  onClick={() => {
+                    setUnitSystem(u.id);
+                    onNotify('ok', `Unit set switched to ${u.label} (${u.summary}).`);
+                  }}
+                  aria-pressed={active}
+                  title={`${u.label}: ${u.summary}`}
+                  className={`h-6 rounded px-1.5 font-mono text-[10.5px] transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-white font-semibold text-piw-accent shadow-xs'
+                      : 'font-medium text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {u.shortLabel}
+                </button>
+              );
+            })}
+          </div>
+
           {!splitDisabled && (
             <button
               type="button"
               onClick={() => setSplitView(!splitView)}
               aria-pressed={splitView}
               title="Show P&ID Flowsheet side-by-side"
-              className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[11.5px] font-medium transition-colors whitespace-nowrap ${
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-colors whitespace-nowrap ${
                 splitView
                   ? 'bg-blue-50 text-piw-accent ring-1 ring-blue-200'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
               <Columns2 className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">Split P&amp;ID</span>
+              <span className="hidden xl:inline">Split</span>
             </button>
           )}
 
@@ -492,10 +530,21 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
             type="button"
             onClick={onOpenQuickStart}
             title="Interactive 60-second walkthrough & sample scenarios"
-            className="inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-[11.5px] font-medium text-piw-accent transition-colors hover:bg-blue-50 whitespace-nowrap"
+            className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-piw-accent transition-colors hover:bg-blue-50 whitespace-nowrap"
           >
             <Compass className="h-3.5 w-3.5" />
             <span>Guide</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenShortcuts}
+            title="Keyboard Shortcuts Reference (F1)"
+            aria-label="Keyboard Shortcuts"
+            className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 whitespace-nowrap"
+          >
+            <Keyboard className="h-3.5 w-3.5" />
+            <span className="hidden 2xl:inline">Shortcuts</span>
           </button>
 
           <button

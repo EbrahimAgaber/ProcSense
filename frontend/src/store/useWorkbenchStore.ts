@@ -60,6 +60,25 @@ import type {
 import { DEFAULT_APPEARANCE } from '../utils/appearance';
 import { clearChartSnapshots } from '../utils/chartSnapshotCache';
 import { createDefaultTitleBlock } from '../utils/flowsheetValidation';
+import {
+  alignNodesByMode,
+  cloneSelectionForPaste,
+  DEFAULT_PID_LAYERS,
+  distributeNodesByAxis,
+  type AlignMode,
+  type DistributeAxis,
+  type PIDLayerId,
+  type PIDLayerState,
+} from '../utils/pidCadTools';
+import { convertMeasurementToSystem, type UnitSystem } from '../utils/unitConversion';
+import {
+  BUILTIN_TITLE_BLOCK_PRESETS,
+  buildTitleBlockFromPreset,
+  DEFAULT_COMPANY_BRANDING,
+  validateSafeLogoDataUrl,
+  type CompanyBrandingConfig,
+  type TitleBlockPreset,
+} from '../utils/titleBlockPresets';
 
 export interface LiveNodeOverlay {
   value?: number;
@@ -124,6 +143,16 @@ interface WorkbenchState {
   selectedNodeId: string | null;
   replayBarOpen: boolean;
   appearance: AppearanceSettings;
+  unitSystem: UnitSystem;
+  syncedCursorEnabled: boolean;
+  companyBranding: CompanyBrandingConfig;
+  savedTitleBlockPresets: TitleBlockPreset[];
+  pidLayers: PIDLayerState;
+  pidClipboard: {
+    nodes: PIDNode[];
+    edges: PIDEdge[];
+    tagSpecs: Record<string, TagSpec>;
+  } | null;
   pidCanvasCommand: PidCanvasCommand | null;
 
   // Persisted P&ID / PFD Multi-Sheet & Tag Registry
@@ -162,6 +191,15 @@ interface WorkbenchState {
   spcResult: SPCResult | null;
   capabilityResult: CapabilityResult | null;
   regressionResult: RegressionResult | null;
+  hypothesisResult: import('../types').HypothesisResult | null;
+  gageRRResult: import('../types').GageRRResult | null;
+  reliabilityResult: import('../types').ReliabilityResult | null;
+  logisticResult: import('../types').LogisticRegressionResult | null;
+  batchMpcaResult: import('../types').BatchMpcaResult | null;
+  fopdtResult: import('../types').FopdtIdResult | null;
+  pidResult: import('../types').PidSimulateResult | null;
+  clpmResult: import('../types').ClpmResult | null;
+  monteCarloResult: import('../types').MonteCarloRsmResult | null;
   focusedSpcColumn: string | null;
 
   // Runtime Phase 4 DOE & RSM State
@@ -175,6 +213,7 @@ interface WorkbenchState {
   rsmResult: RSMResult | null;
   multiRsmResult: import('../types').MultiResponseRSMResult | null;
   projectName: string;
+  activeFilePath: string | null;
 
   // Actions
   setMonitorMode: (mode: 'replay' | 'live') => void;
@@ -196,6 +235,20 @@ interface WorkbenchState {
   setReplayBarOpen: (open: boolean) => void;
   setAppearance: (patch: Partial<AppearanceSettings>) => void;
   resetAppearance: () => void;
+  setUnitSystem: (sys: UnitSystem) => void;
+  setSyncedCursorEnabled: (enabled: boolean) => void;
+  updateCompanyBranding: (patch: Partial<CompanyBrandingConfig>) => { ok: boolean; error?: string };
+  applyTitleBlockPreset: (presetId: string, scope: 'active' | 'all') => void;
+  saveCustomTitleBlockPreset: (preset: Omit<TitleBlockPreset, 'id' | 'isBuiltIn'>) => TitleBlockPreset;
+  deleteCustomTitleBlockPreset: (presetId: string) => void;
+  copySelectedNodes: () => number;
+  pasteClipboardNodes: () => number;
+  duplicateSelectedNodes: () => number;
+  alignSelectedNodes: (mode: AlignMode) => void;
+  distributeSelectedNodes: (axis: DistributeAxis) => void;
+  toggleLayerVisibility: (layer: PIDLayerId) => void;
+  toggleLayerLock: (layer: PIDLayerId) => void;
+  resetLayers: () => void;
   updateNodeVisualStyle: (nodeId: string, patch: Partial<PIDNodeVisualStyle>) => void;
   clearNodeVisualStyle: (nodeId: string) => void;
   applyStyleToAllNodes: (style: PIDNodeVisualStyle) => void;
@@ -272,6 +325,15 @@ interface WorkbenchState {
   setSpcResult: (res: SPCResult | null) => void;
   setCapabilityResult: (res: CapabilityResult | null) => void;
   setRegressionResult: (res: RegressionResult | null) => void;
+  setHypothesisResult: (res: import('../types').HypothesisResult | null) => void;
+  setGageRRResult: (res: import('../types').GageRRResult | null) => void;
+  setReliabilityResult: (res: import('../types').ReliabilityResult | null) => void;
+  setLogisticResult: (res: import('../types').LogisticRegressionResult | null) => void;
+  setBatchMpcaResult: (res: import('../types').BatchMpcaResult | null) => void;
+  setFopdtResult: (res: import('../types').FopdtIdResult | null) => void;
+  setPidResult: (res: import('../types').PidSimulateResult | null) => void;
+  setClpmResult: (res: import('../types').ClpmResult | null) => void;
+  setMonteCarloResult: (res: import('../types').MonteCarloRsmResult | null) => void;
   setFocusedSpcColumn: (col: string | null) => void;
 
   setDoeActiveTab: (tab: 'design' | 'anova' | 'surface') => void;
@@ -284,6 +346,7 @@ interface WorkbenchState {
   setRsmResult: (res: RSMResult | null) => void;
   setMultiRsmResult: (res: import('../types').MultiResponseRSMResult | null) => void;
   setProjectName: (name: string) => void;
+  setActiveFilePath: (filePath: string | null) => void;
   isDirty: boolean;
   markClean: () => void;
   recordHistorySnapshot: () => void;
@@ -293,6 +356,7 @@ interface WorkbenchState {
     snapshot: import('../types').ProjectImportResponse['snapshot'];
     datasetInfo: DatasetInfo | null;
     rows: Record<string, unknown>[];
+    filePath?: string | null;
   }) => void;
 }
 
@@ -423,6 +487,17 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       selectedNodeId: null,
       replayBarOpen: true,
       appearance: { ...DEFAULT_APPEARANCE },
+      unitSystem: 'metric',
+      syncedCursorEnabled: true,
+      companyBranding: { ...DEFAULT_COMPANY_BRANDING },
+      savedTitleBlockPresets: [],
+      pidLayers: {
+        equipment: { ...DEFAULT_PID_LAYERS.equipment },
+        piping: { ...DEFAULT_PID_LAYERS.piping },
+        instrumentation: { ...DEFAULT_PID_LAYERS.instrumentation },
+        underlay: { ...DEFAULT_PID_LAYERS.underlay },
+      },
+      pidClipboard: null,
       pidCanvasCommand: null,
       isDirty: false,
 
@@ -458,6 +533,15 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       spcResult: null,
       capabilityResult: null,
       regressionResult: null,
+      hypothesisResult: null,
+      gageRRResult: null,
+      reliabilityResult: null,
+      logisticResult: null,
+      batchMpcaResult: null,
+      fopdtResult: null,
+      pidResult: null,
+      clpmResult: null,
+      monteCarloResult: null,
       focusedSpcColumn: null,
 
       doeActiveTab: 'design',
@@ -474,6 +558,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       rsmResult: null,
       multiRsmResult: null,
       projectName: 'CSTR Unit-100 Audit',
+      activeFilePath: null,
 
       setMonitorMode: (monitorMode) =>
         set((state) => ({
@@ -483,23 +568,30 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       setLiveDrawerOpen: (liveDrawerOpen) => set({ liveDrawerOpen }),
       setLiveStream: (liveStream) => set({ liveStream }),
       setLiveConnected: (liveConnected) => set({ liveConnected }),
-      setLiveBuffer: (rows) => set({ liveBuffer: rows.slice(-300) }),
+      setLiveBuffer: (rows) =>
+        set((state) => {
+          const cap = Math.max(60, Math.min(2000, state.liveStream?.maxBuffer ?? 2000));
+          return { liveBuffer: rows.slice(-cap) };
+        }),
       pushLiveTick: (tick) =>
-        set((state) => ({
-          liveLatestTick: tick,
-          liveAlarms: tick.activeAlarms,
-          liveBuffer: [...state.liveBuffer.slice(-299), tick.tags],
-          liveStream: state.liveStream
-            ? {
-                ...state.liveStream,
-                sampleCount: state.liveStream.sampleCount + 1,
-                activeFault: tick.fault,
-                lastTickAt: tick.timestamp,
-                activeAlarmsCount: tick.alarmSummary.active,
-                unackedAlarmsCount: tick.alarmSummary.unacked,
-              }
-            : null,
-        })),
+        set((state) => {
+          const cap = Math.max(60, Math.min(2000, state.liveStream?.maxBuffer ?? 2000));
+          return {
+            liveLatestTick: tick,
+            liveAlarms: tick.activeAlarms,
+            liveBuffer: [...state.liveBuffer.slice(-(cap - 1)), tick.tags],
+            liveStream: state.liveStream
+              ? {
+                  ...state.liveStream,
+                  sampleCount: state.liveStream.sampleCount + 1,
+                  activeFault: tick.fault,
+                  lastTickAt: tick.timestamp,
+                  activeAlarmsCount: tick.alarmSummary.active,
+                  unackedAlarmsCount: tick.alarmSummary.unacked,
+                }
+              : null,
+          };
+        }),
       setLiveAlarms: (liveAlarms) => set({ liveAlarms }),
       clearLiveState: () =>
         set({
@@ -1025,6 +1117,210 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           };
         }),
 
+      setUnitSystem: (unitSystem) => set({ unitSystem }),
+
+      setSyncedCursorEnabled: (syncedCursorEnabled) => set({ syncedCursorEnabled }),
+
+      updateCompanyBranding: (patch) => {
+        if ('logoDataUrl' in patch && patch.logoDataUrl !== undefined) {
+          const check = validateSafeLogoDataUrl(patch.logoDataUrl);
+          if (!check.ok) {
+            return { ok: false, error: check.error };
+          }
+          patch = { ...patch, logoDataUrl: check.sanitized };
+        }
+        set((state) => ({
+          companyBranding: {
+            ...state.companyBranding,
+            ...patch,
+          },
+        }));
+        return { ok: true };
+      },
+
+      applyTitleBlockPreset: (presetId, scope) =>
+        set((state) => {
+          const allPresets = [...BUILTIN_TITLE_BLOCK_PRESETS, ...state.savedTitleBlockPresets];
+          const preset = allPresets.find((p) => p.id === presetId);
+          if (!preset) return state;
+          const nextBranding: CompanyBrandingConfig = {
+            ...state.companyBranding,
+            accentColor: preset.accentColor,
+            activePresetId: preset.id,
+          };
+          const nextSheets = state.sheets.map((sh, idx) => {
+            if (scope === 'active' && sh.id !== state.activeSheetId) return sh;
+            const tbPatch = buildTitleBlockFromPreset(preset, nextBranding, idx, sh.titleBlock);
+            return {
+              ...sh,
+              titleBlock: {
+                ...sh.titleBlock,
+                ...tbPatch,
+              },
+            };
+          });
+          return {
+            ...withHistory(state),
+            companyBranding: nextBranding,
+            sheets: nextSheets,
+          };
+        }),
+
+      saveCustomTitleBlockPreset: (input) => {
+        const created: TitleBlockPreset = {
+          ...input,
+          id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          isBuiltIn: false,
+        };
+        set((state) => ({
+          savedTitleBlockPresets: [...state.savedTitleBlockPresets, created],
+          companyBranding: {
+            ...state.companyBranding,
+            activePresetId: created.id,
+            accentColor: created.accentColor,
+          },
+        }));
+        return created;
+      },
+
+      deleteCustomTitleBlockPreset: (presetId) =>
+        set((state) => ({
+          savedTitleBlockPresets: state.savedTitleBlockPresets.filter((p) => p.id !== presetId),
+        })),
+
+      copySelectedNodes: () => {
+        const state = get();
+        const selectedNodes = state.nodes.filter(
+          (n) => Boolean(n.selected) || (state.selectedNodeId !== null && n.id === state.selectedNodeId)
+        );
+        if (selectedNodes.length === 0) return 0;
+        const selectedIds = new Set(selectedNodes.map((n) => n.id));
+        const internalEdges = state.edges.filter(
+          (e) => selectedIds.has(e.source) && selectedIds.has(e.target)
+        );
+        const tagSpecs: Record<string, TagSpec> = {};
+        for (const spec of Object.values(state.tagRegistry)) {
+          if (selectedIds.has(spec.nodeId)) {
+            tagSpecs[spec.tagId] = { ...spec };
+          }
+        }
+        set({
+          pidClipboard: {
+            nodes: selectedNodes.map((n) => ({ ...n, position: { ...n.position }, data: { ...n.data } })),
+            edges: internalEdges.map((e) => ({ ...e, data: e.data ? { ...e.data } : undefined })),
+            tagSpecs,
+          },
+        });
+        return selectedNodes.length;
+      },
+
+      pasteClipboardNodes: () => {
+        const state = get();
+        const clip = state.pidClipboard;
+        if (!clip || clip.nodes.length === 0) return 0;
+        const existingNodeIds = new Set<string>(state.nodes.map((n) => n.id));
+        for (const sh of state.sheets) {
+          for (const n of sh.nodes) existingNodeIds.add(n.id);
+        }
+        const {
+          newNodes: clonedNodes,
+          newEdges: clonedEdges,
+          newTagSpecs,
+        } = cloneSelectionForPaste({
+          sourceNodes: clip.nodes,
+          sourceEdges: clip.edges,
+          sourceTagSpecs: clip.tagSpecs,
+          existingNodeIds,
+          existingTagIds: new Set(Object.keys(state.tagRegistry)),
+          offsetX: 48,
+          offsetY: 48,
+        });
+        const nextNodes = [
+          ...state.nodes.map((n) => (n.selected ? { ...n, selected: false } : n)),
+          ...clonedNodes,
+        ];
+        const nextEdges = [...state.edges, ...clonedEdges];
+        const nextRegistry = { ...state.tagRegistry, ...newTagSpecs };
+        const nextSelectedId = clonedNodes[0]?.id ?? null;
+        set({
+          ...withHistory(state),
+          nodes: nextNodes,
+          edges: nextEdges,
+          sheets: syncActiveSheet(state.sheets, state.activeSheetId, nextNodes, nextEdges),
+          tagRegistry: nextRegistry,
+          selectedNodeId: nextSelectedId,
+          // Shift clipboard reference to newly pasted nodes so repeated Ctrl+V cascades neatly
+          pidClipboard: {
+            nodes: clonedNodes,
+            edges: clonedEdges,
+            tagSpecs: { ...newTagSpecs },
+          },
+        });
+        return clonedNodes.length;
+      },
+
+      duplicateSelectedNodes: () => {
+        const copied = get().copySelectedNodes();
+        if (copied === 0) return 0;
+        return get().pasteClipboardNodes();
+      },
+
+      alignSelectedNodes: (mode) =>
+        set((state) => {
+          const selectedIds = state.nodes.filter((n) => Boolean(n.selected)).map((n) => n.id);
+          if (selectedIds.length < 2) return state;
+          const nextNodes = alignNodesByMode(state.nodes, selectedIds, mode);
+          return {
+            ...withHistory(state),
+            nodes: nextNodes,
+            sheets: syncActiveSheet(state.sheets, state.activeSheetId, nextNodes, state.edges),
+          };
+        }),
+
+      distributeSelectedNodes: (axis) =>
+        set((state) => {
+          const selectedIds = state.nodes.filter((n) => Boolean(n.selected)).map((n) => n.id);
+          if (selectedIds.length < 3) return state;
+          const nextNodes = distributeNodesByAxis(state.nodes, selectedIds, axis);
+          return {
+            ...withHistory(state),
+            nodes: nextNodes,
+            sheets: syncActiveSheet(state.sheets, state.activeSheetId, nextNodes, state.edges),
+          };
+        }),
+
+      toggleLayerVisibility: (layer) =>
+        set((state) => ({
+          pidLayers: {
+            ...state.pidLayers,
+            [layer]: {
+              ...state.pidLayers[layer],
+              visible: !state.pidLayers[layer].visible,
+            },
+          },
+        })),
+
+      toggleLayerLock: (layer) =>
+        set((state) => ({
+          pidLayers: {
+            ...state.pidLayers,
+            [layer]: {
+              ...state.pidLayers[layer],
+              locked: !state.pidLayers[layer].locked,
+            },
+          },
+        })),
+
+      resetLayers: () =>
+        set({
+          pidLayers: {
+            equipment: { ...DEFAULT_PID_LAYERS.equipment },
+            piping: { ...DEFAULT_PID_LAYERS.piping },
+            instrumentation: { ...DEFAULT_PID_LAYERS.instrumentation },
+            underlay: { ...DEFAULT_PID_LAYERS.underlay },
+          },
+        }),
+
       deleteSelectedNode: () =>
         set((state) => {
           if (!state.selectedNodeId) return state;
@@ -1181,6 +1477,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         };
         set({
           projectName,
+          activeFilePath: null,
           activeModule: initialModule,
           splitView: false,
           sheets: [blankSheet],
@@ -1212,6 +1509,15 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           spcResult: null,
           capabilityResult: null,
           regressionResult: null,
+          hypothesisResult: null,
+          gageRRResult: null,
+          reliabilityResult: null,
+          logisticResult: null,
+          batchMpcaResult: null,
+          fopdtResult: null,
+          pidResult: null,
+          clpmResult: null,
+          monteCarloResult: null,
           focusedSpcColumn: null,
           doeActiveTab: 'design',
           doeRuns: [],
@@ -1330,6 +1636,13 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           spcResult: null,
           capabilityResult: null,
           regressionResult: null,
+          hypothesisResult: null,
+          gageRRResult: null,
+          reliabilityResult: null,
+          logisticResult: null,
+          batchMpcaResult: null,
+          fopdtResult: null,
+          clpmResult: null,
           focusedSpcColumn: null,
           brushedRowIndices: [],
         });
@@ -1353,6 +1666,24 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         set((s) => ({ capabilityResult, isDirty: s.isDirty || capabilityResult !== null })),
       setRegressionResult: (regressionResult) =>
         set((s) => ({ regressionResult, isDirty: s.isDirty || regressionResult !== null })),
+      setHypothesisResult: (hypothesisResult) =>
+        set((s) => ({ hypothesisResult, isDirty: s.isDirty || hypothesisResult !== null })),
+      setGageRRResult: (gageRRResult) =>
+        set((s) => ({ gageRRResult, isDirty: s.isDirty || gageRRResult !== null })),
+      setReliabilityResult: (reliabilityResult) =>
+        set((s) => ({ reliabilityResult, isDirty: s.isDirty || reliabilityResult !== null })),
+      setLogisticResult: (logisticResult) =>
+        set((s) => ({ logisticResult, isDirty: s.isDirty || logisticResult !== null })),
+      setBatchMpcaResult: (batchMpcaResult) =>
+        set((s) => ({ batchMpcaResult, isDirty: s.isDirty || batchMpcaResult !== null })),
+      setFopdtResult: (fopdtResult) =>
+        set((s) => ({ fopdtResult, isDirty: s.isDirty || fopdtResult !== null })),
+      setPidResult: (pidResult) =>
+        set((s) => ({ pidResult, isDirty: s.isDirty || pidResult !== null })),
+      setClpmResult: (clpmResult) =>
+        set((s) => ({ clpmResult, isDirty: s.isDirty || clpmResult !== null })),
+      setMonteCarloResult: (monteCarloResult) =>
+        set((s) => ({ monteCarloResult, isDirty: s.isDirty || monteCarloResult !== null })),
       setFocusedSpcColumn: (focusedSpcColumn) => set({ focusedSpcColumn }),
 
       setDoeActiveTab: (doeActiveTab) => set({ doeActiveTab }),
@@ -1366,6 +1697,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       setMultiRsmResult: (multiRsmResult) =>
         set((s) => ({ multiRsmResult, isDirty: s.isDirty || multiRsmResult !== null })),
       setProjectName: (projectName) => set({ projectName }),
+      setActiveFilePath: (activeFilePath) => set({ activeFilePath }),
       markClean: () => set({ isDirty: false }),
       recordHistorySnapshot: () => set((state) => withHistory(state)),
       hydrateUnderlays: async () => {
@@ -1386,29 +1718,38 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         }));
       },
 
-      hydrateFromProjectImport: ({ projectName, snapshot, datasetInfo, rows }) =>
+      hydrateFromProjectImport: ({ projectName, snapshot, datasetInfo, rows, filePath }) => {
+        const importedSheets =
+          snapshot.pid.sheets && snapshot.pid.sheets.length > 0
+            ? snapshot.pid.sheets
+            : [
+                {
+                  id: 'sheet-imported-1',
+                  name: projectName || 'Sheet 1 — P&ID',
+                  discipline: 'pid' as const,
+                  nodes: snapshot.pid.nodes.length > 0 ? snapshot.pid.nodes : get().nodes,
+                  edges: snapshot.pid.edges,
+                  titleBlock: createDefaultTitleBlock({
+                    drawingNumber: 'PID-100-001',
+                    sheetTitle: projectName || 'Process & Instrumentation Diagram',
+                  }),
+                },
+              ];
+
+        // Persist any embedded PDF/image tracing underlays into IndexedDB so reloads preserve them
+        for (const sheet of importedSheets) {
+          if (sheet.underlay?.imageDataUrl) {
+            void saveUnderlayImage(sheet.id, sheet.underlay.imageDataUrl);
+          }
+        }
+
         set((state) => {
-          const importedSheets =
-            snapshot.pid.sheets && snapshot.pid.sheets.length > 0
-              ? snapshot.pid.sheets
-              : [
-                  {
-                    id: 'sheet-imported-1',
-                    name: projectName || 'Sheet 1 — P&ID',
-                    discipline: 'pid' as const,
-                    nodes: snapshot.pid.nodes.length > 0 ? snapshot.pid.nodes : state.nodes,
-                    edges: snapshot.pid.edges,
-                    titleBlock: createDefaultTitleBlock({
-                      drawingNumber: 'PID-100-001',
-                      sheetTitle: projectName || 'Process & Instrumentation Diagram',
-                    }),
-                  },
-                ];
           const activeSheet =
             importedSheets.find((s) => s.id === snapshot.pid.activeSheetId) ?? importedSheets[0];
 
           return {
             projectName,
+            activeFilePath: filePath !== undefined ? filePath : null,
             sheets: importedSheets,
             activeSheetId: activeSheet.id,
             nodes: activeSheet.nodes,
@@ -1439,6 +1780,15 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             spcResult: snapshot.analytics.spcResult ?? null,
             capabilityResult: snapshot.analytics.capabilityResult ?? null,
             regressionResult: snapshot.analytics.regressionResult ?? null,
+            hypothesisResult: snapshot.analytics.hypothesisResult ?? null,
+            gageRRResult: snapshot.analytics.gageRRResult ?? null,
+            reliabilityResult: snapshot.analytics.reliabilityResult ?? null,
+            logisticResult: snapshot.analytics.logisticResult ?? null,
+            batchMpcaResult: snapshot.analytics.batchMpcaResult ?? null,
+            fopdtResult: snapshot.analytics.fopdtResult ?? null,
+            pidResult: snapshot.analytics.pidResult ?? null,
+            clpmResult: snapshot.analytics.clpmResult ?? null,
+            monteCarloResult: snapshot.analytics.monteCarloResult ?? null,
             doeDesignType: snapshot.doe?.designType ?? state.doeDesignType,
             doeFactors: snapshot.doe?.factors ?? state.doeFactors,
             doeRuns: snapshot.doe?.runs ?? state.doeRuns,
@@ -1451,7 +1801,8 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             isDirty: false,
             selectedNodeId: null,
           };
-        }),
+        });
+      },
     }),
     {
       name: 'piw-workbench-v3',
@@ -1467,6 +1818,10 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         faultNodeMap: state.faultNodeMap,
         canvasTheme: state.canvasTheme,
         appearance: state.appearance,
+        unitSystem: state.unitSystem,
+        syncedCursorEnabled: state.syncedCursorEnabled,
+        companyBranding: state.companyBranding,
+        savedTitleBlockPresets: state.savedTitleBlockPresets,
       }),
       merge: (persistedState, currentState) => {
         const persisted = persistedState as Partial<WorkbenchState> | undefined;
@@ -1495,6 +1850,13 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             ...DEFAULT_APPEARANCE,
             ...(persisted?.appearance ?? {}),
           },
+          companyBranding: {
+            ...DEFAULT_COMPANY_BRANDING,
+            ...(persisted?.companyBranding ?? {}),
+          },
+          savedTitleBlockPresets: Array.isArray(persisted?.savedTitleBlockPresets)
+            ? persisted.savedTitleBlockPresets
+            : [],
         };
       },
     }
@@ -1514,6 +1876,7 @@ export function computeLiveOverlays(state: Pick<
 > & {
   monitorMode?: 'replay' | 'live';
   liveLatestTick?: import('../types').LiveTickEvent | null;
+  unitSystem?: UnitSystem;
 }): Record<string, LiveNodeOverlay> {
   const overlays: Record<string, LiveNodeOverlay> = {};
   const isLive = state.monitorMode === 'live' && Boolean(state.liveLatestTick);
@@ -1598,9 +1961,14 @@ export function computeLiveOverlays(state: Pick<
       alarmOrHotNodes.add(spec.nodeId);
     }
 
+    const displayMeasurement =
+      val !== undefined
+        ? convertMeasurementToSystem(val, spec.units, state.unitSystem ?? 'metric')
+        : null;
+
     overlays[spec.nodeId] = {
-      value: val,
-      units: spec.units,
+      value: displayMeasurement?.value ?? val,
+      units: displayMeasurement ? displayMeasurement.unit : spec.units,
       alarm,
       pcaHeat: heat,
       isRootCause: isRoot,
@@ -1638,6 +2006,7 @@ let cachedOverlayKey: {
   faultNodeMap: Record<string, string[]>;
   pcaContribution: PCAContribution | null;
   supervisedResult: SupervisedFDDResult | null;
+  unitSystem: UnitSystem;
 } | null = null;
 let cachedOverlays: Record<string, LiveNodeOverlay> = {};
 
@@ -1652,7 +2021,8 @@ export function selectLiveOverlays(state: WorkbenchState): Record<string, LiveNo
     cachedOverlayKey.edges === state.edges &&
     cachedOverlayKey.faultNodeMap === state.faultNodeMap &&
     cachedOverlayKey.pcaContribution === state.pcaContribution &&
-    cachedOverlayKey.supervisedResult === state.supervisedResult
+    cachedOverlayKey.supervisedResult === state.supervisedResult &&
+    cachedOverlayKey.unitSystem === state.unitSystem
   ) {
     return cachedOverlays;
   }
@@ -1667,6 +2037,7 @@ export function selectLiveOverlays(state: WorkbenchState): Record<string, LiveNo
     faultNodeMap: state.faultNodeMap,
     pcaContribution: state.pcaContribution,
     supervisedResult: state.supervisedResult,
+    unitSystem: state.unitSystem,
   };
   cachedOverlays = computeLiveOverlays(state);
   return cachedOverlays;

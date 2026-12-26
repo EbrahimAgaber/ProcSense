@@ -4,6 +4,7 @@ import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { PIDEdge, StreamData } from '../../types';
 import { parseAspenStreamTableMatrix, parseCsvMatrix } from '../../utils/aspenStreamTableParser';
+import { convertUnitValue, UNIT_SYSTEM_MAP } from '../../utils/unitConversion';
 
 interface StreamTableDrawerProps {
   open: boolean;
@@ -29,10 +30,28 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
   const applyStreamTableEntries = useWorkbenchStore((s) => s.applyStreamTableEntries);
   const setDataset = useWorkbenchStore((s) => s.setDataset);
   const setActiveModule = useWorkbenchStore((s) => s.setActiveModule);
+  const unitSystem = useWorkbenchStore((s) => s.unitSystem);
+  const activeUnits = UNIT_SYSTEM_MAP[unitSystem];
   const [scope, setScope] = useState<'active' | 'plant'>('active');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const toDisplayVal = (val: number | null | undefined, fromUnit: string, toUnit: string): string => {
+    if (val === null || val === undefined || !Number.isFinite(val)) return '';
+    const conv = convertUnitValue(val, fromUnit, toUnit);
+    if (conv === null) return String(val);
+    return Number(conv.toFixed(Math.abs(conv) < 10 ? 3 : 2)).toString();
+  };
+
+  const fromDisplayVal = (raw: string, displayUnit: string, canonicalUnit: string): number | null => {
+    const t = raw.trim();
+    if (!t) return null;
+    const n = Number(t);
+    if (!Number.isFinite(n)) return null;
+    const conv = convertUnitValue(n, displayUnit, canonicalUnit);
+    return conv === null ? n : Number(conv.toFixed(6));
+  };
 
   const rows = useMemo(() => {
     const targetSheets = scope === 'plant' ? sheets : sheets.filter((s) => s.id === activeSheetId);
@@ -73,10 +92,10 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
       'From',
       'To',
       'Phase',
-      'Mass Flow (kg/h)',
-      'Mole Flow (kmol/h)',
-      'Temp (°C)',
-      'Press (bar)',
+      `Mass Flow (${activeUnits.defaults.mass_flow})`,
+      `Mole Flow (${activeUnits.defaults.molar_flow})`,
+      `Temp (${activeUnits.defaults.temperature})`,
+      `Press (${activeUnits.defaults.pressure})`,
       'Composition',
       'Line Number',
       'Size',
@@ -95,10 +114,10 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
           r.fromTag,
           r.toTag,
           s.phase ?? '',
-          s.massFlowKgH ?? '',
-          s.moleFlowKmolH ?? '',
-          s.temperatureC ?? '',
-          s.pressureBar ?? '',
+          toDisplayVal(s.massFlowKgH, 'kg/h', activeUnits.defaults.mass_flow),
+          toDisplayVal(s.moleFlowKmolH, 'kmol/h', activeUnits.defaults.molar_flow),
+          toDisplayVal(s.temperatureC, '°C', activeUnits.defaults.temperature),
+          toDisplayVal(s.pressureBar, 'bar', activeUnits.defaults.pressure),
           s.compositionSummary ?? '',
           s.lineNumber ?? '',
           s.nominalSize ?? '',
@@ -168,13 +187,6 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
     } finally {
       setBusy(false);
     }
-  };
-
-  const parseOptNum = (val: string): number | null => {
-    const t = val.trim();
-    if (!t) return null;
-    const n = Number(t);
-    return Number.isFinite(n) ? n : null;
   };
 
   return (
@@ -280,10 +292,10 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
                 <th className="px-2 py-1.5">From → To</th>
                 <th className="px-2 py-1.5">Description</th>
                 <th className="px-2 py-1.5">Phase</th>
-                <th className="px-2 py-1.5">Mass (kg/h)</th>
-                <th className="px-2 py-1.5">Mole (kmol/h)</th>
-                <th className="px-2 py-1.5">T (°C)</th>
-                <th className="px-2 py-1.5">P (bar)</th>
+                <th className="px-2 py-1.5">Mass ({activeUnits.defaults.mass_flow})</th>
+                <th className="px-2 py-1.5">Mole ({activeUnits.defaults.molar_flow})</th>
+                <th className="px-2 py-1.5">T ({activeUnits.defaults.temperature})</th>
+                <th className="px-2 py-1.5">P ({activeUnits.defaults.pressure})</th>
                 <th className="px-2 py-1.5">Composition</th>
                 <th className="px-2 py-1.5">Line No.</th>
                 <th className="px-2 py-1.5">Size / Spec</th>
@@ -348,11 +360,11 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
                       <input
                         type="number"
                         step="any"
-                        value={s.massFlowKgH ?? ''}
+                        value={toDisplayVal(s.massFlowKgH, 'kg/h', activeUnits.defaults.mass_flow)}
                         onChange={(e) =>
                           updateEdgeStream(
                             edge.id,
-                            { massFlowKgH: parseOptNum(e.target.value) },
+                            { massFlowKgH: fromDisplayVal(e.target.value, activeUnits.defaults.mass_flow, 'kg/h') },
                             sheetId
                           )
                         }
@@ -363,11 +375,11 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
                       <input
                         type="number"
                         step="any"
-                        value={s.moleFlowKmolH ?? ''}
+                        value={toDisplayVal(s.moleFlowKmolH, 'kmol/h', activeUnits.defaults.molar_flow)}
                         onChange={(e) =>
                           updateEdgeStream(
                             edge.id,
-                            { moleFlowKmolH: parseOptNum(e.target.value) },
+                            { moleFlowKmolH: fromDisplayVal(e.target.value, activeUnits.defaults.molar_flow, 'kmol/h') },
                             sheetId
                           )
                         }
@@ -378,11 +390,11 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
                       <input
                         type="number"
                         step="any"
-                        value={s.temperatureC ?? ''}
+                        value={toDisplayVal(s.temperatureC, '°C', activeUnits.defaults.temperature)}
                         onChange={(e) =>
                           updateEdgeStream(
                             edge.id,
-                            { temperatureC: parseOptNum(e.target.value) },
+                            { temperatureC: fromDisplayVal(e.target.value, activeUnits.defaults.temperature, '°C') },
                             sheetId
                           )
                         }
@@ -393,11 +405,11 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
                       <input
                         type="number"
                         step="any"
-                        value={s.pressureBar ?? ''}
+                        value={toDisplayVal(s.pressureBar, 'bar', activeUnits.defaults.pressure)}
                         onChange={(e) =>
                           updateEdgeStream(
                             edge.id,
-                            { pressureBar: parseOptNum(e.target.value) },
+                            { pressureBar: fromDisplayVal(e.target.value, activeUnits.defaults.pressure, 'bar') },
                             sheetId
                           )
                         }

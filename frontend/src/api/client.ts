@@ -410,6 +410,103 @@ export const api = {
     });
   },
 
+  async filterDataset(
+    payload: {
+      dataset_id: string;
+      condition_column?: string | null;
+      condition_op?: '>' | '>=' | '<' | '<=' | '==' | '!=';
+      condition_value?: string | null;
+      trim_outliers_sigma?: number | null;
+      outlier_action?: 'clip' | 'null' | 'drop_rows';
+      columns?: string[] | null;
+    },
+    signal?: AbortSignal
+  ): Promise<
+    DatasetInfo & {
+      transform_summary?: {
+        originalRows: number;
+        remainingRows: number;
+        rowsRemoved: number;
+        outliersHandled: number;
+      };
+    }
+  > {
+    return authFetch('/data/filter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async resampleDataset(
+    payload: {
+      dataset_id: string;
+      time_column: string;
+      interval: number;
+      aggregation?: 'mean' | 'median' | 'last' | 'min' | 'max';
+      fill_mode?: 'none' | 'ffill' | 'linear';
+    },
+    signal?: AbortSignal
+  ): Promise<
+    DatasetInfo & {
+      transform_summary?: {
+        originalRows: number;
+        resampledRows: number;
+        filledCells: number;
+        isIsoAxis: boolean;
+      };
+    }
+  > {
+    return authFetch('/data/resample', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  async mergeDatasetFile(
+    payload: {
+      dataset_id: string;
+      file: File;
+      mode: 'columns_by_time' | 'columns_by_row' | 'append_rows';
+      primary_time_column?: string;
+      secondary_time_column?: string;
+      tolerance?: number;
+      suffix?: string;
+    },
+    signal?: AbortSignal
+  ): Promise<
+    DatasetInfo & {
+      transform_summary?: {
+        primaryRows: number;
+        secondaryRows: number;
+        mergedRows: number;
+        matchedRows: number;
+        addedColumns: number;
+      };
+    }
+  > {
+    const form = new FormData();
+    form.append('file', payload.file);
+    form.append('dataset_id', payload.dataset_id);
+    form.append('mode', payload.mode);
+    if (payload.primary_time_column) form.append('primary_time_column', payload.primary_time_column);
+    if (payload.secondary_time_column) {
+      form.append('secondary_time_column', payload.secondary_time_column);
+    }
+    if (payload.tolerance !== undefined && Number.isFinite(payload.tolerance)) {
+      form.append('tolerance', String(payload.tolerance));
+    }
+    if (payload.suffix) form.append('suffix', payload.suffix);
+    return authFetch('/data/merge', {
+      method: 'POST',
+      body: form,
+      signal,
+    });
+  },
+
   async exportDatasetBlob(
     datasetId: string,
     format: 'csv' | 'xlsx' = 'csv',
@@ -1045,6 +1142,18 @@ export const api = {
           offset?: number;
         }>;
       };
+      opcua_config?: {
+        endpointUrl: string;
+        pollIntervalMs?: number;
+        timeoutMs?: number;
+        authHeader?: string;
+        nodes: Array<{
+          tag: string;
+          nodeId: string;
+          scale?: number;
+          offset?: number;
+        }>;
+      };
     },
     signal?: AbortSignal
   ): Promise<{ stream: import('../types').LiveStreamSummary }> {
@@ -1181,6 +1290,38 @@ export const api = {
     signal?: AbortSignal
   ): Promise<import('../types').AlarmRationalizationReport> {
     return authFetch(`/live/streams/${encodeURIComponent(streamId)}/alarm-rationalization`, {
+      signal,
+    });
+  },
+
+  async runAlarmAudit(
+    payload: {
+      dataset_id?: string;
+      stream_id?: string;
+      tag_limits?: Array<{
+        tag_id: string;
+        column: string;
+        lo?: number | null;
+        hi?: number | null;
+        lolo?: number | null;
+        hihi?: number | null;
+      }>;
+      deadband_pct?: number;
+      stale_minutes?: number;
+      sample_interval_sec?: number;
+    },
+    signal?: AbortSignal
+  ): Promise<
+    import('../types').AlarmRationalizationReport & {
+      source: 'dataset' | 'live_stream';
+      auto_limits_derived?: boolean;
+      evaluated_tags?: number;
+    }
+  > {
+    return authFetch('/analytics/alarm-audit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
       signal,
     });
   },

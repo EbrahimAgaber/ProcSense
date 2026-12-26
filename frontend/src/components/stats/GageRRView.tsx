@@ -2,13 +2,14 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Gauge, Play } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
-import type { GageRRResult } from '../../types';
 import { PlotlyChart } from '../common/PlotlyChart';
 import { TableExportButtons } from '../common/TableExportButtons';
 import { AttributeAgreementPanel, ReliabilitySurvivalPanel } from './ReliabilityAndAttributePanel';
 
 export const GageRRView: React.FC = () => {
   const dataset = useWorkbenchStore((s) => s.dataset);
+  const result = useWorkbenchStore((s) => s.gageRRResult);
+  const setResult = useWorkbenchStore((s) => s.setGageRRResult);
   const allCols = useMemo(() => dataset?.columns ?? [], [dataset]);
   const numericCols = useMemo(() => allCols.filter((c) => c.is_numeric).map((c) => c.name), [allCols]);
 
@@ -19,7 +20,6 @@ export const GageRRView: React.FC = () => {
   const [tolerance, setTolerance] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<GageRRResult | null>(null);
 
   useEffect(() => {
     const cols = dataset?.columns ?? [];
@@ -27,7 +27,6 @@ export const GageRRView: React.FC = () => {
     setPartCol(cols[0]?.name || '');
     setOpCol(cols[1]?.name || '');
     setMeasCol(nums[nums.length - 1] || '');
-    setResult(null);
     setError(null);
   }, [dataset]);
 

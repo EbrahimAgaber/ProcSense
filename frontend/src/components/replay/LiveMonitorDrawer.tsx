@@ -9,24 +9,37 @@ import {
   Copy,
   Download,
   Flame,
+  LineChart,
+  Network,
   Radio,
   Send,
   Square,
+  Trash2,
   X,
 } from 'lucide-react';
 import { api, type SavedModelMetadata } from '../../api/client';
 import { SHEET_2_ID } from '../../data/defaultPlantFlowsheet';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { LiveAlarmRecord, LiveStreamKind, LiveTickEvent } from '../../types';
+import { convertMeasurementToSystem } from '../../utils/unitConversion';
+import { PlotlyChart } from '../common/PlotlyChart';
 
 interface LiveMonitorDrawerProps {
   onNotify?: (kind: 'ok' | 'err', text: string) => void;
 }
 
+const TREND_COLORS = ['#2563EB', '#DC2626', '#059669', '#D97706'];
+
 function buildTagAlarmLimitsFromRegistry() {
   const reg = useWorkbenchStore.getState().tagRegistry;
   return Object.values(reg)
-    .filter((spec) => spec.lo !== undefined || spec.hi !== undefined || spec.lolo !== undefined || spec.hihi !== undefined)
+    .filter(
+      (spec) =>
+        spec.lo !== undefined ||
+        spec.hi !== undefined ||
+        spec.lolo !== undefined ||
+        spec.hihi !== undefined
+    )
     .map((spec) => ({
       column: spec.mappedColumn ?? spec.tagId,
       tag_id: spec.tagId,
@@ -65,7 +78,6 @@ function buildCustomTagsFromActiveSheet(): CustomTagBaseline[] {
     });
   };
 
-  // 1. Extract steady-state operating points from active sheet's H&MB streams (e.g. imported Aspen flowsheets)
   if (activeSheet) {
     for (const edge of activeSheet.edges) {
       const s = edge.data?.stream;
@@ -83,7 +95,6 @@ function buildCustomTagsFromActiveSheet(): CustomTagBaseline[] {
       if (tags.length >= 16) break;
     }
 
-    // 2. Include instrumented tags on the active sheet from tagRegistry
     for (const node of activeSheet.nodes) {
       const tid = node.data.tagId;
       const spec = st.tagRegistry[tid];
@@ -99,7 +110,6 @@ function buildCustomTagsFromActiveSheet(): CustomTagBaseline[] {
     }
   }
 
-  // Fallback if sheet has no stream/registry numeric baselines yet
   if (tags.length === 0) {
     pushTag('TT-101', 120.0, '°C');
     pushTag('PT-101', 4.5, 'bar');
@@ -109,7 +119,8 @@ function buildCustomTagsFromActiveSheet(): CustomTagBaseline[] {
 }
 
 function formatAlarmCsv(alarms: LiveAlarmRecord[]): string {
-  const header = 'id,tagId,column,severity,state,value,limit,message,triggeredAt,acknowledgedAt,shelvedUntil';
+  const header =
+    'id,tagId,column,severity,state,value,limit,message,triggeredAt,acknowledgedAt,shelvedUntil';
   const formulaPrefixes = new Set(['=', '+', '-', '@', '\t', '\r']);
   const esc = (v: unknown) => {
     let s = v === null || v === undefined ? '' : String(v);
@@ -185,18 +196,39 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
   const setActiveModule = useWorkbenchStore((s) => s.setActiveModule);
   const loadTwoSheetPlantTemplate = useWorkbenchStore((s) => s.loadTwoSheetPlantTemplate);
   const setActiveSheet = useWorkbenchStore((s) => s.setActiveSheet);
+  const tagRegistry = useWorkbenchStore((s) => s.tagRegistry);
+  const unitSystem = useWorkbenchStore((s) => s.unitSystem);
 
   const [busy, setBusy] = useState(false);
   const [savedModels, setSavedModels] = useState<SavedModelMetadata[]>([]);
   const [apiBaseUrl, setApiBaseUrl] = useState<string>('/api');
   const [copiedCurl, setCopiedCurl] = useState(false);
-  const [showModbusForm, setShowModbusForm] = useState(false);
+
+  // OT Connector Config Forms
+  const [activeOtForm, setActiveOtForm] = useState<'none' | 'modbus' | 'opcua'>('none');
+  const [pollIntervalMs, setPollIntervalMs] = useState('1000');
+  const [bufferCapacity, setBufferCapacity] = useState('1200');
+
+  // Modbus TCP config
   const [modbusHost, setModbusHost] = useState('127.0.0.1');
   const [modbusPort, setModbusPort] = useState('502');
   const [modbusUnitId, setModbusUnitId] = useState('1');
-  const [modbusRegistersText, setModbusRegistersText] = useState('TT-101:0:float32:1, PT-101:2:float32:1, FT-101:4:uint16:0.1');
+  const [modbusRegistersText, setModbusRegistersText] = useState(
+    'TT-101:0:float32:1, PT-101:2:float32:1, FT-101:4:uint16:0.1'
+  );
 
-  // Load saved PCA/PLS models when drawer opens
+  // OPC-UA REST / Gateway config
+  const [opcuaEndpointUrl, setOpcuaEndpointUrl] = useState('http://127.0.0.1:4840/opcua/read');
+  const [opcuaNodesText, setOpcuaNodesText] = useState(
+    'TT-101=ns=2;s=Reactor.TT101, LT-101=ns=2;s=Reactor.LT101, FT-101=ns=2;s=Feed.FT101'
+  );
+  const [opcuaAuthHeader, setOpcuaAuthHeader] = useState('');
+
+  // Rolling Trend Buffer controls
+  const [trendWindow, setTrendWindow] = useState<number>(180);
+  const [selectedTrendTags, setSelectedTrendTags] = useState<string[]>([]);
+  const [showTrendChart, setShowTrendChart] = useState(true);
+
   useEffect(() => {
     if (!liveDrawerOpen) return;
     api
@@ -265,13 +297,11 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
     async (kind: LiveStreamKind) => {
       setBusy(true);
       try {
-        // Stop existing stream if any
         const existing = useWorkbenchStore.getState().liveStream;
         if (existing) {
           await api.stopLiveStream(existing.streamId).catch(() => {});
         }
 
-        // For Binary Distillation Column, ensure the 2-sheet plant template is loaded and focus Sheet 2 (T-201)
         if (kind === 'simulator_column') {
           const sheets = useWorkbenchStore.getState().sheets;
           const colSheet = sheets.find((s) => s.id === SHEET_2_ID);
@@ -287,7 +317,11 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
         const alarmLimits = buildTagAlarmLimitsFromRegistry();
         let customTags: Array<{ tagId: string; nominal: number; units?: string }> | undefined;
         let modbusConfig: Parameters<typeof api.createLiveStream>[0]['modbus_config'];
+        let opcuaConfig: Parameters<typeof api.createLiveStream>[0]['opcua_config'];
         let streamName: string | undefined;
+
+        const parsedInterval = Math.max(250, Math.min(30_000, Number(pollIntervalMs) || 1000));
+        const parsedMaxBuffer = Math.max(60, Math.min(2000, Number(bufferCapacity) || 1200));
 
         if (kind === 'simulator_flowsheet') {
           const st = useWorkbenchStore.getState();
@@ -298,7 +332,6 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
             nominal: b.nominal,
             units: b.units,
           }));
-          // Add automatic ±15% alarm limits for derived Aspen/flowsheet tags
           for (const b of baselines) {
             if (!alarmLimits.some((a) => a.tag_id === b.tagId)) {
               alarmLimits.push({
@@ -324,7 +357,9 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
               const dataType: 'int16' | 'uint16' | 'float32' =
                 dtype === 'int16' || dtype === 'float32' ? dtype : 'uint16';
               if (!tag || !Number.isInteger(address) || address < 0) {
-                throw new Error(`Invalid Modbus register mapping "${part}". Use TAG:ADDR:TYPE:SCALE.`);
+                throw new Error(
+                  `Invalid Modbus register mapping "${part}". Use TAG:ADDR:TYPE:SCALE.`
+                );
               }
               return {
                 tag,
@@ -336,32 +371,74 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
               };
             });
           if (registers.length === 0) {
-            throw new Error('Specify at least one Modbus register mapping (e.g. TT-101:0:float32:1).');
+            throw new Error(
+              'Specify at least one Modbus register mapping (e.g. TT-101:0:float32:1).'
+            );
           }
           modbusConfig = {
             host: modbusHost.trim() || '127.0.0.1',
             port: Math.max(1, Math.min(65535, Number(modbusPort) || 502)),
             unitId: Math.max(0, Math.min(255, Number(modbusUnitId) || 1)),
-            pollIntervalMs: 1000,
+            pollIntervalMs: parsedInterval,
             registers,
           };
+          streamName = `Modbus TCP (${modbusConfig.host}:${modbusConfig.port})`;
+        } else if (kind === 'opcua_rest') {
+          const endpoint = opcuaEndpointUrl.trim();
+          if (!endpoint) {
+            throw new Error('Provide an OPC-UA REST/Gateway endpoint URL (LAN or localhost).');
+          }
+          const nodes = opcuaNodesText
+            .split(',')
+            .map((part) => part.trim())
+            .filter(Boolean)
+            .map((part) => {
+              const eqIdx = part.indexOf('=');
+              if (eqIdx <= 0) {
+                return { tag: part, nodeId: part, scale: 1, offset: 0 };
+              }
+              const tag = part.slice(0, eqIdx).trim();
+              const rest = part.slice(eqIdx + 1).trim();
+              if (!tag || !rest) {
+                throw new Error(
+                  `Invalid OPC-UA node mapping "${part}". Use TAG=ns=2;s=NodePath.`
+                );
+              }
+              return { tag, nodeId: rest, scale: 1, offset: 0 };
+            });
+          if (nodes.length === 0) {
+            throw new Error('Specify at least one OPC-UA node mapping (e.g. TT-101=ns=2;s=TT101).');
+          }
+          opcuaConfig = {
+            endpointUrl: endpoint,
+            pollIntervalMs: parsedInterval,
+            timeoutMs: 3000,
+            ...(opcuaAuthHeader.trim() ? { authHeader: opcuaAuthHeader.trim() } : {}),
+            nodes,
+          };
+          streamName = `OPC-UA Gateway (${new URL(endpoint).hostname})`;
         }
 
         const res = await api.createLiveStream({
           name: streamName,
           kind,
-          interval_ms: 1000,
-          max_buffer: 2000,
+          interval_ms: parsedInterval,
+          max_buffer: parsedMaxBuffer,
           alarm_limits: alarmLimits,
           custom_tags: customTags,
           modbus_config: modbusConfig,
+          opcua_config: opcuaConfig,
         });
         setLiveBuffer([]);
         setLiveAlarms([]);
+        setSelectedTrendTags([]);
         setLiveStream(res.stream);
         setMonitorMode('live');
-        setShowModbusForm(false);
-        onNotify?.('ok', `Started ${res.stream.name} (live streaming at 1 Hz).`);
+        setActiveOtForm('none');
+        onNotify?.(
+          'ok',
+          `Started ${res.stream.name} (polling ${(1000 / parsedInterval).toFixed(2)} Hz, buffer ${parsedMaxBuffer} pts).`
+        );
       } catch (err) {
         onNotify?.('err', err instanceof Error ? err.message : 'Failed to start live stream.');
       } finally {
@@ -369,12 +446,17 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
       }
     },
     [
+      bufferCapacity,
       loadTwoSheetPlantTemplate,
       modbusHost,
       modbusPort,
       modbusRegistersText,
       modbusUnitId,
       onNotify,
+      opcuaAuthHeader,
+      opcuaEndpointUrl,
+      opcuaNodesText,
+      pollIntervalMs,
       setActiveSheet,
       setLiveAlarms,
       setLiveBuffer,
@@ -417,7 +499,12 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
           : { pls_model_id: modelId || null };
       const res = await api.bindLiveModels(liveStream.streamId, patch);
       setLiveStream(res.stream);
-      onNotify?.('ok', modelId ? `Bound saved ${kind.toUpperCase()} model for live online scoring.` : `Cleared live ${kind.toUpperCase()} model.`);
+      onNotify?.(
+        'ok',
+        modelId
+          ? `Bound saved ${kind.toUpperCase()} model for live online scoring.`
+          : `Cleared live ${kind.toUpperCase()} model.`
+      );
     } catch (err) {
       onNotify?.('err', err instanceof Error ? err.message : 'Failed to bind model.');
     }
@@ -491,29 +578,106 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
   const pcaModels = useMemo(() => savedModels.filter((m) => m.modelType === 'pca'), [savedModels]);
   const plsModels = useMemo(() => savedModels.filter((m) => m.modelType === 'pls'), [savedModels]);
 
-  // Key tags to display in live sparkline strip
-  const sparklineTags = useMemo(() => {
+  // All numeric live tags present in the latest tick
+  const availableLiveTags = useMemo(() => {
     if (!liveLatestTick) return [];
     const preferred =
       liveStream?.kind === 'simulator_column'
         ? ['PT-201', 'TT-201', 'TT-202', 'TT-203', 'AT-201', 'FT-202']
         : liveStream?.kind === 'simulator_cstr'
           ? ['TT-101', 'TT-102', 'LT-101', 'FT-101', 'AT-101', 'TC-101.OP']
-          : Object.keys(liveLatestTick.tags)
-              .filter((k) => k !== 'timestamp' && k !== 'timestamp_min' && k !== 'fault_label')
-              .slice(0, 6);
+          : Object.keys(liveLatestTick.tags).filter(
+              (k) => k !== 'timestamp' && k !== 'timestamp_min' && k !== 'fault_label'
+            );
 
-    return preferred
-      .filter((k) => k in liveLatestTick.tags)
-      .map((tag) => {
-        const vals = liveBuffer
-          .slice(-45)
-          .map((r) => Number(r[tag]))
-          .filter((n) => Number.isFinite(n));
-        const latest = vals.length > 0 ? vals[vals.length - 1] : null;
-        return { tag, vals, latest };
+    const rest = Object.keys(liveLatestTick.tags).filter(
+      (k) =>
+        k !== 'timestamp' &&
+        k !== 'timestamp_min' &&
+        k !== 'fault_label' &&
+        !preferred.includes(k) &&
+        Number.isFinite(Number(liveLatestTick.tags[k]))
+    );
+    return [...preferred.filter((k) => k in liveLatestTick.tags), ...rest];
+  }, [liveLatestTick, liveStream?.kind]);
+
+  // Active tags plotted on the rolling multi-tag trend chart
+  const activeTrendTags = useMemo(() => {
+    const validSelected = selectedTrendTags.filter((t) => availableLiveTags.includes(t));
+    if (validSelected.length > 0) return validSelected;
+    return availableLiveTags.slice(0, 3);
+  }, [availableLiveTags, selectedTrendTags]);
+
+  const toggleTrendTag = (tag: string) => {
+    setSelectedTrendTags((prev) => {
+      const current = prev.length > 0 ? prev : availableLiveTags.slice(0, 3);
+      if (current.includes(tag)) {
+        return current.length > 1 ? current.filter((t) => t !== tag) : current;
+      }
+      return [...current.slice(-3), tag];
+    });
+  };
+
+  // Key tags to display in live sparkline strip (with unit conversion)
+  const sparklineTags = useMemo(() => {
+    if (!liveLatestTick) return [];
+    return availableLiveTags.slice(0, 6).map((tag) => {
+      const spec = tagRegistry[tag];
+      const rawUnits = spec?.units ?? '';
+      const rawVals = liveBuffer
+        .slice(-45)
+        .map((r) => Number(r[tag]))
+        .filter((n) => Number.isFinite(n));
+      const vals = rawVals.map((v) =>
+        rawUnits ? convertMeasurementToSystem(v, rawUnits, unitSystem).value : v
+      );
+      const displayUnit = rawUnits
+        ? convertMeasurementToSystem(rawVals[rawVals.length - 1] ?? 0, rawUnits, unitSystem).unit
+        : '';
+      const latest = vals.length > 0 ? vals[vals.length - 1] : null;
+      return { tag, vals, latest, unit: displayUnit };
+    });
+  }, [availableLiveTags, liveBuffer, liveLatestTick, tagRegistry, unitSystem]);
+
+  // Rolling Trend Buffer Plotly traces
+  const trendTraces = useMemo(() => {
+    if (!showTrendChart || liveBuffer.length === 0 || activeTrendTags.length === 0) return [];
+    const windowed = trendWindow > 0 ? liveBuffer.slice(-trendWindow) : liveBuffer;
+    const xVals = windowed.map((row, idx) => {
+      const ts = row.timestamp;
+      if (typeof ts === 'string' && ts.includes('T')) {
+        return ts.slice(11, 19);
+      }
+      return idx + 1;
+    });
+
+    return activeTrendTags.map((tag, idx) => {
+      const spec = tagRegistry[tag];
+      const rawUnits = spec?.units ?? '';
+      let unitLabel = rawUnits;
+      const yVals = windowed.map((row) => {
+        const n = Number(row[tag]);
+        if (!Number.isFinite(n)) return null;
+        if (!rawUnits) return n;
+        const conv = convertMeasurementToSystem(n, rawUnits, unitSystem);
+        unitLabel = conv.unit;
+        return conv.value === null ? null : Number(conv.value.toFixed(3));
       });
-  }, [liveBuffer, liveLatestTick, liveStream?.kind]);
+
+      return {
+        type: 'scatter' as const,
+        mode: 'lines' as const,
+        name: unitLabel ? `${tag} (${unitLabel})` : tag,
+        x: xVals,
+        y: yVals,
+        line: {
+          color: TREND_COLORS[idx % TREND_COLORS.length],
+          width: 1.9,
+        },
+        yaxis: idx === 0 ? 'y' : idx === 1 ? 'y2' : 'y',
+      };
+    });
+  }, [activeTrendTags, liveBuffer, showTrendChart, tagRegistry, trendWindow, unitSystem]);
 
   const curlSnippet = useMemo(() => {
     if (!liveStream) return '';
@@ -530,18 +694,25 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
 
   if (!liveDrawerOpen) return null;
 
+  const bufferPct =
+    liveStream && liveStream.maxBuffer > 0
+      ? Math.min(100, Math.round((liveBuffer.length / liveStream.maxBuffer) * 100))
+      : 0;
+
   return (
     <div className="shrink-0 border-t border-slate-300 bg-slate-50/95 px-4 py-2.5 text-xs shadow-inner">
       {/* Drawer Header */}
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Radio className={`h-4 w-4 ${liveConnected ? 'text-emerald-600 animate-pulse' : 'text-slate-400'}`} />
+          <Radio
+            className={`h-4 w-4 ${liveConnected ? 'animate-pulse text-emerald-600' : 'text-slate-400'}`}
+          />
           <span className="font-semibold text-slate-800">
-            Live Equipment Monitoring &amp; Online FDD Console
+            Live Equipment Monitoring, OT Polling &amp; Rolling Trend Console
           </span>
           {liveStream && (
-            <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-emerald-800">
-              {liveStream.name} · {liveStream.sampleCount} pts
+            <span className="rounded bg-emerald-100 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-emerald-800">
+              {liveStream.name} · {liveStream.sampleCount} ticks · {(1000 / Math.max(liveStream.intervalMs, 1)).toFixed(1)} Hz
             </span>
           )}
         </div>
@@ -549,6 +720,18 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
         <div className="flex items-center gap-1.5">
           {liveStream && (
             <>
+              <button
+                type="button"
+                onClick={() => setShowTrendChart((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition ${
+                  showTrendChart
+                    ? 'border-blue-300 bg-blue-50 text-blue-700'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                <LineChart className="h-3.5 w-3.5" />
+                Trend Chart
+              </button>
               <button
                 type="button"
                 disabled={busy || liveStream.sampleCount === 0}
@@ -582,9 +765,9 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
       </div>
 
       {!liveStream ? (
-        /* Quick-Start Launchers */
+        /* Quick-Start Launchers + OT Polling Config */
         <div className="space-y-2.5">
-          <div className="grid grid-cols-1 gap-2 md:grid-cols-5">
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-6">
             <button
               type="button"
               disabled={busy}
@@ -593,10 +776,10 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
             >
               <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-emerald-900">
                 <Radio className="h-3.5 w-3.5 text-emerald-700" />
-                Live Twin: Active Flowsheet
+                Live Twin: Flowsheet
               </div>
               <p className="mt-1 text-[10.5px] text-emerald-800/80">
-                Auto-simulates your imported Aspen or custom P&amp;ID H&amp;MB streams with live classroom fault injection.
+                Auto-simulates active P&amp;ID H&amp;MB streams with live fault injection.
               </p>
             </button>
 
@@ -608,10 +791,10 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
             >
               <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-900">
                 <Activity className="h-3.5 w-3.5 text-blue-600" />
-                Distillation Column (T-201)
+                Distillation (T-201)
               </div>
               <p className="mt-1 text-[10.5px] text-slate-500">
-                12 coupled column tags (tray T, ΔP, reflux, purity) with flooding &amp; fouling faults.
+                12 coupled tray T, ΔP, reflux &amp; purity tags with flooding faults.
               </p>
             </button>
 
@@ -623,10 +806,10 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
             >
               <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-900">
                 <Flame className="h-3.5 w-3.5 text-emerald-600" />
-                Exothermic CSTR (CSTR-101)
+                Exothermic CSTR
               </div>
               <p className="mt-1 text-[10.5px] text-slate-500">
-                9 reactor tags (core/jacket T, level, flows, conversion) with runaway simulation.
+                9 reactor tags (core/jacket T, level, flow) with runaway faults.
               </p>
             </button>
 
@@ -638,32 +821,121 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
             >
               <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-900">
                 <Send className="h-3.5 w-3.5 text-violet-600" />
-                HTTP/JSON Push Receiver
+                HTTP/JSON Push
               </div>
               <p className="mt-1 text-[10.5px] text-slate-500">
-                Push live tags from Python, MATLAB, Aspen Dynamics, or Node-RED via local REST.
+                Receive tags from Python, Aspen Dynamics, or Node-RED via REST.
               </p>
             </button>
 
             <button
               type="button"
               disabled={busy}
-              onClick={() => setShowModbusForm((v) => !v)}
+              onClick={() => setActiveOtForm((v) => (v === 'opcua' ? 'none' : 'opcua'))}
+              className={`flex flex-col items-start rounded-lg border p-2.5 text-left transition hover:border-blue-500 hover:shadow-xs disabled:opacity-50 ${
+                activeOtForm === 'opcua'
+                  ? 'border-blue-500 bg-blue-50/70'
+                  : 'border-slate-200 bg-white'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-900">
+                <Network className="h-3.5 w-3.5 text-blue-600" />
+                OPC-UA Gateway
+              </div>
+              <p className="mt-1 text-[10.5px] text-slate-500">
+                Read-only OPC-UA REST/edge gateway polling (LAN/RFC1918 safe).
+              </p>
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setActiveOtForm((v) => (v === 'modbus' ? 'none' : 'modbus'))}
               className={`flex flex-col items-start rounded-lg border p-2.5 text-left transition hover:border-amber-400 hover:shadow-xs disabled:opacity-50 ${
-                showModbusForm ? 'border-amber-400 bg-amber-50/70' : 'border-slate-200 bg-white'
+                activeOtForm === 'modbus'
+                  ? 'border-amber-400 bg-amber-50/70'
+                  : 'border-slate-200 bg-white'
               }`}
             >
               <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-900">
                 <Radio className="h-3.5 w-3.5 text-amber-600" />
-                Modbus TCP PLC (Local)
+                Modbus TCP PLC
               </div>
               <p className="mt-1 text-[10.5px] text-slate-500">
-                Read-only FC03/FC04 polling directly from a local PLC or Modbus simulator.
+                Read-only FC03/FC04 register polling from local PLC or RTU.
               </p>
             </button>
           </div>
 
-          {showModbusForm && (
+          {activeOtForm === 'opcua' && (
+            <div className="flex flex-wrap items-end gap-2 rounded-lg border border-blue-200 bg-blue-50/50 p-2.5 text-[11px]">
+              <label className="flex min-w-[230px] flex-1 flex-col gap-0.5">
+                <span className="font-semibold text-slate-700">
+                  OPC-UA REST / Edge Gateway URL (Localhost / RFC1918 LAN)
+                </span>
+                <input
+                  type="text"
+                  value={opcuaEndpointUrl}
+                  onChange={(e) => setOpcuaEndpointUrl(e.target.value)}
+                  placeholder="http://192.168.1.50:4840/opcua/read"
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                />
+              </label>
+              <label className="flex min-w-[260px] flex-1 flex-col gap-0.5">
+                <span className="font-semibold text-slate-700">
+                  Node Mapping (TAG=ns=2;s=NodeId, comma-separated)
+                </span>
+                <input
+                  type="text"
+                  value={opcuaNodesText}
+                  onChange={(e) => setOpcuaNodesText(e.target.value)}
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                />
+              </label>
+              <label className="flex w-24 flex-col gap-0.5">
+                <span className="font-semibold text-slate-700">Poll (ms)</span>
+                <input
+                  type="number"
+                  min={250}
+                  max={30000}
+                  value={pollIntervalMs}
+                  onChange={(e) => setPollIntervalMs(e.target.value)}
+                  className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                />
+              </label>
+              <label className="flex w-24 flex-col gap-0.5">
+                <span className="font-semibold text-slate-700">Buffer Pts</span>
+                <input
+                  type="number"
+                  min={60}
+                  max={2000}
+                  value={bufferCapacity}
+                  onChange={(e) => setBufferCapacity(e.target.value)}
+                  className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                />
+              </label>
+              <label className="flex w-40 flex-col gap-0.5">
+                <span className="font-semibold text-slate-700">Auth Header (Optional)</span>
+                <input
+                  type="password"
+                  value={opcuaAuthHeader}
+                  onChange={(e) => setOpcuaAuthHeader(e.target.value)}
+                  placeholder="Bearer ..."
+                  className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                />
+              </label>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => startStream('opcua_rest')}
+                className="rounded-md bg-blue-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                Connect OPC-UA
+              </button>
+            </div>
+          )}
+
+          {activeOtForm === 'modbus' && (
             <div className="flex flex-wrap items-end gap-2 rounded-lg border border-amber-200 bg-amber-50/50 p-2.5 text-[11px]">
               <label className="flex flex-col gap-0.5">
                 <span className="font-semibold text-slate-600">PLC Host / IP</span>
@@ -692,9 +964,31 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
                   className="w-16 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
                 />
               </label>
-              <label className="flex flex-1 min-w-[240px] flex-col gap-0.5">
+              <label className="flex w-20 flex-col gap-0.5">
+                <span className="font-semibold text-slate-600">Poll (ms)</span>
+                <input
+                  type="number"
+                  min={250}
+                  max={30000}
+                  value={pollIntervalMs}
+                  onChange={(e) => setPollIntervalMs(e.target.value)}
+                  className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                />
+              </label>
+              <label className="flex w-20 flex-col gap-0.5">
+                <span className="font-semibold text-slate-600">Buffer</span>
+                <input
+                  type="number"
+                  min={60}
+                  max={2000}
+                  value={bufferCapacity}
+                  onChange={(e) => setBufferCapacity(e.target.value)}
+                  className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                />
+              </label>
+              <label className="flex min-w-[220px] flex-1 flex-col gap-0.5">
                 <span className="font-semibold text-slate-600">
-                  Registers (TAG:ADDR:TYPE:SCALE, comma-separated)
+                  Registers (TAG:ADDR:TYPE:SCALE)
                 </span>
                 <input
                   type="text"
@@ -716,280 +1010,408 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
         </div>
       ) : (
         /* Active Live Operations Console */
-        <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-12">
-          {/* Column 1: Live Telemetry & Fault Injector / Push Snippet */}
-          <div className="flex flex-col gap-2 rounded-lg border border-slate-200 bg-white p-2.5 lg:col-span-5">
-            {liveStream.availableFaults.length > 0 ? (
-              <div>
-                <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
-                  Live Equipment Fault Injector
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {liveStream.availableFaults.map((f) => {
-                    const active = liveStream.activeFault === f;
-                    const isNormal = f === 'Normal';
-                    return (
-                      <button
-                        key={f}
-                        type="button"
-                        onClick={() => handleInjectFault(f)}
-                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
-                          active
-                            ? isNormal
-                              ? 'bg-emerald-600 text-white'
-                              : 'bg-red-600 text-white'
-                            : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
-                        }`}
-                      >
-                        {f.replace(/_/g, ' ')}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : (
-              <div>
-                <div className="mb-1 flex items-center justify-between">
+        <div className="space-y-2.5">
+          {/* Interactive Multi-Tag Rolling Trend Buffer */}
+          {showTrendChart && (
+            <div className="rounded-lg border border-slate-200 bg-white p-2.5">
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <span className="text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
-                    HTTP/JSON Telemetry Push Endpoint
+                    Rolling Trend Buffer
                   </span>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={handleSendTestPulse}
-                      className="rounded border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10.5px] font-semibold text-violet-700 hover:bg-violet-100"
-                    >
-                      Send Test Pulse
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(curlSnippet);
-                        setCopiedCurl(true);
-                        setTimeout(() => setCopiedCurl(false), 1500);
-                      }}
-                      className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[10.5px] text-slate-600 hover:bg-slate-100"
-                    >
-                      {copiedCurl ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
-                      {copiedCurl ? 'Copied' : 'Copy cURL'}
-                    </button>
-                  </div>
-                </div>
-                <pre className="max-h-20 overflow-auto rounded bg-slate-900 p-2 font-mono text-[10px] text-emerald-300">
-                  {curlSnippet}
-                </pre>
-              </div>
-            )}
-
-            {/* Live Tag Sparklines */}
-            {sparklineTags.length > 0 && (
-              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-                {sparklineTags.map(({ tag, vals, latest }) => (
-                  <div
-                    key={tag}
-                    className="flex flex-col rounded border border-slate-100 bg-slate-50/70 px-2 py-1"
-                  >
-                    <div className="flex items-center justify-between text-[10.5px]">
-                      <span className="font-mono font-semibold text-slate-700">{tag}</span>
-                      <span className="font-mono tabular-nums text-slate-900">
-                        {latest !== null ? latest.toFixed(2) : '—'}
-                      </span>
-                    </div>
-                    <MiniSparkline values={vals} />
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Column 2: Online Saved PCA / PLS Model Scoring */}
-          <div className="flex flex-col gap-2 rounded-lg border border-slate-200 bg-white p-2.5 lg:col-span-3">
-            <div className="text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
-              Online Multivariate Scoring
-            </div>
-            <div className="grid grid-cols-1 gap-1.5">
-              <label className="flex flex-col gap-0.5 text-[10.5px] text-slate-600">
-                <span>Saved PCA / DPCA Model</span>
-                <select
-                  value={liveStream.pcaModelId ?? ''}
-                  onChange={(e) => handleBindModel('pca', e.target.value)}
-                  className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-800"
-                >
-                  <option value="">None (Univariate Alarms Only)</option>
-                  {pcaModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name} ({m.nComponents} PCs)
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="flex flex-col gap-0.5 text-[10.5px] text-slate-600">
-                <span>Saved PLS Soft-Sensor Model</span>
-                <select
-                  value={liveStream.plsModelId ?? ''}
-                  onChange={(e) => handleBindModel('pls', e.target.value)}
-                  className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-800"
-                >
-                  <option value="">None</option>
-                  {plsModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name} → {m.targetCol}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-
-            {/* Live Score Readout */}
-            <div className="mt-auto grid grid-cols-2 gap-1.5 font-mono text-[10.5px]">
-              <div
-                className={`rounded border px-2 py-1 ${
-                  liveLatestTick?.score?.pca?.isAlarmed
-                    ? 'border-red-300 bg-red-50 text-red-800'
-                    : 'border-slate-200 bg-slate-50 text-slate-700'
-                }`}
-              >
-                <div className="text-[9.5px] uppercase text-slate-500">PCA T² / SPE</div>
-                {liveLatestTick?.score?.pca ? (
-                  <div>
-                    {liveLatestTick.score.pca.t2.toFixed(1)}/{liveLatestTick.score.pca.t2Limit.toFixed(1)} ·{' '}
-                    {liveLatestTick.score.pca.spe.toFixed(2)}
-                    {liveLatestTick.score.pca.topSensor && (
-                      <div className="truncate text-[9.5px] font-semibold">
-                        Top: {liveLatestTick.score.pca.topSensor}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="text-slate-400">Not bound</div>
-                )}
-              </div>
-
-              <div
-                className={`rounded border px-2 py-1 ${
-                  liveLatestTick?.score?.pls?.extrapolating
-                    ? 'border-amber-300 bg-amber-50 text-amber-900'
-                    : 'border-slate-200 bg-slate-50 text-slate-700'
-                }`}
-              >
-                <div className="text-[9.5px] uppercase text-slate-500">PLS Soft-Sensor</div>
-                {liveLatestTick?.score?.pls ? (
-                  <div>
-                    ŷ = {liveLatestTick.score.pls.predicted.toFixed(3)}
-                    {liveLatestTick.score.pls.extrapolating && (
-                      <div className="text-[9.5px] font-semibold text-amber-700">Extrapolating</div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="text-slate-400">Not bound</div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Column 3: ISA-18.2 Active Alarm Console */}
-          <div className="flex flex-col gap-1.5 rounded-lg border border-slate-200 bg-white p-2.5 lg:col-span-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
-                <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
-                ISA-18.2 Active Alarms ({liveAlarms.length})
-              </div>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  disabled={liveAlarms.length === 0}
-                  onClick={() => handleAck()}
-                  className="inline-flex items-center gap-1 rounded border border-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-                >
-                  <CheckCheck className="h-3 w-3" />
-                  Ack All
-                </button>
-                <button
-                  type="button"
-                  disabled={liveAlarms.length === 0}
-                  onClick={handleExportAlarms}
-                  className="inline-flex items-center gap-1 rounded border border-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-                  title="Export active alarms CSV"
-                >
-                  <Download className="h-3 w-3" />
-                  CSV
-                </button>
-              </div>
-            </div>
-
-            {liveAlarms.length === 0 ? (
-              <div className="flex flex-1 items-center justify-center rounded bg-emerald-50/60 py-4 text-[11px] font-medium text-emerald-700">
-                All monitored tags within ISA-18.2 normal limits
-              </div>
-            ) : (
-              <div className="max-h-36 overflow-auto rounded border border-slate-100">
-                <table className="w-full border-collapse text-left text-[10.5px]">
-                  <thead className="sticky top-0 bg-slate-100 text-[9.5px] uppercase text-slate-500">
-                    <tr>
-                      <th className="px-1.5 py-1">Tag</th>
-                      <th className="px-1.5 py-1">State</th>
-                      <th className="px-1.5 py-1">Val</th>
-                      <th className="px-1.5 py-1 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {liveAlarms.map((a) => {
-                      const isUnack = a.state === 'UNACK_ALARM' || a.state === 'RTN_UNACK';
-                      const isCrit = a.severity === 'hihi' || a.severity === 'lolo' || a.severity === 'frozen';
-                      const shelved = Boolean(a.shelvedUntil && new Date(a.shelvedUntil).getTime() > Date.now());
+                  <div className="flex flex-wrap items-center gap-1">
+                    {availableLiveTags.slice(0, 8).map((tag) => {
+                      const activeIdx = activeTrendTags.indexOf(tag);
+                      const isActive = activeIdx !== -1;
                       return (
-                        <tr
-                          key={a.tagId}
-                          className={
-                            shelved
-                              ? 'bg-slate-50 text-slate-400'
-                              : isUnack
-                                ? isCrit
-                                  ? 'bg-red-50/90 text-red-900'
-                                  : 'bg-amber-50/90 text-amber-900'
-                                : 'bg-white text-slate-700'
-                          }
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => toggleTrendTag(tag)}
+                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold transition ${
+                            isActive
+                              ? 'border-slate-300 bg-slate-900 text-white'
+                              : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                          }`}
                         >
-                          <td className="px-1.5 py-1 font-mono font-semibold">
-                            {a.tagId}
-                            <span className="ml-1 rounded bg-black/10 px-1 text-[9px] uppercase">
-                              {a.severity}
-                            </span>
-                          </td>
-                          <td className="px-1.5 py-1 font-mono text-[9.5px]">
-                            {shelved ? 'SHELVED' : a.state}
-                          </td>
-                          <td className="px-1.5 py-1 font-mono tabular-nums">
-                            {a.value !== null ? a.value.toFixed(2) : 'BAD'}
-                          </td>
-                          <td className="px-1.5 py-1 text-right whitespace-nowrap">
-                            {isUnack && (
-                              <button
-                                type="button"
-                                onClick={() => handleAck(a.tagId)}
-                                className="mr-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[9.5px] font-semibold text-slate-800 hover:bg-slate-100"
-                              >
-                                Ack
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => handleShelve(a.tagId, shelved ? 0 : 15)}
-                              title={shelved ? 'Unshelve alarm' : 'Shelve alarm for 15 minutes'}
-                              className="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-white px-1 py-0.5 text-[9.5px] text-slate-600 hover:bg-slate-100"
-                            >
-                              <BellOff className="h-2.5 w-2.5" />
-                              {shelved ? 'Unsh' : '15m'}
-                            </button>
-                          </td>
-                        </tr>
+                          {isActive && (
+                            <span
+                              className="h-2 w-2 rounded-full"
+                              style={{
+                                backgroundColor: TREND_COLORS[activeIdx % TREND_COLORS.length],
+                              }}
+                            />
+                          )}
+                          {tag}
+                        </button>
                       );
                     })}
-                  </tbody>
-                </table>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1 text-[10px] text-slate-500">
+                    <span>Window:</span>
+                    {[60, 180, 600, 0].map((w) => (
+                      <button
+                        key={w}
+                        type="button"
+                        onClick={() => setTrendWindow(w)}
+                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                          trendWindow === w
+                            ? 'bg-blue-600 text-white'
+                            : 'border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        {w === 0 ? 'All' : `${w}s`}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[10px] text-slate-500">
+                    <div className="h-1.5 w-16 overflow-hidden rounded-full bg-slate-200">
+                      <div
+                        className="h-full bg-blue-600 transition-all"
+                        style={{ width: `${bufferPct}%` }}
+                      />
+                    </div>
+                    <span className="font-mono tabular-nums">
+                      {liveBuffer.length}/{liveStream.maxBuffer}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setLiveBuffer([])}
+                    title="Clear rolling trend buffer"
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-100"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Clear
+                  </button>
+                </div>
               </div>
-            )}
+
+              {liveBuffer.length < 2 ? (
+                <div className="flex h-36 items-center justify-center rounded border border-dashed border-slate-200 bg-slate-50/70 text-[11px] text-slate-500">
+                  Buffering live samples... ({liveBuffer.length} ticks received)
+                </div>
+              ) : (
+                <div className="h-[176px] w-full overflow-hidden">
+                  <PlotlyChart
+                    height={172}
+                    data={trendTraces}
+                    layout={{
+                      margin: { l: 48, r: 48, t: 22, b: 26 },
+                      showlegend: true,
+                      legend: { orientation: 'h', y: 1.18, x: 0, font: { size: 10 } },
+                      xaxis: { title: { text: '' }, tickfont: { size: 9 } },
+                      yaxis: { tickfont: { size: 9 } },
+                      ...(activeTrendTags.length >= 2
+                        ? {
+                            yaxis2: {
+                              overlaying: 'y',
+                              side: 'right',
+                              showgrid: false,
+                              tickfont: { size: 9 },
+                            },
+                          }
+                        : {}),
+                    }}
+                    className="h-full w-full"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-12">
+            {/* Column 1: Live Telemetry & Fault Injector / Push Snippet */}
+            <div className="flex flex-col gap-2 rounded-lg border border-slate-200 bg-white p-2.5 lg:col-span-5">
+              {liveStream.availableFaults.length > 0 ? (
+                <div>
+                  <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
+                    Live Equipment Fault Injector
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {liveStream.availableFaults.map((f) => {
+                      const active = liveStream.activeFault === f;
+                      const isNormal = f === 'Normal';
+                      return (
+                        <button
+                          key={f}
+                          type="button"
+                          onClick={() => handleInjectFault(f)}
+                          className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                            active
+                              ? isNormal
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-red-600 text-white'
+                              : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          {f.replace(/_/g, ' ')}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div>
+                  <div className="mb-1 flex items-center justify-between">
+                    <span className="text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
+                      {liveStream.kind === 'opcua_rest'
+                        ? 'OPC-UA Gateway Poller Active'
+                        : liveStream.kind === 'modbus_tcp'
+                          ? 'Modbus TCP Poller Active'
+                          : 'HTTP/JSON Telemetry Push Endpoint'}
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={handleSendTestPulse}
+                        className="rounded border border-violet-200 bg-violet-50 px-2 py-0.5 text-[10.5px] font-semibold text-violet-700 hover:bg-violet-100"
+                      >
+                        Send Test Pulse
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(curlSnippet);
+                          setCopiedCurl(true);
+                          setTimeout(() => setCopiedCurl(false), 1500);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[10.5px] text-slate-600 hover:bg-slate-100"
+                      >
+                        {copiedCurl ? (
+                          <Check className="h-3 w-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copiedCurl ? 'Copied' : 'Copy cURL'}
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="max-h-20 overflow-auto rounded bg-slate-900 p-2 font-mono text-[10px] text-emerald-300">
+                    {curlSnippet}
+                  </pre>
+                </div>
+              )}
+
+              {/* Live Tag Sparklines */}
+              {sparklineTags.length > 0 && (
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                  {sparklineTags.map(({ tag, vals, latest, unit }) => (
+                    <div
+                      key={tag}
+                      className="flex flex-col rounded border border-slate-100 bg-slate-50/70 px-2 py-1"
+                    >
+                      <div className="flex items-center justify-between text-[10.5px]">
+                        <span className="font-mono font-semibold text-slate-700">{tag}</span>
+                        <span className="font-mono tabular-nums text-slate-900">
+                          {latest !== null ? latest.toFixed(2) : '—'}
+                          {unit ? <span className="ml-0.5 text-[9px] text-slate-400">{unit}</span> : null}
+                        </span>
+                      </div>
+                      <MiniSparkline values={vals.filter((v): v is number => v !== null)} />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Column 2: Online Saved PCA / PLS Model Scoring */}
+            <div className="flex flex-col gap-2 rounded-lg border border-slate-200 bg-white p-2.5 lg:col-span-3">
+              <div className="text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
+                Online Multivariate Scoring
+              </div>
+              <div className="grid grid-cols-1 gap-1.5">
+                <label className="flex flex-col gap-0.5 text-[10.5px] text-slate-600">
+                  <span>Saved PCA / DPCA Model</span>
+                  <select
+                    value={liveStream.pcaModelId ?? ''}
+                    onChange={(e) => handleBindModel('pca', e.target.value)}
+                    className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-800"
+                  >
+                    <option value="">None (Univariate Alarms Only)</option>
+                    {pcaModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({m.nComponents} PCs)
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-0.5 text-[10.5px] text-slate-600">
+                  <span>Saved PLS Soft-Sensor Model</span>
+                  <select
+                    value={liveStream.plsModelId ?? ''}
+                    onChange={(e) => handleBindModel('pls', e.target.value)}
+                    className="rounded border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-800"
+                  >
+                    <option value="">None</option>
+                    {plsModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} → {m.targetCol}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="mt-auto grid grid-cols-2 gap-1.5 font-mono text-[10.5px]">
+                <div
+                  className={`rounded border px-2 py-1 ${
+                    liveLatestTick?.score?.pca?.isAlarmed
+                      ? 'border-red-300 bg-red-50 text-red-800'
+                      : 'border-slate-200 bg-slate-50 text-slate-700'
+                  }`}
+                >
+                  <div className="text-[9.5px] uppercase text-slate-500">PCA T² / SPE</div>
+                  {liveLatestTick?.score?.pca ? (
+                    <div>
+                      {liveLatestTick.score.pca.t2.toFixed(1)}/
+                      {liveLatestTick.score.pca.t2Limit.toFixed(1)} ·{' '}
+                      {liveLatestTick.score.pca.spe.toFixed(2)}
+                      {liveLatestTick.score.pca.topSensor && (
+                        <div className="truncate text-[9.5px] font-semibold">
+                          Top: {liveLatestTick.score.pca.topSensor}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="text-slate-400">Not bound</div>
+                  )}
+                </div>
+
+                <div
+                  className={`rounded border px-2 py-1 ${
+                    liveLatestTick?.score?.pls?.extrapolating
+                      ? 'border-amber-300 bg-amber-50 text-amber-900'
+                      : 'border-slate-200 bg-slate-50 text-slate-700'
+                  }`}
+                >
+                  <div className="text-[9.5px] uppercase text-slate-500">PLS Soft-Sensor</div>
+                  {liveLatestTick?.score?.pls ? (
+                    <div>
+                      ŷ = {liveLatestTick.score.pls.predicted.toFixed(3)}
+                      {liveLatestTick.score.pls.extrapolating && (
+                        <div className="text-[9.5px] font-semibold text-amber-700">
+                          Extrapolating
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="text-slate-400">Not bound</div>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Column 3: ISA-18.2 Active Alarm Console */}
+            <div className="flex flex-col gap-1.5 rounded-lg border border-slate-200 bg-white p-2.5 lg:col-span-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wide text-slate-500">
+                  <AlertTriangle className="h-3.5 w-3.5 text-amber-600" />
+                  ISA-18.2 Active Alarms ({liveAlarms.length})
+                </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={liveAlarms.length === 0}
+                    onClick={() => handleAck()}
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                  >
+                    <CheckCheck className="h-3 w-3" />
+                    Ack All
+                  </button>
+                  <button
+                    type="button"
+                    disabled={liveAlarms.length === 0}
+                    onClick={handleExportAlarms}
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                    title="Export active alarms CSV"
+                  >
+                    <Download className="h-3 w-3" />
+                    CSV
+                  </button>
+                </div>
+              </div>
+
+              {liveAlarms.length === 0 ? (
+                <div className="flex flex-1 items-center justify-center rounded bg-emerald-50/60 py-4 text-[11px] font-medium text-emerald-700">
+                  All monitored tags within ISA-18.2 normal limits
+                </div>
+              ) : (
+                <div className="max-h-36 overflow-auto rounded border border-slate-100">
+                  <table className="w-full border-collapse text-left text-[10.5px]">
+                    <thead className="sticky top-0 bg-slate-100 text-[9.5px] uppercase text-slate-500">
+                      <tr>
+                        <th className="px-1.5 py-1">Tag</th>
+                        <th className="px-1.5 py-1">State</th>
+                        <th className="px-1.5 py-1">Val</th>
+                        <th className="px-1.5 py-1 text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {liveAlarms.map((a) => {
+                        const isUnack = a.state === 'UNACK_ALARM' || a.state === 'RTN_UNACK';
+                        const isCrit =
+                          a.severity === 'hihi' || a.severity === 'lolo' || a.severity === 'frozen';
+                        const shelved = Boolean(
+                          a.shelvedUntil && new Date(a.shelvedUntil).getTime() > Date.now()
+                        );
+                        return (
+                          <tr
+                            key={a.tagId}
+                            className={
+                              shelved
+                                ? 'bg-slate-50 text-slate-400'
+                                : isUnack
+                                  ? isCrit
+                                    ? 'bg-red-50/90 text-red-900'
+                                    : 'bg-amber-50/90 text-amber-900'
+                                  : 'bg-white text-slate-700'
+                            }
+                          >
+                            <td className="px-1.5 py-1 font-mono font-semibold">
+                              {a.tagId}
+                              <span className="ml-1 rounded bg-black/10 px-1 text-[9px] uppercase">
+                                {a.severity}
+                              </span>
+                            </td>
+                            <td className="px-1.5 py-1 font-mono text-[9.5px]">
+                              {shelved ? 'SHELVED' : a.state}
+                            </td>
+                            <td className="px-1.5 py-1 font-mono tabular-nums">
+                              {a.value !== null ? a.value.toFixed(2) : 'BAD'}
+                            </td>
+                            <td className="whitespace-nowrap px-1.5 py-1 text-right">
+                              {isUnack && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleAck(a.tagId)}
+                                  className="mr-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[9.5px] font-semibold text-slate-800 hover:bg-slate-100"
+                                >
+                                  Ack
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleShelve(a.tagId, shelved ? 0 : 15)}
+                                title={shelved ? 'Unshelve alarm' : 'Shelve alarm for 15 minutes'}
+                                className="inline-flex items-center gap-0.5 rounded border border-slate-300 bg-white px-1 py-0.5 text-[9.5px] text-slate-600 hover:bg-slate-100"
+                              >
+                                <BellOff className="h-2.5 w-2.5" />
+                                {shelved ? 'Unsh' : '15m'}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}

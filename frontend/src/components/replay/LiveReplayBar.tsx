@@ -2,6 +2,7 @@ import React, { useEffect, useMemo } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  Crosshair,
   Pause,
   Play,
   Radio,
@@ -31,6 +32,8 @@ export const LiveReplayBar: React.FC = () => {
   const setPlaybackSpeed = useWorkbenchStore((s) => s.setPlaybackSpeed);
   const replayBarOpen = useWorkbenchStore((s) => s.replayBarOpen);
   const setReplayBarOpen = useWorkbenchStore((s) => s.setReplayBarOpen);
+  const syncedCursorEnabled = useWorkbenchStore((s) => s.syncedCursorEnabled);
+  const setSyncedCursorEnabled = useWorkbenchStore((s) => s.setSyncedCursorEnabled);
   const supervisedResult = useWorkbenchStore((s) => s.supervisedResult);
   const pcaResult = useWorkbenchStore((s) => s.pcaResult);
   const setPcaContribution = useWorkbenchStore((s) => s.setPcaContribution);
@@ -342,6 +345,22 @@ export const LiveReplayBar: React.FC = () => {
           </button>
         ))}
       </div>
+
+      {/* Synced Time Cursor Toggle */}
+      <button
+        type="button"
+        onClick={() => setSyncedCursorEnabled(!syncedCursorEnabled)}
+        aria-pressed={syncedCursorEnabled}
+        title="Sync vertical time cursor across P&ID Replay, FDD T²/SPE, Alarm Timeline, and SPC charts"
+        className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors whitespace-nowrap ${
+          syncedCursorEnabled
+            ? 'border-blue-200 bg-blue-50 text-blue-700'
+            : 'border-slate-200 bg-white text-slate-500 hover:text-slate-800'
+        }`}
+      >
+        <Crosshair className="h-3.5 w-3.5" />
+        <span className="hidden xl:inline">Sync Cursor</span>
+      </button>
 
       {/* Live Process Status */}
       <div className="flex items-center gap-2 font-mono tabular-nums text-[11px] whitespace-nowrap shrink-0">

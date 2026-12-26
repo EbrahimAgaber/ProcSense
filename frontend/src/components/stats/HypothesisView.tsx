@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Calculator, CheckCircle2, Play, Scale, XCircle } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
-import type { HypothesisResult, HypothesisTestType, PowerAnalysisResult } from '../../types';
+import type { HypothesisTestType, PowerAnalysisResult } from '../../types';
 import { PlotlyChart } from '../common/PlotlyChart';
 import { TableExportButtons } from '../common/TableExportButtons';
 
@@ -26,6 +26,8 @@ const fmtP = (p: number | null | undefined) => {
 
 export const HypothesisView: React.FC = () => {
   const dataset = useWorkbenchStore((s) => s.dataset);
+  const result = useWorkbenchStore((s) => s.hypothesisResult);
+  const setResult = useWorkbenchStore((s) => s.setHypothesisResult);
   const allCols = useMemo(() => dataset?.columns ?? [], [dataset]);
   const numericCols = useMemo(() => allCols.filter((c) => c.is_numeric).map((c) => c.name), [allCols]);
   const catCols = useMemo(
@@ -44,7 +46,6 @@ export const HypothesisView: React.FC = () => {
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<HypothesisResult | null>(null);
 
   useEffect(() => {
     const cols = dataset?.columns ?? [];
@@ -53,7 +54,6 @@ export const HypothesisView: React.FC = () => {
     setValCol(nums[1] || nums[0] || '');
     setGroupCol(cats[0] || cols[cols.length - 1]?.name || '');
     setSecondCol(nums[2] || nums[0] || '');
-    setResult(null);
     setError(null);
   }, [dataset]);
 

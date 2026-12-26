@@ -70,6 +70,12 @@ import {
 } from './modelRegistry.ts';
 import { SeededRandom } from './mathStats.ts';
 import { applyFormulaColumn } from './formulaEngine.ts';
+import {
+  filterAndDespikeDatasetTable,
+  mergeDatasetTables,
+  resampleDatasetTable,
+  type MergeMode,
+} from './historianTransformService.ts';
 import { computePowerAnalysis, runHypothesisTest } from './hypothesisService.ts';
 import { LiveMonitorHub, type LiveTelemetrySample } from './liveMonitorService.ts';
 import { runGageRRAnalysis } from './msaService.ts';
@@ -78,7 +84,10 @@ import {
   runRegressionAnalysis,
   runSpcAnalysis,
 } from './statsService.ts';
-import { computeAlarmRationalization } from './alarmAnalyticsService.ts';
+import {
+  computeAlarmRationalization,
+  evaluateDatasetAlarmHistory,
+} from './alarmAnalyticsService.ts';
 import {
   assessControlLoopPerformance,
   simulatePidClosedLoop,
@@ -93,6 +102,7 @@ import { SAMPLE_DATA_PATH, store } from './store.ts';
 import type { ProjectSnapshot } from './types.ts';
 import {
   attributeAgreementSchema,
+  alarmAuditSchema,
   batchMpcaSchema,
   capabilityRequestSchema,
   clpmSchema,
@@ -117,6 +127,8 @@ import {
   multiResponseRsmSchema,
   noiseStressTestSchema,
   parseOrThrow,
+  dataFilterSchema,
+  dataResampleSchema,
   pcaContributionSchema,
   pcaRequestSchema,
   pidSimulateSchema,
@@ -507,6 +519,117 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
       next(err);
     }
   });
+
+  router.post('/data/filter', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(dataFilterSchema, req.body);
+      const entry = store.getDataset(body.dataset_id, req.sessionId);
+      const { table, summary } = filterAndDespikeDatasetTable(entry.table, {
+        conditionColumn: body.condition_column,
+        conditionOp: body.condition_op,
+        conditionValue: body.condition_value,
+        trimOutliersSigma: body.trim_outliers_sigma,
+        outlierAction: body.outlier_action,
+        columns: body.columns,
+      });
+      const updated = store.putDataset(entry.filename, table, entry.datasetId, req.sessionId);
+      res.json({
+        ...buildUploadResponse(updated.datasetId, updated.filename, updated.table),
+        transform_summary: summary,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/data/resample', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const body = parseOrThrow(dataResampleSchema, req.body);
+      const entry = store.getDataset(body.dataset_id, req.sessionId);
+      const { table, summary } = resampleDatasetTable(entry.table, {
+        timeColumn: body.time_column,
+        interval: body.interval,
+        aggregation: body.aggregation,
+        fillMode: body.fill_mode,
+      });
+      const updated = store.putDataset(entry.filename, table, entry.datasetId, req.sessionId);
+      res.json({
+        ...buildUploadResponse(updated.datasetId, updated.filename, updated.table),
+        transform_summary: summary,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post(
+    '/data/merge',
+    upload.single('file'),
+    async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        const file = req.file;
+        if (!file || !file.originalname) {
+          throw new ValidationError('Select a second CSV or Excel file to merge.');
+        }
+        const datasetId = String(req.body?.dataset_id ?? '').trim();
+        if (!datasetId) {
+          throw new ValidationError('Missing primary dataset_id.');
+        }
+        const modeRaw = String(req.body?.mode ?? 'columns_by_time').trim();
+        if (
+          modeRaw !== 'columns_by_time' &&
+          modeRaw !== 'columns_by_row' &&
+          modeRaw !== 'append_rows'
+        ) {
+          throw new ValidationError(`Unsupported merge mode '${modeRaw}'.`);
+        }
+        const mode: MergeMode = modeRaw;
+        const primaryTimeCol =
+          typeof req.body?.primary_time_column === 'string' && req.body.primary_time_column.trim()
+            ? req.body.primary_time_column.trim()
+            : undefined;
+        const secondaryTimeCol =
+          typeof req.body?.secondary_time_column === 'string' &&
+          req.body.secondary_time_column.trim()
+            ? req.body.secondary_time_column.trim()
+            : undefined;
+        const tolRaw = req.body?.tolerance;
+        const tolerance =
+          tolRaw !== undefined && tolRaw !== null && String(tolRaw).trim() !== ''
+            ? Number(tolRaw)
+            : undefined;
+        if (tolerance !== undefined && (!Number.isFinite(tolerance) || tolerance < 0)) {
+          throw new ValidationError('Merge tolerance must be a non-negative number.');
+        }
+        const suffix =
+          typeof req.body?.suffix === 'string' && req.body.suffix.trim()
+            ? req.body.suffix.trim().slice(0, 24)
+            : '_2';
+
+        const primaryEntry = store.getDataset(datasetId, req.sessionId);
+        const secondaryTable = await parseUploadedFile(file.originalname, file.buffer);
+        const { table, summary } = mergeDatasetTables(primaryEntry.table, secondaryTable, {
+          mode,
+          primaryTimeCol,
+          secondaryTimeCol: secondaryTimeCol ?? primaryTimeCol,
+          tolerance,
+          suffix,
+        });
+        const updated = store.putDataset(
+          primaryEntry.filename,
+          table,
+          primaryEntry.datasetId,
+          req.sessionId
+        );
+        res.json({
+          ...buildUploadResponse(updated.datasetId, updated.filename, updated.table),
+          transform_summary: summary,
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
 
   // --- FDD endpoints ---
   router.post('/fdd/pca', (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
@@ -1161,6 +1284,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
         plsModelId: body.pls_model_id,
         customTags: body.custom_tags,
         modbusConfig: body.modbus_config,
+        opcuaConfig: body.opcua_config,
       });
       res.json({ stream: summary });
     } catch (err) {
@@ -1284,6 +1408,47 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
           activeAlarms
         );
         res.json(report);
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  router.post(
+    '/analytics/alarm-audit',
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      try {
+        const body = parseOrThrow(alarmAuditSchema, req.body);
+        if (body.stream_id) {
+          const journal = liveHub.getAlarmJournal(body.stream_id, req.sessionId);
+          const activeAlarms = liveHub.getActiveAlarms(body.stream_id, req.sessionId);
+          const report = computeAlarmRationalization(
+            journal.map((j) => ({
+              timestamp: j.triggeredAt,
+              tagId: j.tagId,
+              column: j.column,
+              severity: j.severity,
+              value: j.value,
+              limit: j.limit,
+              message: j.message,
+            })),
+            activeAlarms,
+            { staleThresholdMinutes: body.stale_threshold_minutes }
+          );
+          res.json(report);
+          return;
+        }
+        if (body.dataset_id) {
+          const ds = store.getDataset(body.dataset_id, req.sessionId);
+          const report = evaluateDatasetAlarmHistory(ds.table, body.tag_limits, {
+            deadbandPct: body.deadband_pct,
+            samplePeriodSec: body.sample_period_sec,
+            staleThresholdMinutes: body.stale_threshold_minutes,
+          });
+          res.json(report);
+          return;
+        }
+        throw new ValidationError('Provide either dataset_id or stream_id for ISA-18.2 alarm audit.');
       } catch (err) {
         next(err);
       }

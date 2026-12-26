@@ -46,8 +46,77 @@ export const DEFAULT_PDF_EXPORT_OPTIONS: PDFExportOptions = {
   includeZoneGrid: true,
   includeLegend: true,
   includeStreamTable: true,
-  includeEquipmentIndex: false,
+  includeEquipmentIndex: true,
+  includeCoverPage: false,
+  includeInstrumentIndex: true,
+  includeAnalyticsSummary: false,
+  clientName: '',
+  preparedBy: '',
 };
+
+export interface DeliverableTocEntry {
+  section: string;
+  docNumber: string;
+  title: string;
+  discipline: string;
+}
+
+/**
+ * Pure helper generating the Document Register / Table of Contents for a
+ * multi-page client deliverable PDF package.
+ */
+export function buildDeliverableTocEntries(
+  targetSheets: Array<{
+    name: string;
+    discipline: string;
+    titleBlock: { drawingNumber: string; sheetTitle: string; revision: string };
+  }>,
+  options: PDFExportOptions
+): DeliverableTocEntry[] {
+  const entries: DeliverableTocEntry[] = [];
+  targetSheets.forEach((sh, idx) => {
+    entries.push({
+      section: `1.${idx + 1}`,
+      docNumber: sh.titleBlock.drawingNumber || `DWG-${idx + 1}`,
+      title: sh.titleBlock.sheetTitle || sh.name,
+      discipline: `${sh.discipline.toUpperCase()} · ${sh.titleBlock.revision || 'Rev 0'}`,
+    });
+  });
+  let appIdx = 1;
+  if (options.includeStreamTable) {
+    entries.push({
+      section: `2.${appIdx++}`,
+      docNumber: 'APP-HMB',
+      title: 'Heat & Material Balance (H&MB) Stream Table & Line List',
+      discipline: 'Process',
+    });
+  }
+  if (options.includeEquipmentIndex) {
+    entries.push({
+      section: `2.${appIdx++}`,
+      docNumber: 'APP-EQP',
+      title: 'Equipment & Process Unit Tag Index',
+      discipline: 'Mechanical / Process',
+    });
+  }
+  if (options.includeInstrumentIndex) {
+    entries.push({
+      section: `2.${appIdx++}`,
+      docNumber: 'APP-INS',
+      title: 'ISA-5.1 Instrument Index & ISA-18.2 Alarm Setpoint Schedule',
+      discipline: 'I&C / Automation',
+    });
+  }
+  if (options.includeAnalyticsSummary) {
+    entries.push({
+      section: `2.${appIdx++}`,
+      docNumber: 'APP-ANL',
+      title: 'Process Health, FDD, SPC Capability & Control Loop Executive Summary',
+      discipline: 'Process Analytics',
+    });
+  }
+  return entries;
+}
 
 /**
  * Pure geometry helper: resolves physical page width & height in millimeters.

@@ -597,6 +597,8 @@ export const SPCStatsView: React.FC = () => {
         </div>
         <PlotlyChart
           height={height}
+          syncedCursorX={replayMatch >= 0 ? series.x[replayMatch] : null}
+          syncedCursorLabel={`#${replayIndex}`}
           data={traces}
           layout={{
             xaxis: { title: 'Sample / Time (min)' },

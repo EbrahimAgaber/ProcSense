@@ -29,6 +29,24 @@ export const dataCleanSchema = z.object({
   columns: z.array(z.string().min(1).max(128)).max(250).nullable().optional(),
 });
 
+export const dataFilterSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100),
+  condition_column: z.string().trim().min(1).max(128).nullable().optional(),
+  condition_op: z.enum(['>', '>=', '<', '<=', '==', '!=']).optional().default('>'),
+  condition_value: z.string().max(128).nullable().optional(),
+  trim_outliers_sigma: finiteNumber.min(1.5).max(10).nullable().optional(),
+  outlier_action: z.enum(['clip', 'null', 'drop_rows']).optional().default('clip'),
+  columns: z.array(z.string().min(1).max(128)).max(250).nullable().optional(),
+});
+
+export const dataResampleSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100),
+  time_column: z.string().trim().min(1).max(128),
+  interval: finiteNumber.gt(0, 'Resampling interval must be greater than zero.').max(1e9),
+  aggregation: z.enum(['mean', 'median', 'last', 'min', 'max']).optional().default('mean'),
+  fill_mode: z.enum(['none', 'ffill', 'linear']).optional().default('ffill'),
+});
+
 export const downsampleRequestSchema = z.object({
   columns: z
     .array(z.string().trim().min(1).max(128))
@@ -646,9 +664,31 @@ const modbusTcpConfigSchema = z.object({
   registers: z.array(modbusRegisterTagSchema).min(1).max(100),
 });
 
+const opcuaNodeTagSchema = z.object({
+  tag: z.string().trim().min(1).max(64).refine(assertSafeKey, 'Invalid OPC-UA tag.'),
+  nodeId: z.string().trim().min(1).max(160),
+  scale: z.number().finite().optional().default(1),
+  offset: z.number().finite().optional().default(0),
+});
+
+const opcuaRestConfigSchema = z.object({
+  endpointUrl: z.string().trim().min(1).max(500),
+  pollIntervalMs: z.number().int().min(250).max(30000).optional().default(1000),
+  timeoutMs: z.number().int().min(300).max(15000).optional().default(2500),
+  bearerToken: z.string().max(500).optional(),
+  nodes: z.array(opcuaNodeTagSchema).min(1).max(100),
+});
+
 export const createLiveStreamSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
-  kind: z.enum(['simulator_cstr', 'simulator_column', 'simulator_flowsheet', 'http_push', 'modbus_tcp']),
+  kind: z.enum([
+    'simulator_cstr',
+    'simulator_column',
+    'simulator_flowsheet',
+    'http_push',
+    'modbus_tcp',
+    'opcua_rest',
+  ]),
   interval_ms: z.number().int().min(250).max(30000).optional().default(1000),
   max_buffer: z.number().int().min(100).max(20000).optional().default(2000),
   alarm_limits: z.array(tagAlarmLimitSchema).max(200).optional().default([]),
@@ -656,6 +696,16 @@ export const createLiveStreamSchema = z.object({
   pls_model_id: z.string().trim().min(1).max(100).nullable().optional(),
   custom_tags: z.array(customFlowsheetTagSchema).min(1).max(100).optional(),
   modbus_config: modbusTcpConfigSchema.optional(),
+  opcua_config: opcuaRestConfigSchema.optional(),
+});
+
+export const alarmAuditSchema = z.object({
+  dataset_id: z.string().trim().min(1).max(100).optional(),
+  stream_id: z.string().trim().min(1).max(100).optional(),
+  tag_limits: z.array(tagAlarmLimitSchema).max(200).optional().default([]),
+  deadband_pct: finiteNumber.min(0).max(20).optional().default(1.0),
+  sample_period_sec: finiteNumber.min(1).max(3600).optional().default(60),
+  stale_threshold_minutes: finiteNumber.min(1).max(1440).optional().default(60),
 });
 
 const liveSampleItemSchema = z.object({

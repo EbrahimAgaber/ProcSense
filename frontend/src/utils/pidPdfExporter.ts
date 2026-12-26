@@ -1,22 +1,95 @@
 import { getNodesBounds, getViewportForBounds } from '@xyflow/react';
 import type { FlowsheetSheet, PDFExportOptions, TagSpec } from '../types';
 import {
+  buildDeliverableTocEntries,
   computeTileSlices,
   DEFAULT_PDF_EXPORT_OPTIONS,
   PDF_PAGE_PRESET_LIST,
   resolvePageDimensionsMm,
+  type DeliverableTocEntry,
   type PageSizeMm,
   type TileSlice,
 } from './pidPdfGeometry';
+import {
+  convertMeasurementToSystem,
+  convertUnitValue,
+  UNIT_SYSTEM_MAP,
+  type UnitSystem,
+} from './unitConversion';
+import {
+  hexToRgbTuple,
+  validateSafeLogoDataUrl,
+  type CompanyBrandingConfig,
+} from './titleBlockPresets';
+
+function detectJsPdfImageFormat(dataUrl: string): 'PNG' | 'JPEG' | 'WEBP' {
+  if (/^data:image\/jpe?g;base64,/i.test(dataUrl)) return 'JPEG';
+  if (/^data:image\/webp;base64,/i.test(dataUrl)) return 'WEBP';
+  return 'PNG';
+}
+
+function safeAddBrandingLogo(
+  pdf: import('jspdf').jsPDF,
+  logoDataUrl: string | null | undefined,
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): boolean {
+  const check = validateSafeLogoDataUrl(logoDataUrl);
+  if (!check.ok || !check.sanitized) return false;
+  try {
+    pdf.addImage(
+      check.sanitized,
+      detectJsPdfImageFormat(check.sanitized),
+      x,
+      y,
+      w,
+      h,
+      undefined,
+      'FAST'
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export {
+  buildDeliverableTocEntries,
   computeTileSlices,
   DEFAULT_PDF_EXPORT_OPTIONS,
   PDF_PAGE_PRESET_LIST,
   resolvePageDimensionsMm,
+  type DeliverableTocEntry,
   type PageSizeMm,
   type TileSlice,
 };
+
+export interface ClientDeliverableAnalyticsSummary {
+  datasetFilename?: string;
+  datasetRows?: number;
+  datasetCols?: number;
+  badQualityCount?: number;
+  frozenColumns?: string[];
+  pcaComponents?: number;
+  pcaVariancePct?: number;
+  pcaT2AlarmRatePct?: number;
+  plsTarget?: string;
+  plsR2?: number;
+  plsRmse?: number;
+  spcColumn?: string;
+  spcOocCount?: number;
+  cpk?: number | null;
+  ppk?: number | null;
+  pidGainMarginDb?: number | null;
+  pidPhaseMarginDeg?: number | null;
+  clpmHarrisIndex?: number;
+  clpmVerdict?: string;
+  rsmResponseName?: string;
+  rsmR2?: number;
+  rsmOptimumPredicted?: number;
+}
 
 function computeSheetContentBounds(sheet: FlowsheetSheet): {
   x: number;
@@ -104,7 +177,8 @@ function drawEngineeringFrame(
   opts: PDFExportOptions,
   sheetNum: number,
   totalSheets: number,
-  tileNote?: string
+  tileNote?: string,
+  companyBranding?: CompanyBrandingConfig
 ): { drawX: number; drawY: number; drawW: number; drawH: number } {
   const outerMargin = Math.max(8, Math.min(14, pageW * 0.028));
   const zoneBand = opts.includeZoneGrid ? 5.5 : 0;
@@ -166,8 +240,13 @@ function drawEngineeringFrame(
     const tbY = innerBottom - tbH;
     reservedBottom = tbH + 3;
 
+    const accentRgb = hexToRgbTuple(companyBranding?.accentColor || '#1E40AF');
+
     pdf.setFillColor(248, 250, 252);
     pdf.rect(tbX, tbY, tbW, tbH, 'F');
+    // Top brand accent stripe
+    pdf.setFillColor(accentRgb[0], accentRgb[1], accentRgb[2]);
+    pdf.rect(tbX, tbY, tbW, 1.3, 'F');
     pdf.setDrawColor(15, 23, 42);
     pdf.setLineWidth(0.45);
     pdf.rect(tbX, tbY, tbW, tbH);
@@ -185,14 +264,37 @@ function drawEngineeringFrame(
     pdf.line(tbX + col1W + col2W, tbY + row1H, tbX + col1W + col2W, tbY + tbH);
 
     const tb = sheet.titleBlock;
-    // Row 1: Plant Name + Discipline Badge
+    // Optional company logo bay inside Row 1 left
+    let row1TextOffset = 2.5;
+    if (companyBranding?.logoDataUrl) {
+      const logoBoxW = Math.min(18, tbW * 0.16);
+      const logoBoxH = Math.max(4, row1H - 2.6);
+      pdf.setFillColor(255, 255, 255);
+      pdf.rect(tbX + 1.4, tbY + 1.7, logoBoxW, logoBoxH, 'F');
+      const rendered = safeAddBrandingLogo(
+        pdf,
+        companyBranding.logoDataUrl,
+        tbX + 1.8,
+        tbY + 2.0,
+        logoBoxW - 0.8,
+        logoBoxH - 0.6
+      );
+      if (rendered) {
+        row1TextOffset = logoBoxW + 3.2;
+      }
+    }
+
+    // Row 1: Plant Name + Company/Discipline Badge
     pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(7.5);
+    pdf.setFontSize(7.4);
     pdf.setTextColor(15, 23, 42);
-    pdf.text(tb.plantName.slice(0, 62), tbX + 2.5, tbY + row1H * 0.62);
-    pdf.setFontSize(6.5);
-    pdf.setTextColor(29, 78, 216);
-    pdf.text(`PROCSENSE · ${sheet.discipline.toUpperCase()}`, tbX + tbW - 2.5, tbY + row1H * 0.62, {
+    pdf.text(tb.plantName.slice(0, 48), tbX + row1TextOffset, tbY + row1H * 0.66);
+    pdf.setFontSize(6.2);
+    pdf.setTextColor(accentRgb[0], accentRgb[1], accentRgb[2]);
+    const brandTag = (companyBranding?.companyName?.trim() || 'PROCSENSE')
+      .toUpperCase()
+      .slice(0, 26);
+    pdf.text(`${brandTag} · ${sheet.discipline.toUpperCase()}`, tbX + tbW - 2.2, tbY + row1H * 0.66, {
       align: 'right',
     });
 
@@ -290,12 +392,213 @@ function drawEngineeringFrame(
   };
 }
 
+function drawClientCoverPage(
+  pdf: import('jspdf').jsPDF,
+  pageW: number,
+  pageH: number,
+  targetSheets: FlowsheetSheet[],
+  options: PDFExportOptions,
+  unitSystem: UnitSystem,
+  projectName?: string,
+  companyBranding?: CompanyBrandingConfig
+): void {
+  const margin = 14;
+  const usableW = pageW - margin * 2;
+  const firstTb = targetSheets[0]?.titleBlock;
+  const unitMeta = UNIT_SYSTEM_MAP[unitSystem];
+  const toc = buildDeliverableTocEntries(targetSheets, options);
+  const accentRgb = hexToRgbTuple(companyBranding?.accentColor || '#1E40AF');
+
+  // Outer engineering border
+  pdf.setDrawColor(15, 23, 42);
+  pdf.setLineWidth(0.55);
+  pdf.rect(margin, margin, usableW, pageH - margin * 2);
+
+  // Top dark-slate executive header band with company accent stripe
+  const bandH = Math.min(46, pageH * 0.2);
+  pdf.setFillColor(15, 23, 42);
+  pdf.rect(margin, margin, usableW, bandH, 'F');
+  pdf.setFillColor(accentRgb[0], accentRgb[1], accentRgb[2]);
+  pdf.rect(margin, margin + bandH - 2.2, usableW, 2.2, 'F');
+
+  // Optional Company Logo badge on top-right of executive cover band
+  const hasLogo = Boolean(companyBranding?.logoDataUrl);
+  if (hasLogo && companyBranding?.logoDataUrl) {
+    const logoBadgeW = Math.min(42, usableW * 0.18);
+    const logoBadgeH = Math.min(24, bandH - 12);
+    const lx = margin + usableW - logoBadgeW - 7;
+    const ly = margin + (bandH - 2.2 - logoBadgeH) / 2;
+    pdf.setFillColor(255, 255, 255);
+    pdf.roundedRect(lx, ly, logoBadgeW, logoBadgeH, 1.5, 1.5, 'F');
+    safeAddBrandingLogo(
+      pdf,
+      companyBranding.logoDataUrl,
+      lx + 2,
+      ly + 2,
+      logoBadgeW - 4,
+      logoBadgeH - 4
+    );
+  }
+
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(8);
+  pdf.setTextColor(147, 197, 253);
+  const kickerOrg = companyBranding?.companyName?.trim()
+    ? `${companyBranding.companyName.trim().toUpperCase()}  ·  ENGINEERING DELIVERABLE TRANSMITTAL`
+    : 'ENGINEERING DELIVERABLE TRANSMITTAL PACKAGE';
+  pdf.text(kickerOrg.slice(0, hasLogo ? 74 : 96), margin + 8, margin + 12);
+
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(18);
+  pdf.setTextColor(255, 255, 255);
+  const titleText = (projectName || firstTb?.plantName || 'Process Engineering Package').slice(
+    0,
+    hasLogo ? 48 : 68
+  );
+  pdf.text(titleText, margin + 8, margin + 24);
+
+  pdf.setFont('helvetica', 'normal');
+  pdf.setFontSize(9.5);
+  pdf.setTextColor(203, 213, 225);
+  const clientLine = options.clientName?.trim()
+    ? `Client / Plant: ${options.clientName.trim()}  ·  Unit Set: ${unitMeta.label} (${unitMeta.summary})`
+    : `Plant: ${firstTb?.plantName || 'Process Complex'}  ·  Unit Set: ${unitMeta.label} (${unitMeta.summary})`;
+  pdf.text(clientLine.slice(0, hasLogo ? 90 : 115), margin + 8, margin + 34);
+
+  // Metadata strip below header
+  let y = margin + bandH + 8;
+  const metaCards = [
+    { label: 'DOCUMENT REVISION', val: firstTb?.revision || 'Rev 0' },
+    { label: 'ISSUE DATE', val: firstTb?.issueDate || new Date().toISOString().slice(0, 10) },
+    { label: 'UNIT SYSTEM', val: `${unitMeta.shortLabel} (${unitMeta.defaults.temperature}, ${unitMeta.defaults.pressure})` },
+    { label: 'PACKAGE SCOPE', val: `${targetSheets.length} Drawing${targetSheets.length === 1 ? '' : 's'} · ${toc.length} Sections` },
+  ];
+  const cardGap = 4;
+  const cardW = (usableW - 16 - cardGap * 3) / 4;
+  metaCards.forEach((mc, idx) => {
+    const cx = margin + 8 + idx * (cardW + cardGap);
+    pdf.setFillColor(248, 250, 252);
+    pdf.setDrawColor(203, 213, 225);
+    pdf.setLineWidth(0.25);
+    pdf.rect(cx, y, cardW, 15, 'FD');
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(6);
+    pdf.setTextColor(100, 116, 139);
+    pdf.text(mc.label, cx + 3, y + 5.2);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(8.5);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text(mc.val.slice(0, 34), cx + 3, y + 11.4);
+  });
+
+  // Document Register / Table of Contents
+  y += 23;
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(10.5);
+  pdf.setTextColor(15, 23, 42);
+  pdf.text('Document Register & Table of Contents', margin + 8, y);
+  y += 4;
+
+  const tableW = usableW - 16;
+  const tocCols = [
+    { key: 'section', label: 'Sec.', w: tableW * 0.08 },
+    { key: 'docNumber', label: 'Document / Drawing No.', w: tableW * 0.22 },
+    { key: 'title', label: 'Document Title', w: tableW * 0.48 },
+    { key: 'discipline', label: 'Discipline / Rev', w: tableW * 0.22 },
+  ] as const;
+
+  pdf.setFillColor(241, 245, 249);
+  pdf.setDrawColor(148, 163, 184);
+  pdf.rect(margin + 8, y, tableW, 7, 'FD');
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(7.2);
+  pdf.setTextColor(30, 41, 59);
+  let tx = margin + 8;
+  for (const col of tocCols) {
+    pdf.text(col.label, tx + 2, y + 4.7);
+    tx += col.w;
+  }
+  y += 7;
+
+  pdf.setFont('helvetica', 'normal');
+  pdf.setFontSize(7.2);
+  const maxTocY = pageH - margin - 34;
+  for (let i = 0; i < toc.length && y + 6.5 <= maxTocY; i++) {
+    const row = toc[i];
+    if (i % 2 === 1) {
+      pdf.setFillColor(248, 250, 252);
+      pdf.rect(margin + 8, y, tableW, 6.5, 'F');
+    }
+    pdf.setDrawColor(226, 232, 240);
+    pdf.line(margin + 8, y + 6.5, margin + 8 + tableW, y + 6.5);
+    let cx = margin + 8;
+    pdf.setTextColor(15, 23, 42);
+    for (const col of tocCols) {
+      pdf.text(String(row[col.key]).slice(0, 64), cx + 2, y + 4.5);
+      cx += col.w;
+    }
+    y += 6.5;
+  }
+
+  // Sign-off Block at Bottom of Cover Sheet
+  const signY = pageH - margin - 24;
+  const signW = usableW - 16;
+  const signCols = [
+    {
+      label: 'PREPARED BY',
+      value:
+        options.preparedBy?.trim() ||
+        companyBranding?.defaultDrawnBy?.trim() ||
+        firstTb?.drawnBy ||
+        'Process Engineer',
+    },
+    {
+      label: 'CHECKED BY',
+      value: firstTb?.checkedBy || companyBranding?.defaultCheckedBy || 'Lead Process Eng.',
+    },
+    {
+      label: 'APPROVED BY',
+      value: firstTb?.approvedBy || companyBranding?.defaultApprovedBy || 'Plant Engineering Mgr.',
+    },
+    { label: 'STATUS', value: 'ISSUED FOR ENGINEERING REVIEW' },
+  ];
+  const scW = signW / 4;
+  pdf.setDrawColor(148, 163, 184);
+  pdf.setLineWidth(0.3);
+  pdf.rect(margin + 8, signY, signW, 16);
+  signCols.forEach((sc, idx) => {
+    const sx = margin + 8 + idx * scW;
+    if (idx > 0) pdf.line(sx, signY, sx, signY + 16);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(5.8);
+    pdf.setTextColor(100, 116, 139);
+    pdf.text(sc.label, sx + 2.5, signY + 5);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(7.6);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text(sc.value.slice(0, 32), sx + 2.5, signY + 12);
+  });
+}
+
+function formatConvertedNumber(
+  value: number | null | undefined,
+  fromUnit: string,
+  toUnit: string
+): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  const conv = convertUnitValue(value, fromUnit, toUnit);
+  const v = conv === null ? value : conv;
+  return v.toFixed(Math.abs(v) < 10 ? 2 : 1);
+}
+
 function appendStreamTablePages(
   pdf: import('jspdf').jsPDF,
   pageW: number,
   pageH: number,
-  sheets: FlowsheetSheet[]
+  sheets: FlowsheetSheet[],
+  unitSystem: UnitSystem
 ): void {
+  const unitMeta = UNIT_SYSTEM_MAP[unitSystem];
   const rows: Array<{
     drawing: string;
     streamNo: string;
@@ -322,9 +625,9 @@ function appendStreamTablePages(
         name: s.name ?? '—',
         fromTo: `${nodeMap.get(e.source) ?? e.source} -> ${nodeMap.get(e.target) ?? e.target}`,
         phase: s.phase ?? '—',
-        flow: s.massFlowKgH !== null && s.massFlowKgH !== undefined ? String(s.massFlowKgH) : '—',
-        temp: s.temperatureC !== null && s.temperatureC !== undefined ? String(s.temperatureC) : '—',
-        press: s.pressureBar !== null && s.pressureBar !== undefined ? String(s.pressureBar) : '—',
+        flow: formatConvertedNumber(s.massFlowKgH, 'kg/h', unitMeta.defaults.mass_flow),
+        temp: formatConvertedNumber(s.temperatureC, '°C', unitMeta.defaults.temperature),
+        press: formatConvertedNumber(s.pressureBar, 'bar', unitMeta.defaults.pressure),
         comp: s.compositionSummary ?? '—',
         lineNo: s.lineNumber ?? '—',
       });
@@ -340,9 +643,9 @@ function appendStreamTablePages(
     { key: 'name', label: 'Description', w: usableW * 0.16 },
     { key: 'fromTo', label: 'From -> To', w: usableW * 0.13 },
     { key: 'phase', label: 'Phase', w: usableW * 0.07 },
-    { key: 'flow', label: 'Flow (kg/h)', w: usableW * 0.08 },
-    { key: 'temp', label: 'T (°C)', w: usableW * 0.06 },
-    { key: 'press', label: 'P (bar)', w: usableW * 0.06 },
+    { key: 'flow', label: `Flow (${unitMeta.defaults.mass_flow})`, w: usableW * 0.08 },
+    { key: 'temp', label: `T (${unitMeta.defaults.temperature})`, w: usableW * 0.06 },
+    { key: 'press', label: `P (${unitMeta.defaults.pressure})`, w: usableW * 0.06 },
     { key: 'comp', label: 'Composition', w: usableW * 0.15 },
     { key: 'lineNo', label: 'Line No.', w: usableW * 0.12 },
   ] as const;
@@ -356,7 +659,11 @@ function appendStreamTablePages(
     pdf.setFont('helvetica', 'normal');
     pdf.setFontSize(7.5);
     pdf.setTextColor(100, 116, 139);
-    pdf.text(`ProcSense Engineering Package · ${rows.length} documented process/utility streams`, margin, margin + 9.5);
+    pdf.text(
+      `ProcSense Engineering Package · ${rows.length} documented streams · Unit Set: ${unitMeta.label}`,
+      margin,
+      margin + 9.5
+    );
 
     let x = margin;
     const headerY = margin + 13;
@@ -488,23 +795,309 @@ function appendEquipmentIndexPages(
   }
 }
 
+function appendInstrumentIndexPages(
+  pdf: import('jspdf').jsPDF,
+  pageW: number,
+  pageH: number,
+  sheets: FlowsheetSheet[],
+  tagRegistry: Record<string, TagSpec>,
+  unitSystem: UnitSystem
+): void {
+  const unitMeta = UNIT_SYSTEM_MAP[unitSystem];
+  const entries: Array<{
+    drawing: string;
+    tagId: string;
+    isaClass: string;
+    desc: string;
+    mappedCol: string;
+    units: string;
+    normalRange: string;
+    alarms: string;
+  }> = [];
+
+  for (const sh of sheets) {
+    for (const n of sh.nodes) {
+      if (
+        n.data.kind !== 'sensor' &&
+        n.data.kind !== 'controller' &&
+        n.data.kind !== 'valve' &&
+        n.data.kind !== 'mfc' &&
+        n.data.kind !== 'gcAnalyzer'
+      ) {
+        continue;
+      }
+      const spec = tagRegistry[n.data.tagId];
+      const nativeUnits = spec?.units ?? '';
+      const convVal = (v: number | undefined): string | null => {
+        if (v === undefined || !Number.isFinite(v)) return null;
+        const c = convertMeasurementToSystem(v, nativeUnits, unitSystem);
+        if (c.value === null) return null;
+        return c.value.toFixed(Math.abs(c.value) < 10 ? 2 : 1);
+      };
+      const displayUnits = nativeUnits
+        ? convertMeasurementToSystem(0, nativeUnits, unitSystem).unit
+        : '—';
+
+      const normLo = convVal(spec?.normalMin);
+      const normHi = convVal(spec?.normalMax);
+      const normalRange = normLo && normHi ? `${normLo} – ${normHi}` : '—';
+
+      const alarmParts: string[] = [];
+      const ll = convVal(spec?.lolo);
+      const lo = convVal(spec?.lo);
+      const hi = convVal(spec?.hi);
+      const hh = convVal(spec?.hihi);
+      if (ll) alarmParts.push(`LL:${ll}`);
+      if (lo) alarmParts.push(`L:${lo}`);
+      if (hi) alarmParts.push(`H:${hi}`);
+      if (hh) alarmParts.push(`HH:${hh}`);
+
+      entries.push({
+        drawing: sh.titleBlock.drawingNumber,
+        tagId: n.data.tagId,
+        isaClass: spec?.instrumentClass || n.data.kind.toUpperCase(),
+        desc: spec?.description || n.data.label,
+        mappedCol: spec?.mappedColumn || 'Unmapped',
+        units: displayUnits || '—',
+        normalRange,
+        alarms: alarmParts.length > 0 ? alarmParts.join(' / ') : '—',
+      });
+    }
+  }
+  if (entries.length === 0) return;
+
+  const margin = 12;
+  const usableW = pageW - margin * 2;
+  const cols = [
+    { key: 'drawing', label: 'Drawing', w: usableW * 0.1 },
+    { key: 'tagId', label: 'ISA Tag', w: usableW * 0.1 },
+    { key: 'isaClass', label: 'Class', w: usableW * 0.06 },
+    { key: 'desc', label: 'Service Description', w: usableW * 0.22 },
+    { key: 'mappedCol', label: 'Historian Tag', w: usableW * 0.12 },
+    { key: 'units', label: 'Units', w: usableW * 0.07 },
+    { key: 'normalRange', label: 'Normal Band', w: usableW * 0.12 },
+    { key: 'alarms', label: 'ISA-18.2 Alarm Setpoints', w: usableW * 0.21 },
+  ] as const;
+
+  const drawHeader = () => {
+    pdf.addPage([pageW, pageH], pageW >= pageH ? 'landscape' : 'portrait');
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(11);
+    pdf.setTextColor(15, 23, 42);
+    pdf.text('ISA-5.1 Instrument Index & Alarm Setpoint Schedule', margin, margin + 5);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(7.5);
+    pdf.setTextColor(100, 116, 139);
+    pdf.text(
+      `${entries.length} instruments / final elements · Displayed in ${unitMeta.label} (${unitMeta.summary})`,
+      margin,
+      margin + 9.5
+    );
+    let x = margin;
+    const hy = margin + 13;
+    pdf.setFillColor(241, 245, 249);
+    pdf.rect(margin, hy, usableW, 6.5, 'F');
+    pdf.setDrawColor(148, 163, 184);
+    pdf.rect(margin, hy, usableW, 6.5);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(6.6);
+    pdf.setTextColor(30, 41, 59);
+    for (const c of cols) {
+      pdf.text(c.label, x + 1.5, hy + 4.4);
+      x += c.w;
+    }
+    return hy + 6.5;
+  };
+
+  let y = drawHeader();
+  const rowH = 6.0;
+  pdf.setFont('helvetica', 'normal');
+  pdf.setFontSize(6.5);
+
+  for (let i = 0; i < entries.length; i++) {
+    if (y + rowH > pageH - margin) {
+      y = drawHeader();
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(6.5);
+    }
+    if (i % 2 === 1) {
+      pdf.setFillColor(248, 250, 252);
+      pdf.rect(margin, y, usableW, rowH, 'F');
+    }
+    let x = margin;
+    pdf.setTextColor(15, 23, 42);
+    const item = entries[i];
+    for (const c of cols) {
+      pdf.text(String(item[c.key]).slice(0, 38), x + 1.5, y + 4.1);
+      x += c.w;
+    }
+    pdf.setDrawColor(226, 232, 240);
+    pdf.line(margin, y + rowH, margin + usableW, y + rowH);
+    y += rowH;
+  }
+}
+
+function appendAnalyticsSummaryPages(
+  pdf: import('jspdf').jsPDF,
+  pageW: number,
+  pageH: number,
+  summary: ClientDeliverableAnalyticsSummary | undefined
+): void {
+  if (!summary) return;
+  const rows: Array<{ domain: string; metric: string; value: string; note: string }> = [];
+
+  if (summary.datasetFilename) {
+    rows.push({
+      domain: 'Historian QA',
+      metric: 'Active Dataset',
+      value: `${summary.datasetFilename} (${summary.datasetRows ?? 0} rows × ${summary.datasetCols ?? 0} cols)`,
+      note:
+        (summary.badQualityCount ?? 0) > 0 || (summary.frozenColumns?.length ?? 0) > 0
+          ? `Bad tokens: ${summary.badQualityCount ?? 0}; Frozen tags: ${summary.frozenColumns?.join(', ') || 'None'}`
+          : 'Clean historian table',
+    });
+  }
+  if (summary.pcaComponents !== undefined) {
+    rows.push({
+      domain: 'Multivariate FDD',
+      metric: 'PCA / DPCA Model',
+      value: `${summary.pcaComponents} PCs (${(summary.pcaVariancePct ?? 0).toFixed(1)}% variance)`,
+      note:
+        summary.pcaT2AlarmRatePct !== undefined
+          ? `T² alarm rate: ${summary.pcaT2AlarmRatePct.toFixed(1)}%`
+          : 'Hotelling T² & SPE limits calibrated',
+    });
+  }
+  if (summary.plsTarget) {
+    rows.push({
+      domain: 'Soft Sensor (PLS)',
+      metric: `Target: ${summary.plsTarget}`,
+      value: `R² = ${(summary.plsR2 ?? 0).toFixed(3)} · RMSE = ${(summary.plsRmse ?? 0).toFixed(4)}`,
+      note: 'NIPALS latent variable soft sensor',
+    });
+  }
+  if (summary.spcColumn) {
+    rows.push({
+      domain: 'Quality & SPC',
+      metric: `Tag: ${summary.spcColumn}`,
+      value: `OOC Alerts: ${summary.spcOocCount ?? 0} · Cpk: ${summary.cpk != null ? summary.cpk.toFixed(2) : '—'} · Ppk: ${summary.ppk != null ? summary.ppk.toFixed(2) : '—'}`,
+      note:
+        summary.cpk != null && summary.cpk >= 1.33
+          ? 'Capable process (Cpk ≥ 1.33)'
+          : 'Review centering / process spread',
+    });
+  }
+  if (summary.pidGainMarginDb !== undefined || summary.clpmHarrisIndex !== undefined) {
+    rows.push({
+      domain: 'Control Loop Lab',
+      metric: 'Stability & CLPM',
+      value: `GM: ${summary.pidGainMarginDb != null ? `${summary.pidGainMarginDb.toFixed(1)} dB` : '—'} · PM: ${summary.pidPhaseMarginDeg != null ? `${summary.pidPhaseMarginDeg.toFixed(1)}°` : '—'} · Harris η: ${summary.clpmHarrisIndex != null ? summary.clpmHarrisIndex.toFixed(2) : '—'}`,
+      note: summary.clpmVerdict || 'Closed-loop Bode & Harris performance benchmark',
+    });
+  }
+  if (summary.rsmResponseName) {
+    rows.push({
+      domain: 'DOE & RSM',
+      metric: `Response: ${summary.rsmResponseName}`,
+      value: `R² = ${(summary.rsmR2 ?? 0).toFixed(3)} · Optimum = ${(summary.rsmOptimumPredicted ?? 0).toFixed(3)}`,
+      note: 'Second-order RSM response optimization',
+    });
+  }
+
+  if (rows.length === 0) {
+    rows.push({
+      domain: 'Analytics Status',
+      metric: 'No Models Executed Yet',
+      value: '—',
+      note: 'Run PCA, PLS, SPC, Control Lab, or DOE/RSM to populate quantitative KPIs here.',
+    });
+  }
+
+  const margin = 12;
+  const usableW = pageW - margin * 2;
+  pdf.addPage([pageW, pageH], pageW >= pageH ? 'landscape' : 'portrait');
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(11);
+  pdf.setTextColor(15, 23, 42);
+  pdf.text('Process Health, Fault Diagnosis & Capability Executive Appendix', margin, margin + 5);
+  pdf.setFont('helvetica', 'normal');
+  pdf.setFontSize(7.5);
+  pdf.setTextColor(100, 116, 139);
+  pdf.text('Consolidated quantitative findings from ProcSense FDD, SPC, Control Lab & DOE/RSM', margin, margin + 9.5);
+
+  const cols = [
+    { key: 'domain', label: 'Engineering Domain', w: usableW * 0.18 },
+    { key: 'metric', label: 'Study / Tag', w: usableW * 0.2 },
+    { key: 'value', label: 'Key Quantitative Result', w: usableW * 0.34 },
+    { key: 'note', label: 'Engineering Assessment', w: usableW * 0.28 },
+  ] as const;
+
+  let y = margin + 14;
+  pdf.setFillColor(241, 245, 249);
+  pdf.setDrawColor(148, 163, 184);
+  pdf.rect(margin, y, usableW, 6.8, 'FD');
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(7);
+  pdf.setTextColor(30, 41, 59);
+  let x = margin;
+  for (const c of cols) {
+    pdf.text(c.label, x + 2, y + 4.6);
+    x += c.w;
+  }
+  y += 6.8;
+
+  pdf.setFont('helvetica', 'normal');
+  pdf.setFontSize(6.8);
+  const rowH = 7.5;
+  rows.forEach((r, idx) => {
+    if (idx % 2 === 1) {
+      pdf.setFillColor(248, 250, 252);
+      pdf.rect(margin, y, usableW, rowH, 'F');
+    }
+    pdf.setDrawColor(226, 232, 240);
+    pdf.line(margin, y + rowH, margin + usableW, y + rowH);
+    let cx = margin;
+    pdf.setTextColor(15, 23, 42);
+    for (const c of cols) {
+      pdf.text(String(r[c.key]).slice(0, 62), cx + 2, y + 4.9);
+      cx += c.w;
+    }
+    y += rowH;
+  });
+}
+
 export interface ExportPlantPdfParams {
   sheets: FlowsheetSheet[];
   activeSheetId: string;
   tagRegistry: Record<string, TagSpec>;
   options: PDFExportOptions;
+  unitSystem?: UnitSystem;
+  projectName?: string;
+  companyBranding?: CompanyBrandingConfig;
+  analyticsSummary?: ClientDeliverableAnalyticsSummary;
   getViewportElement: () => HTMLElement | null;
   switchToSheetAndWait: (sheetId: string) => Promise<void>;
 }
 
 /**
  * Full-bounds printable PDF generator supporting A4/A3/A2/A1/ANSI/Custom sizes,
- * ISO/ASME borders & title blocks, multi-sheet drawing packs, poster tiling,
- * and H&MB Stream Table / Equipment Index appendices.
+ * executive client cover page + TOC, ISO/ASME borders & title blocks, multi-sheet drawing packs,
+ * poster tiling, unit-converted H&MB Stream Table, Equipment & ISA-5.1 Instrument schedules,
+ * and Process Health Analytics executive appendix.
  */
 export async function exportPlantFlowsheetPdf(params: ExportPlantPdfParams): Promise<void> {
-  const { sheets, activeSheetId, tagRegistry, options, getViewportElement, switchToSheetAndWait } =
-    params;
+  const {
+    sheets,
+    activeSheetId,
+    tagRegistry,
+    options,
+    unitSystem = 'metric',
+    projectName,
+    companyBranding,
+    analyticsSummary,
+    getViewportElement,
+    switchToSheetAndWait,
+  } = params;
   const pageSize = resolvePageDimensionsMm(options);
   const { jsPDF } = await import('jspdf');
 
@@ -522,6 +1115,20 @@ export async function exportPlantFlowsheetPdf(params: ExportPlantPdfParams): Pro
 
   const pxPerMm = options.dpi / 25.4;
   let isFirstPage = true;
+
+  if (options.includeCoverPage) {
+    drawClientCoverPage(
+      pdf,
+      pageSize.widthMm,
+      pageSize.heightMm,
+      targetSheets,
+      options,
+      unitSystem,
+      projectName,
+      companyBranding
+    );
+    isFirstPage = false;
+  }
 
   for (let sIdx = 0; sIdx < targetSheets.length; sIdx++) {
     const sheet = targetSheets[sIdx];
@@ -573,7 +1180,8 @@ export async function exportPlantFlowsheetPdf(params: ExportPlantPdfParams): Pro
           options,
           sIdx + 1,
           targetSheets.length,
-          slice.label
+          slice.label,
+          companyBranding
         );
         const tileUrl = await capturePosterTilePng(vpEl, posterViewport, slice);
         const scale = Math.min(box.drawW / slice.srcW, box.drawH / slice.srcH);
@@ -596,7 +1204,9 @@ export async function exportPlantFlowsheetPdf(params: ExportPlantPdfParams): Pro
         sheet,
         options,
         sIdx + 1,
-        targetSheets.length
+        targetSheets.length,
+        undefined,
+        companyBranding
       );
       const captureW = Math.round(box.drawW * pxPerMm);
       const captureH = Math.round(box.drawH * pxPerMm);
@@ -611,10 +1221,23 @@ export async function exportPlantFlowsheetPdf(params: ExportPlantPdfParams): Pro
   }
 
   if (options.includeStreamTable) {
-    appendStreamTablePages(pdf, pageSize.widthMm, pageSize.heightMm, targetSheets);
+    appendStreamTablePages(pdf, pageSize.widthMm, pageSize.heightMm, targetSheets, unitSystem);
   }
   if (options.includeEquipmentIndex) {
     appendEquipmentIndexPages(pdf, pageSize.widthMm, pageSize.heightMm, targetSheets, tagRegistry);
+  }
+  if (options.includeInstrumentIndex) {
+    appendInstrumentIndexPages(
+      pdf,
+      pageSize.widthMm,
+      pageSize.heightMm,
+      targetSheets,
+      tagRegistry,
+      unitSystem
+    );
+  }
+  if (options.includeAnalyticsSummary) {
+    appendAnalyticsSummaryPages(pdf, pageSize.widthMm, pageSize.heightMm, analyticsSummary);
   }
 
   // Restore original active sheet if we switched during all-sheets export
@@ -622,8 +1245,9 @@ export async function exportPlantFlowsheetPdf(params: ExportPlantPdfParams): Pro
     await switchToSheetAndWait(activeSheetId);
   }
 
-  const baseName =
-    options.mode === 'all-sheets'
+  const baseName = options.includeCoverPage
+    ? `procsense_client_deliverable_${options.preset}`
+    : options.mode === 'all-sheets'
       ? `plant_drawing_pack_${options.preset}`
       : `${(targetSheets[0]?.titleBlock.drawingNumber || 'pid_flowsheet').replace(/[^a-zA-Z0-9._-]/g, '_')}_${options.preset}`;
   pdf.save(`${baseName}.pdf`);

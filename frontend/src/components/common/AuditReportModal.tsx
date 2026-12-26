@@ -66,19 +66,22 @@ export const AuditReportModal: React.FC<AuditReportModalProps> = ({ open, onClos
   const doeFactors = useWorkbenchStore((s) => s.doeFactors);
   const rsmResult = useWorkbenchStore((s) => s.rsmResult);
   const multiRsmResult = useWorkbenchStore((s) => s.multiRsmResult);
+  const companyBranding = useWorkbenchStore((s) => s.companyBranding);
 
   const activeSheet = sheets.find((s) => s.id === activeSheetId) ?? sheets[0];
 
   const [reportTitle, setReportTitle] = useState(`${projectName} — Diagnostic Audit`);
   const [clientPlantName, setClientPlantName] = useState(
-    activeSheet?.titleBlock.plantName || 'Exothermic CSTR Pilot Plant'
+    activeSheet?.titleBlock.plantName || companyBranding.siteLocation || 'Exothermic CSTR Pilot Plant'
   );
   const [unitArea, setUnitArea] = useState(
     activeSheet?.titleBlock.sheetTitle || 'Unit 100 — Reaction & Cooling'
   );
-  const [preparedBy, setPreparedBy] = useState('Process Engineering Consultancy');
+  const [preparedBy, setPreparedBy] = useState(
+    companyBranding.companyName || 'Process Engineering Consultancy'
+  );
   const [revision, setRevision] = useState(activeSheet?.titleBlock.revision || 'Rev 1.0');
-  const [logoDataUrl, setLogoDataUrl] = useState<string | null>(null);
+  const [logoDataUrl, setLogoDataUrl] = useState<string | null>(companyBranding.logoDataUrl ?? null);
   const [logoError, setLogoError] = useState<string | null>(null);
   const [exporting, setExporting] = useState<'html' | 'pdf' | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -95,9 +98,11 @@ export const AuditReportModal: React.FC<AuditReportModalProps> = ({ open, onClos
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
-  const lastSyncedProjectRef = useRef<string>(`${projectName}|${activeSheet?.id ?? ''}`);
+  const lastSyncedProjectRef = useRef<string>(
+    `${projectName}|${activeSheet?.id ?? ''}|${companyBranding.companyName}|${companyBranding.logoDataUrl ? 'logo' : 'none'}`
+  );
   useEffect(() => {
-    const sig = `${projectName}|${activeSheet?.id ?? ''}`;
+    const sig = `${projectName}|${activeSheet?.id ?? ''}|${companyBranding.companyName}|${companyBranding.logoDataUrl ? 'logo' : 'none'}`;
     if (open && sig !== lastSyncedProjectRef.current) {
       lastSyncedProjectRef.current = sig;
       setReportTitle(`${projectName || 'ProcSense Project'} — Diagnostic Audit`);
@@ -110,8 +115,14 @@ export const AuditReportModal: React.FC<AuditReportModalProps> = ({ open, onClos
       if (activeSheet?.titleBlock.revision) {
         setRevision(activeSheet.titleBlock.revision);
       }
+      if (companyBranding.companyName) {
+        setPreparedBy(companyBranding.companyName);
+      }
+      if (companyBranding.logoDataUrl) {
+        setLogoDataUrl(companyBranding.logoDataUrl);
+      }
     }
-  }, [open, projectName, activeSheet]);
+  }, [open, projectName, activeSheet, companyBranding.companyName, companyBranding.logoDataUrl]);
 
   const [includeSections, setIncludeSections] = useState({
     executiveSummary: true,

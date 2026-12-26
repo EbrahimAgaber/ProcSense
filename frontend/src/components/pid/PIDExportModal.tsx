@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Check, FileText, Loader2, Printer, X } from 'lucide-react';
+import { Briefcase, Check, FileText, Loader2, Printer, X } from 'lucide-react';
+import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { PDFExportOptions, PDFPagePreset } from '../../types';
 import {
   DEFAULT_PDF_EXPORT_OPTIONS,
   PDF_PAGE_PRESET_LIST,
   resolvePageDimensionsMm,
 } from '../../utils/pidPdfExporter';
+import { UNIT_SYSTEM_MAP } from '../../utils/unitConversion';
 
 interface PIDExportModalProps {
   open: boolean;
@@ -22,11 +24,34 @@ export const PIDExportModal: React.FC<PIDExportModalProps> = ({
   onClose,
   onExport,
 }) => {
-  const [opts, setOpts] = useState<PDFExportOptions>(DEFAULT_PDF_EXPORT_OPTIONS);
+  const unitSystem = useWorkbenchStore((s) => s.unitSystem);
+  const companyBranding = useWorkbenchStore((s) => s.companyBranding);
+  const activeUnitMeta = UNIT_SYSTEM_MAP[unitSystem];
+  const [opts, setOpts] = useState<PDFExportOptions>(() => ({
+    ...DEFAULT_PDF_EXPORT_OPTIONS,
+    preparedBy: DEFAULT_PDF_EXPORT_OPTIONS.preparedBy || companyBranding.defaultDrawnBy,
+  }));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const dims = useMemo(() => resolvePageDimensionsMm(opts), [opts]);
+
+  const applyClientDeliverablePreset = () => {
+    setOpts((prev) => ({
+      ...prev,
+      preset: 'a3',
+      orientation: 'landscape',
+      mode: sheetCount > 1 ? 'all-sheets' : 'fit-single',
+      includeCoverPage: true,
+      includeTitleBlock: true,
+      includeZoneGrid: true,
+      includeLegend: true,
+      includeStreamTable: true,
+      includeEquipmentIndex: true,
+      includeInstrumentIndex: true,
+      includeAnalyticsSummary: true,
+    }));
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -101,6 +126,61 @@ export const PIDExportModal: React.FC<PIDExportModalProps> = ({
         </div>
 
         <div className="space-y-4 p-5 text-xs">
+          {/* One-Click Client Deliverable Package Banner */}
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-2.5">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-[11.5px] font-bold text-slate-900">
+                <Briefcase className="h-3.5 w-3.5 text-piw-accent shrink-0" />
+                <span>Multi-Page Client Deliverable Package</span>
+              </div>
+              <p className="mt-0.5 text-[10.5px] text-slate-600">
+                Cover sheet + TOC, all P&amp;ID sheets, H&amp;MB stream table, equipment &amp; ISA-5.1 instrument lists, and analytics KPIs ({activeUnitMeta.label}).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={applyClientDeliverablePreset}
+              className="shrink-0 rounded-lg bg-piw-accent px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-blue-700"
+            >
+              Use Full Package
+            </button>
+          </div>
+
+          {/* Active Company Branding Summary */}
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/90 px-3 py-2">
+            <div className="flex min-w-0 items-center gap-2.5">
+              {companyBranding.logoDataUrl ? (
+                <img
+                  src={companyBranding.logoDataUrl}
+                  alt="Company logo"
+                  className="h-7 max-w-[78px] rounded border border-slate-200 bg-white object-contain p-0.5"
+                />
+              ) : (
+                <span
+                  className="h-4 w-4 shrink-0 rounded-sm border border-slate-300"
+                  style={{ backgroundColor: companyBranding.accentColor }}
+                  aria-hidden="true"
+                />
+              )}
+              <div className="min-w-0">
+                <div className="truncate text-[11px] font-semibold text-slate-800">
+                  {companyBranding.companyName || 'ProcSense Process Engineering'}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  {companyBranding.logoDataUrl
+                    ? 'Company logo & accent stripe embedded in cover sheet & title blocks'
+                    : 'Customize company logo & ISO title-block presets from the Title Block toolbar'}
+                </div>
+              </div>
+            </div>
+            <span
+              className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-white"
+              style={{ backgroundColor: companyBranding.accentColor }}
+            >
+              {companyBranding.accentColor.toUpperCase()}
+            </span>
+          </div>
+
           {/* Paper Size & Preview */}
           <div className="grid grid-cols-[1fr_140px] gap-4">
             <div className="space-y-2.5">
@@ -319,14 +399,17 @@ export const PIDExportModal: React.FC<PIDExportModalProps> = ({
             <div className="grid grid-cols-2 gap-1.5">
               {(
                 [
+                  ['includeCoverPage', 'Transmittal Cover Page & TOC'],
                   ['includeTitleBlock', 'ISO/ASME Title Block'],
                   ['includeZoneGrid', 'Drawing Border & Zone Grid (A–D, 1–8)'],
                   ['includeLegend', 'ISA-5.1 Stream Legend'],
-                  ['includeStreamTable', 'Append H&MB Stream Table'],
+                  ['includeStreamTable', `Append H&MB Stream Table (${activeUnitMeta.shortLabel})`],
                   ['includeEquipmentIndex', 'Append Equipment & Tag Index'],
+                  ['includeInstrumentIndex', 'Append ISA-5.1 Instrument Schedule'],
+                  ['includeAnalyticsSummary', 'Append Process Health & Analytics KPIs'],
                 ] as const
               ).map(([key, label]) => {
-                const checked = opts[key];
+                const checked = Boolean(opts[key]);
                 return (
                   <button
                     key={key}
@@ -348,6 +431,35 @@ export const PIDExportModal: React.FC<PIDExportModalProps> = ({
                 );
               })}
             </div>
+
+            {opts.includeCoverPage && (
+              <div className="mt-2.5 grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50/80 p-2.5">
+                <label>
+                  <span className="mb-0.5 block text-[10px] font-medium text-slate-500">
+                    Client / Plant Name (Cover Page)
+                  </span>
+                  <input
+                    type="text"
+                    value={opts.clientName ?? ''}
+                    onChange={(e) => update('clientName', e.target.value)}
+                    placeholder="e.g. Gulf Coast Petrochemical Unit-100"
+                    className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] focus:border-piw-accent focus:outline-none"
+                  />
+                </label>
+                <label>
+                  <span className="mb-0.5 block text-[10px] font-medium text-slate-500">
+                    Prepared By (Sign-Off)
+                  </span>
+                  <input
+                    type="text"
+                    value={opts.preparedBy ?? ''}
+                    onChange={(e) => update('preparedBy', e.target.value)}
+                    placeholder="e.g. Senior Process Control Engineer"
+                    className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] focus:border-piw-accent focus:outline-none"
+                  />
+                </label>
+              </div>
+            )}
           </div>
 
           {error && (

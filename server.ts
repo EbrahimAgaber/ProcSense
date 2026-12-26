@@ -28,7 +28,7 @@ export interface StartedApiServer {
 export function createApiApp(options: ApiRouterOptions = {}): Express & { stopLiveStreams?: () => void } {
   const app = express() as Express & { stopLiveStreams?: () => void };
   app.disable('x-powered-by');
-  if (process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true') {
+  if (process.env.TRUST_PROXY !== '0' && process.env.TRUST_PROXY !== 'false') {
     app.set('trust proxy', 1);
   }
 
@@ -68,6 +68,11 @@ export function createApiApp(options: ApiRouterOptions = {}): Express & { stopLi
       Number(process.env.API_RATE_LIMIT) || (classroomMode ? 2000 : 400)
     );
 
+    const rateLimitValidate = {
+      xForwardedForHeader: false,
+      forwardedHeader: false,
+    } as const;
+
     app.use(
       '/api/session',
       rateLimit({
@@ -75,6 +80,7 @@ export function createApiApp(options: ApiRouterOptions = {}): Express & { stopLi
         limit: sessionRateLimit,
         standardHeaders: true,
         legacyHeaders: false,
+        validate: rateLimitValidate,
         message: { detail: 'Too many session creation requests. Please try again shortly.' },
       })
     );
@@ -85,6 +91,7 @@ export function createApiApp(options: ApiRouterOptions = {}): Express & { stopLi
         limit: apiRateLimit,
         standardHeaders: true,
         legacyHeaders: false,
+        validate: rateLimitValidate,
         skip: (req) =>
           req.path === '/health' ||
           req.path === '/session' ||
@@ -100,6 +107,7 @@ export function createApiApp(options: ApiRouterOptions = {}): Express & { stopLi
         limit: 600,
         standardHeaders: true,
         legacyHeaders: false,
+        validate: rateLimitValidate,
         message: { detail: 'Live telemetry ingest rate limit exceeded (max 600 req/min).' },
       })
     );
@@ -210,6 +218,24 @@ export async function startApiServer(
 async function startServer() {
   const started = await startApiServer();
   console.log(`Process Intelligence Workbench listening on ${started.url}`);
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down ProcSense server cleanly...`);
+    const forceTimer = setTimeout(() => process.exit(0), 3000);
+    forceTimer.unref?.();
+    started
+      .close()
+      .catch((err) => console.error('Error during server shutdown:', err))
+      .finally(() => {
+        clearTimeout(forceTimer);
+        process.exit(0);
+      });
+  };
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  process.once('SIGINT', () => shutdown('SIGINT'));
 }
 
 const isMainEntry =

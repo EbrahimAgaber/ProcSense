@@ -112,6 +112,11 @@ export interface PDFExportOptions {
   includeLegend: boolean;
   includeStreamTable: boolean;
   includeEquipmentIndex: boolean;
+  includeCoverPage?: boolean;
+  includeInstrumentIndex?: boolean;
+  includeAnalyticsSummary?: boolean;
+  clientName?: string;
+  preparedBy?: string;
 }
 
 export type InstrumentClass = 'TT' | 'LT' | 'FT' | 'PT' | 'AT' | 'OP' | 'CUSTOM';
@@ -141,7 +146,7 @@ export type FontFamilyKey = 'jakarta' | 'inter' | 'mono' | 'arial' | 'georgia';
 
 export type RibbonTabId = 'home' | 'pid' | 'analytics' | 'view';
 
-export type FddSubTab = 'pca' | 'pls' | 'batch' | 'control' | 'supervised' | 'noise';
+export type FddSubTab = 'pca' | 'pls' | 'batch' | 'control' | 'alarms' | 'supervised' | 'noise';
 
 export type StatsSubTab = 'spc' | 'capability' | 'hypothesis' | 'msa' | 'regression' | 'graph';
 
@@ -1062,6 +1067,15 @@ export interface ProjectImportResponse {
       spcResult?: SPCResult | null;
       capabilityResult?: CapabilityResult | null;
       regressionResult?: RegressionResult | null;
+      hypothesisResult?: HypothesisResult | null;
+      gageRRResult?: GageRRResult | null;
+      reliabilityResult?: ReliabilityResult | null;
+      logisticResult?: LogisticRegressionResult | null;
+      batchMpcaResult?: BatchMpcaResult | null;
+      fopdtResult?: FopdtIdResult | null;
+      pidResult?: PidSimulateResult | null;
+      clpmResult?: ClpmResult | null;
+      monteCarloResult?: MonteCarloRsmResult | null;
     };
     doe: {
       designType: DOEDesignType;
@@ -1084,7 +1098,8 @@ export type LiveStreamKind =
   | 'simulator_column'
   | 'simulator_flowsheet'
   | 'http_push'
-  | 'modbus_tcp';
+  | 'modbus_tcp'
+  | 'opcua_rest';
 export type ISA182State = 'NORMAL' | 'UNACK_ALARM' | 'ACK_ALARM' | 'RTN_UNACK';
 export type LiveAlarmSeverity = 'normal' | 'lo' | 'hi' | 'lolo' | 'hihi' | 'bad_quality' | 'frozen';
 
@@ -1160,6 +1175,40 @@ export interface LiveStreamSummary {
   unackedAlarmsCount: number;
 }
 
+export interface BadActorSummary {
+  tagId: string;
+  count: number;
+  pct_of_total: number;
+  cumulative_pct?: number;
+  chattering: boolean;
+}
+
+export interface AlarmRateBucket {
+  window_label: string;
+  row_index: number;
+  count_10min: number;
+  is_flood: boolean;
+}
+
+export interface PriorityDistribution {
+  critical: number;
+  warning: number;
+  bad_quality: number;
+  total: number;
+  critical_pct: number;
+  warning_pct: number;
+  bad_quality_pct: number;
+}
+
+export interface AlarmEventRecord {
+  timestamp: string;
+  tagId: string;
+  severity: string;
+  value?: number | null;
+  limit?: number | null;
+  row_index?: number;
+}
+
 export interface AlarmRationalizationReport {
   total_events: number;
   observation_minutes: number;
@@ -1172,12 +1221,10 @@ export interface AlarmRationalizationReport {
   chattering_tags: string[];
   standing_alarm_count: number;
   standing_tags: string[];
-  top_bad_actors: Array<{
-    tagId: string;
-    count: number;
-    pct_of_total: number;
-    chattering: boolean;
-  }>;
+  top_bad_actors: BadActorSummary[];
+  alarm_rate_timeline?: AlarmRateBucket[];
+  priority_distribution?: PriorityDistribution;
+  recent_events?: AlarmEventRecord[];
   eemua_191_grade: 'Predictable' | 'Robust' | 'Stable' | 'Reactive' | 'Overloaded';
   recommendations: string[];
 }

@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Activity, CheckSquare, Play } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
-import type { AttributeAgreementResult, ReliabilityResult } from '../../types';
+import type { AttributeAgreementResult } from '../../types';
 import { PlotlyChart } from '../common/PlotlyChart';
 
 export const AttributeAgreementPanel: React.FC = () => {
@@ -180,6 +180,8 @@ export const AttributeAgreementPanel: React.FC = () => {
 
 export const ReliabilitySurvivalPanel: React.FC = () => {
   const dataset = useWorkbenchStore((s) => s.dataset);
+  const result = useWorkbenchStore((s) => s.reliabilityResult);
+  const setResult = useWorkbenchStore((s) => s.setReliabilityResult);
   const allCols = useMemo(() => dataset?.columns ?? [], [dataset]);
   const numericCols = useMemo(() => allCols.filter((c) => c.is_numeric).map((c) => c.name), [allCols]);
 
@@ -187,7 +189,6 @@ export const ReliabilitySurvivalPanel: React.FC = () => {
   const [eventCol, setEventCol] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<ReliabilityResult | null>(null);
 
   const effTime = timeCol && numericCols.includes(timeCol) ? timeCol : numericCols[0] || '';
 

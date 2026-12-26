@@ -3,6 +3,7 @@ import Plotly from 'plotly.js-dist-min';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import { FONT_STACK_MAP } from '../../utils/appearance';
 import { recordChartSnapshot } from '../../utils/chartSnapshotCache';
+import { buildSyncedCursorOverlay } from '../../utils/timeCursor';
 
 interface PlotlyChartProps {
   data: Record<string, unknown>[];
@@ -11,6 +12,8 @@ interface PlotlyChartProps {
   className?: string;
   height?: number;
   enableSelection?: boolean;
+  syncedCursorX?: number | string | null;
+  syncedCursorLabel?: string;
   onPointClick?: (pointIndex: number, curveNumber: number, xVal: unknown, yVal: unknown) => void;
   onSelected?: (points: Array<{ pointIndex: number; curveNumber: number; customdata?: unknown }>) => void;
 }
@@ -47,6 +50,8 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
   className = '',
   height = 300,
   enableSelection = false,
+  syncedCursorX = null,
+  syncedCursorLabel = 'Cursor',
   onPointClick,
   onSelected,
 }) => {
@@ -54,6 +59,7 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
   const fontSize = useWorkbenchStore((s) => s.appearance.fontSize);
   const textColor = useWorkbenchStore((s) => s.appearance.textColor);
   const numberDecimals = useWorkbenchStore((s) => s.appearance.numberDecimals);
+  const syncedCursorEnabled = useWorkbenchStore((s) => s.syncedCursorEnabled);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onClickRef = useRef(onPointClick);
@@ -150,6 +156,16 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
         bgcolor: 'rgba(255, 255, 255, 0.85)',
         ...layoutLegend,
       };
+    }
+
+    if (syncedCursorEnabled && syncedCursorX !== null && syncedCursorX !== undefined) {
+      const overlay = buildSyncedCursorOverlay(syncedCursorX, syncedCursorLabel);
+      const existingShapes = Array.isArray(mergedLayout.shapes) ? mergedLayout.shapes : [];
+      const existingAnnotations = Array.isArray(mergedLayout.annotations)
+        ? mergedLayout.annotations
+        : [];
+      mergedLayout.shapes = [...existingShapes, overlay.shape];
+      mergedLayout.annotations = [...existingAnnotations, overlay.annotation];
     }
 
     const chartTitle = extractChartTitle(layout);
@@ -281,7 +297,20 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
         window.clearTimeout(snapshotTimer);
       }
     };
-  }, [data, layout, config, height, enableSelection, fontFamily, fontSize, textColor, numberDecimals]);
+  }, [
+    data,
+    layout,
+    config,
+    height,
+    enableSelection,
+    fontFamily,
+    fontSize,
+    textColor,
+    numberDecimals,
+    syncedCursorEnabled,
+    syncedCursorX,
+    syncedCursorLabel,
+  ]);
 
   return <div ref={containerRef} className={`w-full ${className}`} style={{ minHeight: height }} />;
 };

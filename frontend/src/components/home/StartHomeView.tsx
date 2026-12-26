@@ -582,9 +582,10 @@ export const StartHomeView: React.FC<StartHomeViewProps> = ({
           snapshot: res.snapshot,
           datasetInfo: res.dataset_info,
           rows: res.rows,
+          filePath: dialogRes.filePath,
         });
         setActiveModule('pid');
-        onNotify('ok', `Opened "${res.project.name}" from disk.`);
+        onNotify('ok', `Opened "${res.project.name}" from ${dialogRes.filePath}.`);
         onEnterWorkbench();
       } catch (err) {
         setErrorMsg(err instanceof Error ? err.message : 'Failed to open project file.');

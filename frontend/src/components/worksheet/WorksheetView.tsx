@@ -17,6 +17,7 @@ import {
   FileSpreadsheet,
   Link2,
   Search,
+  SlidersHorizontal,
   Sparkles,
   Upload,
   Wand2,
@@ -24,6 +25,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
+import { HistorianPrepDrawer } from './HistorianPrepDrawer';
 
 export const WorksheetView: React.FC = () => {
   const dataset = useWorkbenchStore((s) => s.dataset);
@@ -51,6 +53,7 @@ export const WorksheetView: React.FC = () => {
   const [windowFilteredRows, setWindowFilteredRows] = useState(0);
   const [cleanStrategy, setCleanStrategy] = useState<'ffill' | 'mean' | 'median' | 'drop'>('ffill');
   const [showMapper, setShowMapper] = useState(true);
+  const [prepOpen, setPrepOpen] = useState(false);
   const [formulaOpen, setFormulaOpen] = useState(false);
   const [formulaName, setFormulaName] = useState('delta_T');
   const [formulaExpr, setFormulaExpr] = useState('[TT-101] - [TT-102]');
@@ -447,6 +450,20 @@ export const WorksheetView: React.FC = () => {
 
               <button
                 type="button"
+                onClick={() => setPrepOpen((v) => !v)}
+                aria-pressed={prepOpen}
+                title="Visual historian shutdown filter, outlier despiking, time-grid resampling & CSV/Excel merge"
+                className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  prepOpen
+                    ? 'border-piw-accentBorder bg-piw-accentSoft text-piw-accent'
+                    : 'border-piw-borderStrong bg-piw-surface text-piw-inkSecondary hover:bg-piw-hover hover:text-piw-ink'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" /> Data Prep
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setFormulaOpen((v) => !v)}
                 aria-pressed={formulaOpen}
                 className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
@@ -473,6 +490,15 @@ export const WorksheetView: React.FC = () => {
           )}
         </div>
       </div>
+
+      {dataset && (
+        <HistorianPrepDrawer
+          open={prepOpen}
+          dataset={dataset}
+          onClose={() => setPrepOpen(false)}
+          onDatasetUpdated={loadFullRowsAndSet}
+        />
+      )}
 
       {formulaOpen && dataset && (
         <div className="flex flex-wrap items-center gap-2 border-b border-piw-border bg-blue-50/50 px-4 py-2 text-xs">

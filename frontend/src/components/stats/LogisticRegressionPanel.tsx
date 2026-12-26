@@ -2,11 +2,12 @@ import React, { useMemo, useState } from 'react';
 import { GitBranch, Play } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
-import type { LogisticRegressionResult } from '../../types';
 import { PlotlyChart } from '../common/PlotlyChart';
 
 export const LogisticRegressionPanel: React.FC = () => {
   const dataset = useWorkbenchStore((s) => s.dataset);
+  const result = useWorkbenchStore((s) => s.logisticResult);
+  const setResult = useWorkbenchStore((s) => s.setLogisticResult);
   const allCols = useMemo(() => dataset?.columns ?? [], [dataset]);
   const numericCols = useMemo(() => allCols.filter((c) => c.is_numeric).map((c) => c.name), [allCols]);
 
@@ -15,7 +16,6 @@ export const LogisticRegressionPanel: React.FC = () => {
   const [positiveLabel, setPositiveLabel] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<LogisticRegressionResult | null>(null);
 
   const effTarget = targetCol && allCols.some((c) => c.name === targetCol)
     ? targetCol

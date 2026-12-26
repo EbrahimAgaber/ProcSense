@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BellRing,
   Brain,
   Database,
   Gauge,
@@ -25,12 +26,12 @@ import { defaultInstrumentSigma, inferInstrumentClass } from '../../data/default
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { InstrumentClass } from '../../types';
 import { lttbIndices } from '../../utils/lttb';
+import { resolveCursorXValue } from '../../utils/timeCursor';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 import { PlotlyChart } from '../common/PlotlyChart';
+import { AlarmRationalizationPanel } from './AlarmRationalizationPanel';
 import { BatchMpcaPanel } from './BatchMpcaPanel';
 import { ControlLoopLabPanel } from './ControlLoopLabPanel';
-
-type FddTab = 'pca' | 'pls' | 'batch' | 'control' | 'supervised' | 'noise';
 
 const LIGHT_INPUT_CLASS =
   'rounded-md border border-piw-borderStrong bg-piw-surface px-2.5 py-1.5 font-mono text-xs text-piw-ink transition-colors focus:border-piw-accent focus:outline-none';
@@ -70,6 +71,7 @@ export const FDDLabView: React.FC = () => {
   const autoMapColumns = useWorkbenchStore((s) => s.autoMapColumns);
   const tagRegistry = useWorkbenchStore((s) => s.tagRegistry);
   const splitView = useWorkbenchStore((s) => s.splitView);
+  const replayRows = useWorkbenchStore((s) => s.replayRows);
   const replayIndex = useWorkbenchStore((s) => s.replayIndex);
   const setReplayIndex = useWorkbenchStore((s) => s.setReplayIndex);
 
@@ -545,6 +547,7 @@ export const FDDLabView: React.FC = () => {
               { id: 'pls', label: 'PLS Soft Sensor', icon: Gauge },
               { id: 'batch', label: 'Batch MPCA', icon: Layers },
               { id: 'control', label: 'Control Lab', icon: Sliders },
+              { id: 'alarms', label: 'Alarms (ISA-18.2)', icon: BellRing },
               { id: 'supervised', label: 'Supervised FDD', icon: ShieldAlert },
               { id: 'noise', label: 'Noise Stress-Test', icon: Waves },
             ] as const
@@ -873,6 +876,12 @@ export const FDDLabView: React.FC = () => {
                       </div>
                       <PlotlyChart
                         height={265}
+                        syncedCursorX={resolveCursorXValue({
+                          replayIndex,
+                          replayRows,
+                          chartTimestamps: pcaResult.timestamps,
+                        })}
+                        syncedCursorLabel={`#${replayIndex}`}
                         data={[
                           {
                             x: pcaLttb?.t2X ?? pcaResult.timestamps,
@@ -936,6 +945,12 @@ export const FDDLabView: React.FC = () => {
                       </div>
                       <PlotlyChart
                         height={265}
+                        syncedCursorX={resolveCursorXValue({
+                          replayIndex,
+                          replayRows,
+                          chartTimestamps: pcaResult.timestamps,
+                        })}
+                        syncedCursorLabel={`#${replayIndex}`}
                         data={[
                           {
                             x: pcaLttb?.speX ?? pcaResult.timestamps,
@@ -1044,6 +1059,9 @@ export const FDDLabView: React.FC = () => {
 
           {/* TAB: PROCESS CONTROL & LOOP DIAGNOSTICS LAB */}
           {tab === 'control' && <ControlLoopLabPanel />}
+
+          {/* TAB: ISA-18.2 ALARM FLOOD & BAD-ACTOR PARETO */}
+          {tab === 'alarms' && <AlarmRationalizationPanel />}
 
           {/* TAB 2: SUPERVISED FDD */}
           {tab === 'supervised' && (
@@ -1751,6 +1769,13 @@ export const FDDLabView: React.FC = () => {
                       </div>
                       <PlotlyChart
                         height={300}
+                        syncedCursorX={resolveCursorXValue({
+                          replayIndex,
+                          replayRows,
+                          chartTimestamps: plsResult.timestamps,
+                        })}
+                        syncedCursorLabel={`#${replayIndex}`}
+                        onPointClick={(idx) => setReplayIndex(idx)}
                         data={[
                           {
                             x: plsResult.timestamps,
@@ -1876,6 +1901,13 @@ export const FDDLabView: React.FC = () => {
                         </div>
                         <PlotlyChart
                           height={220}
+                          syncedCursorX={resolveCursorXValue({
+                            replayIndex,
+                            replayRows,
+                            chartTimestamps: plsResult.timestamps,
+                          })}
+                          syncedCursorLabel={`#${replayIndex}`}
+                          onPointClick={(idx) => setReplayIndex(idx)}
                           data={[
                             {
                               x: plsResult.timestamps,

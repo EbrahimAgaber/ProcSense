@@ -2,11 +2,12 @@ import React, { useMemo, useState } from 'react';
 import { Layers, Play } from 'lucide-react';
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
-import type { BatchMpcaResult } from '../../types';
 import { PlotlyChart } from '../common/PlotlyChart';
 
 export const BatchMpcaPanel: React.FC = () => {
   const dataset = useWorkbenchStore((s) => s.dataset);
+  const result = useWorkbenchStore((s) => s.batchMpcaResult);
+  const setResult = useWorkbenchStore((s) => s.setBatchMpcaResult);
   const allCols = useMemo(() => dataset?.columns ?? [], [dataset]);
   const numericCols = useMemo(() => allCols.filter((c) => c.is_numeric).map((c) => c.name), [allCols]);
   const catCols = useMemo(() => allCols.filter((c) => !c.is_numeric).map((c) => c.name), [allCols]);
@@ -18,7 +19,6 @@ export const BatchMpcaPanel: React.FC = () => {
   const [nComp, setNComp] = useState<number>(2);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<BatchMpcaResult | null>(null);
   const [corridorTag, setCorridorTag] = useState<string>('');
 
   const effBatchCol = batchIdCol && allCols.some((c) => c.name === batchIdCol)

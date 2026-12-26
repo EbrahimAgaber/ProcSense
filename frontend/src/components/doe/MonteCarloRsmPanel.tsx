@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { Dices, Play } from 'lucide-react';
 import { api } from '../../api/client';
-import type { DOEFactorSpec, MonteCarloRsmResult, RSMResult } from '../../types';
+import { useWorkbenchStore } from '../../store/useWorkbenchStore';
+import type { DOEFactorSpec, RSMResult } from '../../types';
 import { PlotlyChart } from '../common/PlotlyChart';
 
 interface MonteCarloRsmPanelProps {
@@ -10,6 +11,8 @@ interface MonteCarloRsmPanelProps {
 }
 
 export const MonteCarloRsmPanel: React.FC<MonteCarloRsmPanelProps> = ({ factors, rsmResult }) => {
+  const mcResult = useWorkbenchStore((s) => s.monteCarloResult);
+  const setMcResult = useWorkbenchStore((s) => s.setMonteCarloResult);
   const defaultNoise = useMemo(() => {
     const rec: Record<string, number> = {};
     for (const f of factors) {
@@ -25,7 +28,6 @@ export const MonteCarloRsmPanel: React.FC<MonteCarloRsmPanelProps> = ({ factors,
   const [usl, setUsl] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [mcResult, setMcResult] = useState<MonteCarloRsmResult | null>(null);
 
   const handleSimulate = async () => {
     setBusy(true);

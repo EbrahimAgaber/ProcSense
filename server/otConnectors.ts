@@ -464,3 +464,190 @@ export class ModbusTcpTelemetryAdapter implements ITelemetryAdapter {
     this.resetSocket();
   }
 }
+
+// ---------------------------------------------------------------------------
+// OPC-UA REST / Gateway Read-Only Polling Adapter (Zero-dep, Air-Gap Safe)
+// ---------------------------------------------------------------------------
+
+export interface OpcUaNodeTag {
+  tag: string;
+  nodeId: string; // e.g. "ns=2;s=Unit100.TT101" or JSON path key
+  scale?: number;
+  offset?: number;
+}
+
+export interface OpcUaRestConfig {
+  endpointUrl: string; // Local OPC-UA HTTP/REST gateway URL (e.g. http://127.0.0.1:4840/v1/values)
+  pollIntervalMs?: number; // default 1000
+  timeoutMs?: number; // default 2500
+  bearerToken?: string;
+  nodes: OpcUaNodeTag[];
+}
+
+export function assertAllowedOpcUaEndpoint(endpointUrl: string): URL {
+  const trimmed = String(endpointUrl ?? '').trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new ValidationError('Invalid OPC-UA gateway endpoint URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new ValidationError('OPC-UA gateway endpoint must use http:// or https://.');
+  }
+  const port = parsed.port
+    ? Number(parsed.port)
+    : parsed.protocol === 'https:'
+      ? 443
+      : 80;
+  // Reuse the exact SSRF / RFC1918 / loopback allowlist guard
+  assertAllowedModbusTarget(parsed.hostname, port);
+  return parsed;
+}
+
+/**
+ * Extracts numeric tag readings from common OPC-UA REST/JSON bridge responses:
+ * - `{ values: { "ns=2;s=TT101": 351.2 } }`
+ * - `{ nodes: [{ nodeId: "ns=2;s=TT101", value: 351.2, statusCode: "Good" }] }`
+ * - `{ tags: { "TT-101": 351.2 } }` or flat `{ "ns=2;s=TT101": 351.2 }`
+ */
+export function extractOpcUaPayloadTags(
+  payload: unknown,
+  nodes: readonly OpcUaNodeTag[]
+): Record<string, CellValue> {
+  const rawLookup = new Map<string, number | null>();
+
+  if (payload && typeof payload === 'object') {
+    const obj = payload as Record<string, unknown>;
+    const ingestMap = (rec: unknown) => {
+      if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return;
+      for (const [k, v] of Object.entries(rec as Record<string, unknown>)) {
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          rawLookup.set(k, v);
+        } else if (v && typeof v === 'object' && 'value' in (v as Record<string, unknown>)) {
+          const inner = (v as Record<string, unknown>).value;
+          const status = String((v as Record<string, unknown>).statusCode ?? 'Good');
+          if (/^bad/i.test(status)) {
+            rawLookup.set(k, null);
+          } else if (typeof inner === 'number' && Number.isFinite(inner)) {
+            rawLookup.set(k, inner);
+          }
+        }
+      }
+    };
+
+    if (Array.isArray(obj.nodes)) {
+      for (const item of obj.nodes) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const id = String(rec.nodeId ?? rec.id ?? rec.tag ?? '').trim();
+        if (!id) continue;
+        const status = String(rec.statusCode ?? rec.quality ?? 'Good');
+        if (/^bad/i.test(status)) {
+          rawLookup.set(id, null);
+        } else if (typeof rec.value === 'number' && Number.isFinite(rec.value)) {
+          rawLookup.set(id, rec.value);
+        }
+      }
+    }
+
+    ingestMap(obj.values);
+    ingestMap(obj.tags);
+    ingestMap(obj);
+  }
+
+  const out: Record<string, CellValue> = {};
+  for (const n of nodes) {
+    const raw = rawLookup.has(n.nodeId)
+      ? rawLookup.get(n.nodeId)
+      : rawLookup.has(n.tag)
+        ? rawLookup.get(n.tag)
+        : undefined;
+    if (raw === undefined || raw === null || !Number.isFinite(raw)) {
+      out[n.tag] = null;
+    } else {
+      const scaled = raw * (n.scale ?? 1) + (n.offset ?? 0);
+      out[n.tag] = Number(scaled.toFixed(5));
+    }
+  }
+  return out;
+}
+
+export class OpcUaRestTelemetryAdapter implements ITelemetryAdapter {
+  readonly kind = 'opcua' as const;
+  private timer: NodeJS.Timeout | null = null;
+  private inFlight = false;
+  private stopped = false;
+  private readonly url: URL;
+  private readonly pollIntervalMs: number;
+  private readonly timeoutMs: number;
+  private readonly bearerToken?: string;
+  private readonly nodes: OpcUaNodeTag[];
+
+  constructor(config: OpcUaRestConfig) {
+    if (!config.nodes || config.nodes.length === 0) {
+      throw new ValidationError('OPC-UA adapter requires at least 1 nodeId-to-tag mapping.');
+    }
+    this.url = assertAllowedOpcUaEndpoint(config.endpointUrl);
+    this.pollIntervalMs = Math.max(250, Math.min(30_000, config.pollIntervalMs ?? 1000));
+    this.timeoutMs = Math.max(300, Math.min(15_000, config.timeoutMs ?? 2500));
+    this.bearerToken = config.bearerToken?.trim() || undefined;
+    this.nodes = config.nodes;
+  }
+
+  start(onSample: (sample: LiveTelemetrySample) => void): void {
+    if (this.timer) return;
+    this.stopped = false;
+    const poll = async () => {
+      if (this.inFlight || this.stopped) return;
+      this.inFlight = true;
+      const ac = new AbortController();
+      const t = setTimeout(() => ac.abort(), this.timeoutMs);
+      try {
+        const headers: Record<string, string> = { Accept: 'application/json' };
+        if (this.bearerToken) headers.Authorization = `Bearer ${this.bearerToken}`;
+        const res = await fetch(this.url.toString(), {
+          method: 'GET',
+          headers,
+          signal: ac.signal,
+        });
+        let tags: Record<string, CellValue>;
+        if (res.ok) {
+          const payload = (await res.json()) as unknown;
+          tags = extractOpcUaPayloadTags(payload, this.nodes);
+        } else {
+          tags = Object.fromEntries(this.nodes.map((n) => [n.tag, null]));
+        }
+        if (!this.stopped) {
+          onSample({
+            timestamp: new Date().toISOString(),
+            tags,
+            source: `opcua_rest://${this.url.host}`,
+          });
+        }
+      } catch {
+        if (!this.stopped) {
+          onSample({
+            timestamp: new Date().toISOString(),
+            tags: Object.fromEntries(this.nodes.map((n) => [n.tag, null])),
+            source: `opcua_rest://${this.url.host}`,
+          });
+        }
+      } finally {
+        clearTimeout(t);
+        this.inFlight = false;
+      }
+    };
+    void poll();
+    this.timer = setInterval(() => void poll(), this.pollIntervalMs);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+}
