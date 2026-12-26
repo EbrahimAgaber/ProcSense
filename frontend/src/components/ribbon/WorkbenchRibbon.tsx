@@ -537,8 +537,18 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
                 <InlineStyleControls onNotify={onNotify} />
               </div>
 
-              {/* Right Canvas Actions: Fit, Theme, View Popover, Export Popover */}
+              {/* Right Canvas Actions: Aspen / PDF, Fit, Theme, View Popover, Export Popover */}
               <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => dispatchPidCommand('openAspenModal')}
+                  title="Import Aspen Plus (.inp/.bkp), upload Aspen PFD PDF tracing underlay, or load templates"
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50/80 px-2 text-[11.5px] font-semibold text-emerald-800 transition-colors hover:bg-emerald-100 whitespace-nowrap"
+                >
+                  <Upload className="h-3.5 w-3.5 text-emerald-700" />
+                  <span>Aspen / PDF</span>
+                </button>
+
                 <button
                   type="button"
                   onClick={() => dispatchPidCommand('fitView')}

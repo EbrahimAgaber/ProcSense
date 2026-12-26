@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import Plotly from 'plotly.js-dist-min';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import { FONT_STACK_MAP } from '../../utils/appearance';
+import { recordChartSnapshot } from '../../utils/chartSnapshotCache';
 
 interface PlotlyChartProps {
   data: Record<string, unknown>[];
@@ -12,6 +13,23 @@ interface PlotlyChartProps {
   enableSelection?: boolean;
   onPointClick?: (pointIndex: number, curveNumber: number, xVal: unknown, yVal: unknown) => void;
   onSelected?: (points: Array<{ pointIndex: number; curveNumber: number; customdata?: unknown }>) => void;
+}
+
+const SVG_DOWNLOAD_ICON = {
+  width: 24,
+  height: 24,
+  path: 'M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2',
+};
+
+function extractChartTitle(layout: Record<string, unknown>): string {
+  const raw = layout.title;
+  const text =
+    typeof raw === 'string'
+      ? raw
+      : raw && typeof raw === 'object' && 'text' in raw && typeof (raw as { text?: unknown }).text === 'string'
+        ? (raw as { text: string }).text
+        : '';
+  return text.replace(/<[^>]+>/g, '').trim();
 }
 
 const DEFAULT_AXIS_STYLE = {
@@ -65,6 +83,7 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
     const el = containerRef.current;
     if (!el) return;
     let cancelled = false;
+    let snapshotTimer: number | null = null;
 
     const layoutXAxis = (layout.xaxis as Record<string, unknown> | undefined) ?? {};
     const layoutYAxis = (layout.yaxis as Record<string, unknown> | undefined) ?? {};
@@ -117,11 +136,49 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
       };
     }
 
+    const chartTitle = extractChartTitle(layout);
+    const safeFilename = (chartTitle || 'procsense_chart')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_|_$/g, '')
+      .slice(0, 48) || 'procsense_chart';
+
+    const existingToImage =
+      config.toImageButtonOptions && typeof config.toImageButtonOptions === 'object'
+        ? (config.toImageButtonOptions as Record<string, unknown>)
+        : {};
+
+    const existingButtonsToAdd = Array.isArray(config.modeBarButtonsToAdd)
+      ? (config.modeBarButtonsToAdd as unknown[])
+      : [];
+
+    const vectorSvgButton = {
+      name: 'Download publication Vector SVG',
+      icon: SVG_DOWNLOAD_ICON,
+      click: (gd: HTMLElement) => {
+        void Plotly.downloadImage(gd, {
+          format: 'svg',
+          filename: safeFilename,
+          width: 1100,
+          height: 650,
+        });
+      },
+    };
+
     const mergedConfig = {
       responsive: true,
       displaylogo: false,
       modeBarButtonsToRemove: enableSelection ? [] : ['lasso2d', 'select2d'],
       ...config,
+      toImageButtonOptions: {
+        format: 'png',
+        filename: safeFilename,
+        width: 1200,
+        height: 700,
+        scale: 3, // 300-DPI publication-grade PNG default
+        ...existingToImage,
+      },
+      modeBarButtonsToAdd: [...existingButtonsToAdd, vectorSvgButton],
     };
 
     const handleClick = (evt: {
@@ -178,6 +235,25 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
             plotlyEl.on('plotly_deselect', handleDeselect);
           }
         }
+        if (chartTitle && optimizedData.length > 0 && typeof window !== 'undefined') {
+          snapshotTimer = window.setTimeout(() => {
+            if (cancelled || !containerRef.current) return;
+            void Plotly.toImage(containerRef.current, {
+              format: 'png',
+              width: 960,
+              height: 460,
+              scale: 1.5,
+            })
+              .then((dataUrl: unknown) => {
+                if (!cancelled && typeof dataUrl === 'string') {
+                  recordChartSnapshot(chartTitle, dataUrl);
+                }
+              })
+              .catch(() => {
+                // Ignore transient capture errors on hidden/unmounted containers
+              });
+          }, 400);
+        }
       })
       .catch(() => {
         // Ignore aborted render on rapid unmount
@@ -185,6 +261,9 @@ export const PlotlyChart: React.FC<PlotlyChartProps> = ({
 
     return () => {
       cancelled = true;
+      if (snapshotTimer !== null && typeof window !== 'undefined') {
+        window.clearTimeout(snapshotTimer);
+      }
     };
   }, [data, layout, config, height, enableSelection, fontFamily, fontSize, textColor, numberDecimals]);
 

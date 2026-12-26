@@ -53,6 +53,7 @@ import type {
   TagSpec,
 } from '../types';
 import { DEFAULT_APPEARANCE } from '../utils/appearance';
+import { clearChartSnapshots } from '../utils/chartSnapshotCache';
 import { createDefaultTitleBlock } from '../utils/flowsheetValidation';
 
 export interface LiveNodeOverlay {
@@ -203,6 +204,15 @@ interface WorkbenchState {
   deleteSheet: (sheetId: string) => void;
   updateSheetTitleBlock: (sheetId: string, patch: Partial<DrawingTitleBlock>) => void;
   updateEdgeStream: (edgeId: string, streamPatch: Partial<StreamData>, sheetId?: string) => void;
+  setSheetUnderlay: (underlay: FlowsheetSheet['underlay'], sheetId?: string) => void;
+  updateSheetUnderlay: (
+    patch: Partial<NonNullable<FlowsheetSheet['underlay']>>,
+    sheetId?: string
+  ) => void;
+  applyStreamTableEntries: (
+    entries: Array<{ streamNo: string } & Partial<StreamData>>,
+    sheetId?: string
+  ) => number;
   updateNodeConnectorLink: (
     nodeId: string,
     patch: {
@@ -768,6 +778,75 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           };
         }),
 
+      setSheetUnderlay: (underlay, sheetId) =>
+        set((state) => {
+          const targetId = sheetId ?? state.activeSheetId;
+          return {
+            sheets: state.sheets.map((s) =>
+              s.id === targetId ? { ...s, underlay: underlay ?? null } : s
+            ),
+          };
+        }),
+
+      updateSheetUnderlay: (patch, sheetId) =>
+        set((state) => {
+          const targetId = sheetId ?? state.activeSheetId;
+          return {
+            sheets: state.sheets.map((s) =>
+              s.id === targetId && s.underlay
+                ? { ...s, underlay: { ...s.underlay, ...patch } }
+                : s
+            ),
+          };
+        }),
+
+      applyStreamTableEntries: (entries, sheetId) => {
+        let matched = 0;
+        const byNo = new Map<string, Partial<StreamData>>();
+        for (const e of entries) {
+          const key = e.streamNo.trim().toLowerCase();
+          if (key) byNo.set(key, e);
+        }
+        if (byNo.size === 0) return 0;
+        set((state) => {
+          const targetId = sheetId ?? state.activeSheetId;
+          const mapEdge = (edge: PIDEdge): PIDEdge => {
+            const candidates = [
+              edge.data?.stream?.streamNo,
+              typeof edge.label === 'string' ? edge.label.replace(/\s*\(Recycle\)$/i, '') : '',
+              edge.data?.stream?.name,
+            ]
+              .map((v) => (v ?? '').trim().toLowerCase())
+              .filter(Boolean);
+            const hitKey = candidates.find((c) => byNo.has(c));
+            if (!hitKey) return edge;
+            matched++;
+            const patch = byNo.get(hitKey)!;
+            return {
+              ...edge,
+              data: {
+                streamType: edge.data?.streamType ?? 'process',
+                ...edge.data,
+                stream: {
+                  ...(edge.data?.stream ?? {}),
+                  ...patch,
+                },
+              },
+            };
+          };
+          const nextSheets = state.sheets.map((s) =>
+            s.id === targetId ? { ...s, edges: s.edges.map(mapEdge) } : s
+          );
+          const nextEdges =
+            targetId === state.activeSheetId ? state.edges.map(mapEdge) : state.edges;
+          return {
+            sheets: nextSheets,
+            edges: nextEdges,
+          };
+        });
+        return matched;
+      },
+
       updateNodeConnectorLink: (nodeId, patch) =>
         set((state) => {
           const nextNodes = state.nodes.map((n) =>
@@ -1139,7 +1218,8 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           };
         }),
 
-      setDataset: (dataset, rows = []) =>
+      setDataset: (dataset, rows = []) => {
+        clearChartSnapshots();
         set({
           dataset,
           replayRows: rows,
@@ -1155,7 +1235,8 @@ export const useWorkbenchStore = create<WorkbenchState>()(
           regressionResult: null,
           focusedSpcColumn: null,
           brushedRowIndices: [],
-        }),
+        });
+      },
 
       setReplayIndex: (replayIndex) => set({ replayIndex }),
       setIsPlaying: (isPlaying) => set({ isPlaying }),

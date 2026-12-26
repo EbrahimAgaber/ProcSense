@@ -251,9 +251,102 @@ export function runPidDesignRuleCheck(
     }
   }
 
+  // Rule PID-MB-01 / PID-MB-02: Automated per-block Mass-Balance Closure Check
+  for (const mb of runMassBalanceCheck(sheets)) {
+    if (mb.status === 'closed') continue;
+    findings.push({
+      id: `mb-${mb.sheetId}-${mb.nodeId}`,
+      code: mb.status === 'error' ? 'PID-MB-02' : 'PID-MB-01',
+      severity: mb.status === 'error' ? 'error' : 'warning',
+      sheetId: mb.sheetId,
+      sheetName: mb.sheetName,
+      nodeId: mb.nodeId,
+      tag: mb.tag,
+      message: `Mass balance mismatch around '${mb.tag}': In = ${mb.inKgH.toFixed(1)} kg/h, Out = ${mb.outKgH.toFixed(1)} kg/h (Δ = ${mb.deltaKgH >= 0 ? '+' : ''}${mb.deltaKgH.toFixed(1)} kg/h, ${mb.relErrorPct.toFixed(2)}%).`,
+      recommendation: 'Verify Aspen/H&MB stream mass flows or missing purge/vent/recycle streams in the Stream Table Drawer.',
+    });
+  }
+
   const order: Record<RuleSeverity, number> = { error: 0, warning: 1, info: 2 };
   findings.sort((a, b) => order[a.severity] - order[b.severity]);
   return findings;
+}
+
+export interface MassBalanceBlockResult {
+  sheetId: string;
+  sheetName: string;
+  nodeId: string;
+  tag: string;
+  label: string;
+  inStreams: number;
+  outStreams: number;
+  inKgH: number;
+  outKgH: number;
+  deltaKgH: number;
+  relErrorPct: number;
+  status: 'closed' | 'warning' | 'error';
+}
+
+export function runMassBalanceCheck(sheets: FlowsheetSheet[]): MassBalanceBlockResult[] {
+  const results: MassBalanceBlockResult[] = [];
+  for (const sheet of sheets) {
+    const inFlow = new Map<string, { sum: number; count: number; totalEdges: number }>();
+    const outFlow = new Map<string, { sum: number; count: number; totalEdges: number }>();
+
+    for (const e of sheet.edges) {
+      const st = e.data?.streamType ?? 'process';
+      if (st !== 'process') continue;
+      const m = e.data?.stream?.massFlowKgH;
+      const hasNum = typeof m === 'number' && Number.isFinite(m);
+
+      const inAcc = inFlow.get(e.target) ?? { sum: 0, count: 0, totalEdges: 0 };
+      inAcc.totalEdges += 1;
+      if (hasNum) {
+        inAcc.sum += m;
+        inAcc.count += 1;
+      }
+      inFlow.set(e.target, inAcc);
+
+      const outAcc = outFlow.get(e.source) ?? { sum: 0, count: 0, totalEdges: 0 };
+      outAcc.totalEdges += 1;
+      if (hasNum) {
+        outAcc.sum += m;
+        outAcc.count += 1;
+      }
+      outFlow.set(e.source, outAcc);
+    }
+
+    for (const n of sheet.nodes) {
+      if (NON_EQUIPMENT_KINDS.has(n.data.kind)) continue;
+      const inAcc = inFlow.get(n.id);
+      const outAcc = outFlow.get(n.id);
+      if (!inAcc || !outAcc || inAcc.count === 0 || outAcc.count === 0) continue;
+      // Only flag when every connected inlet and outlet process stream has a known mass flow
+      if (inAcc.count < inAcc.totalEdges || outAcc.count < outAcc.totalEdges) continue;
+
+      const denom = Math.max(Math.abs(inAcc.sum), Math.abs(outAcc.sum), 1e-9);
+      const deltaKgH = outAcc.sum - inAcc.sum;
+      const relErrorPct = (Math.abs(deltaKgH) / denom) * 100;
+      const status: MassBalanceBlockResult['status'] =
+        relErrorPct > 5 ? 'error' : relErrorPct > 1 ? 'warning' : 'closed';
+
+      results.push({
+        sheetId: sheet.id,
+        sheetName: sheet.name,
+        nodeId: n.id,
+        tag: n.data.tagId || n.id,
+        label: n.data.label,
+        inStreams: inAcc.count,
+        outStreams: outAcc.count,
+        inKgH: Number(inAcc.sum.toFixed(2)),
+        outKgH: Number(outAcc.sum.toFixed(2)),
+        deltaKgH: Number(deltaKgH.toFixed(2)),
+        relErrorPct: Number(relErrorPct.toFixed(2)),
+        status,
+      });
+    }
+  }
+  return results;
 }
 
 export function buildEquipmentList(

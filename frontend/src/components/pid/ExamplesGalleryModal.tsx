@@ -4,12 +4,15 @@ import {
   BookOpen,
   CheckCircle2,
   FileCode2,
+  FileImage,
+  Loader2,
   Upload,
   X,
 } from 'lucide-react';
 import { EXAMPLE_TEMPLATES, type ExampleTemplateMeta } from '../../data/exampleTemplates';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import { parseAspenInpToFlowsheet } from '../../utils/aspenInpParser';
+import { loadImageAsUnderlay, loadPdfAsUnderlayAndStreams } from '../../utils/pdfUnderlayLoader';
 
 interface ExamplesGalleryModalProps {
   open: boolean;
@@ -26,8 +29,12 @@ const BADGE_STYLE: Record<ExampleTemplateMeta['audience'], string> = {
 export const ExamplesGalleryModal: React.FC<ExamplesGalleryModalProps> = ({ open, onClose }) => {
   const importFlowsheetJson = useWorkbenchStore((s) => s.importFlowsheetJson);
   const setProjectName = useWorkbenchStore((s) => s.setProjectName);
+  const setSheetUnderlay = useWorkbenchStore((s) => s.setSheetUnderlay);
+  const applyStreamTableEntries = useWorkbenchStore((s) => s.applyStreamTableEntries);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
+  const [busyPdf, setBusyPdf] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
 
@@ -60,7 +67,7 @@ export const ExamplesGalleryModal: React.FC<ExamplesGalleryModalProps> = ({ open
       const lower = file.name.toLowerCase();
       if (lower.endsWith('.hsc') || lower.endsWith('.apw') || lower.endsWith('.apwz')) {
         throw new Error(
-          'Binary .hsc / .apw files are proprietary formats. In Aspen Plus, export as Input File (.inp) or Backup (.bkp) — or export HYSYS Workbook stream tables as .xlsx/.csv into the Worksheet.'
+          'Binary .hsc / .apw files are proprietary formats. In Aspen Plus, export as Input File (.inp) or Backup (.bkp) — or export HYSYS Workbook stream tables as .xlsx/.csv into the Stream Table or Worksheet.'
         );
       }
       const text = await file.text();
@@ -73,14 +80,52 @@ export const ExamplesGalleryModal: React.FC<ExamplesGalleryModalProps> = ({ open
         tagRegistry: parsed.tagRegistry,
       });
       setProjectName(parsed.summary.title);
+      const recycleNote =
+        parsed.summary.recycleStreams.length > 0
+          ? ` (${parsed.summary.recycleStreams.length} recycle loop(s) preserved)`
+          : '';
       setImportNotice(
-        `Imported "${parsed.summary.title}": ${parsed.summary.blocksParsed} equipment blocks and ${parsed.summary.streamsParsed} streams.`
+        `Imported "${parsed.summary.title}": ${parsed.summary.blocksParsed} blocks, ${parsed.summary.streamsParsed} streams [${parsed.summary.unitSet}]${recycleNote}.`
       );
-      window.setTimeout(() => onClose(), 900);
+      window.setTimeout(() => onClose(), 1000);
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Failed to parse Aspen .inp/.bkp file.');
     } finally {
       e.target.value = '';
+    }
+  };
+
+  const handlePdfOrImageUnderlay = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportError(null);
+    setImportNotice(null);
+    setBusyPdf(true);
+    try {
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.pdf') || file.type === 'application/pdf') {
+        const res = await loadPdfAsUnderlayAndStreams(file, 1);
+        setSheetUnderlay(res.underlay);
+        let streamNote = '';
+        if (res.extractedStreams.streams.length > 0) {
+          const matched = applyStreamTableEntries(res.extractedStreams.streams);
+          streamNote = ` Extracted ${res.extractedStreams.streams.length} PDF stream(s)${matched > 0 ? ` (${matched} merged onto active flowsheet)` : ''}.`;
+        }
+        setImportNotice(
+          `Loaded "${file.name}" as a P&ID blueprint tracing underlay (${res.underlay.pageCount ?? 1} page(s)).${streamNote}`
+        );
+        window.setTimeout(() => onClose(), 1100);
+      } else {
+        const underlay = await loadImageAsUnderlay(file);
+        setSheetUnderlay(underlay);
+        setImportNotice(`Loaded "${file.name}" as a P&ID blueprint tracing underlay.`);
+        window.setTimeout(() => onClose(), 900);
+      }
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : 'Failed to load PDF/image underlay.');
+    } finally {
+      setBusyPdf(false);
     }
   };
 
@@ -89,9 +134,9 @@ export const ExamplesGalleryModal: React.FC<ExamplesGalleryModalProps> = ({ open
       className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-[1px]"
       role="dialog"
       aria-modal="true"
-      aria-label="Examples Gallery & Aspen Plus Importer"
+      aria-label="Aspen Bridge, PDF Underlay & Examples Gallery"
     >
-      <div className="flex max-h-[88vh] w-full max-w-[740px] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+      <div className="flex max-h-[88vh] w-full max-w-[760px] flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-5 py-3.5">
           <div className="flex items-center gap-2.5">
@@ -100,10 +145,10 @@ export const ExamplesGalleryModal: React.FC<ExamplesGalleryModalProps> = ({ open
             </div>
             <div>
               <h2 className="text-[14px] font-bold text-slate-900">
-                Examples Gallery &amp; Aspen Plus (.inp / .bkp) Bridge
+                Aspen Bridge (.inp / .bkp / PDF) &amp; Examples Gallery
               </h2>
               <p className="text-[11px] text-slate-500">
-                100% offline original templates + instant plain-text Aspen flowsheet to PFD &amp; H&amp;MB importer
+                100% offline Aspen flowsheet importer, PDF blueprint P&amp;ID tracing underlay &amp; industry templates
               </p>
             </div>
           </div>
@@ -128,7 +173,7 @@ export const ExamplesGalleryModal: React.FC<ExamplesGalleryModalProps> = ({ open
                     Import Aspen Plus Input / Backup File (.inp / .bkp)
                   </div>
                   <p className="mt-0.5 text-[11px] text-slate-600">
-                    Auto-generates an editable PFD with orthogonal piping and populates the H&amp;MB Stream Table from your FLOWSHEET, BLOCK, and STREAM sections (no Aspen license required).
+                    Auto-generates an editable PFD with cycle-aware recycle layout, IN-UNITS normalization, and H&amp;MB Stream Table (mass &amp; mole flow, phase, composition).
                   </p>
                 </div>
               </div>
@@ -147,6 +192,41 @@ export const ExamplesGalleryModal: React.FC<ExamplesGalleryModalProps> = ({ open
                 >
                   <Upload className="h-3.5 w-3.5" />
                   Select .inp / .bkp
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Aspen PDF / Image Blueprint Underlay Dropzone */}
+          <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <FileImage className="mt-0.5 h-4 w-4 shrink-0 text-blue-700" />
+                <div>
+                  <div className="font-bold text-slate-900">
+                    Upload Aspen PFD PDF / Image as P&amp;ID Tracing Underlay
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-600">
+                    Renders your Aspen PDF or PFD screenshot as a semi-transparent, scalable blueprint layer on the P&amp;ID canvas so you can trace ISA-5.1 equipment &amp; control loops directly on top (also extracts PDF stream tables when present).
+                  </p>
+                </div>
+              </div>
+              <div>
+                <input
+                  ref={pdfInputRef}
+                  type="file"
+                  accept=".pdf,image/png,image/jpeg,image/webp"
+                  onChange={handlePdfOrImageUnderlay}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={busyPdf}
+                  onClick={() => pdfInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-piw-accent px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {busyPdf ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                  Upload PDF / Image
                 </button>
               </div>
             </div>

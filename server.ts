@@ -57,11 +57,22 @@ export function createApiApp(options: ApiRouterOptions = {}): Express & { stopLi
   );
 
   if (!options.disableRateLimit) {
+    const classroomMode =
+      process.env.CLASSROOM_MODE === '1' || process.env.CLASSROOM_MODE === 'true';
+    const sessionRateLimit = Math.max(
+      10,
+      Number(process.env.SESSION_RATE_LIMIT) || (classroomMode ? 300 : 40)
+    );
+    const apiRateLimit = Math.max(
+      60,
+      Number(process.env.API_RATE_LIMIT) || (classroomMode ? 2000 : 400)
+    );
+
     app.use(
       '/api/session',
       rateLimit({
         windowMs: 60_000,
-        limit: 40,
+        limit: sessionRateLimit,
         standardHeaders: true,
         legacyHeaders: false,
         message: { detail: 'Too many session creation requests. Please try again shortly.' },
@@ -71,7 +82,7 @@ export function createApiApp(options: ApiRouterOptions = {}): Express & { stopLi
       '/api',
       rateLimit({
         windowMs: 60_000,
-        limit: 400,
+        limit: apiRateLimit,
         standardHeaders: true,
         legacyHeaders: false,
         skip: (req) =>

@@ -1,21 +1,56 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { FileCode2, FileDown, ImagePlus, Loader2, X } from 'lucide-react';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import {
   buildAuditReportHtml,
   exportAuditReportPdf,
   sanitizeRasterDataUrl,
+  type AuditChartSnapshot,
   type AuditReportConfig,
   type AuditReportData,
 } from '../../utils/auditReportGenerator';
+import { getCachedChartSnapshots } from '../../utils/chartSnapshotCache';
+import { exportFlowsheetToVectorSvg } from '../../utils/pidCadExporter';
 
 interface AuditReportModalProps {
   open: boolean;
   onClose: () => void;
 }
 
+async function rasterizeSvgToPng(svgText: string, width = 1400, height = 900): Promise<string | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') return null;
+  const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode flowsheet SVG.'));
+      el.src = url;
+    });
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, width, height);
+    const scale = Math.min((width - 32) / Math.max(1, img.width), (height - 32) / Math.max(1, img.height));
+    const drawW = img.width * scale;
+    const drawH = img.height * scale;
+    ctx.drawImage(img, (width - drawW) / 2, (height - drawH) / 2, drawW, drawH);
+    return sanitizeRasterDataUrl(canvas.toDataURL('image/png'));
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export const AuditReportModal: React.FC<AuditReportModalProps> = ({ open, onClose }) => {
   const projectName = useWorkbenchStore((s) => s.projectName);
+  const sheets = useWorkbenchStore((s) => s.sheets);
+  const activeSheetId = useWorkbenchStore((s) => s.activeSheetId);
   const nodes = useWorkbenchStore((s) => s.nodes);
   const edges = useWorkbenchStore((s) => s.edges);
   const tagRegistry = useWorkbenchStore((s) => s.tagRegistry);
@@ -32,15 +67,39 @@ export const AuditReportModal: React.FC<AuditReportModalProps> = ({ open, onClos
   const rsmResult = useWorkbenchStore((s) => s.rsmResult);
   const multiRsmResult = useWorkbenchStore((s) => s.multiRsmResult);
 
+  const activeSheet = sheets.find((s) => s.id === activeSheetId) ?? sheets[0];
+
   const [reportTitle, setReportTitle] = useState(`${projectName} — Diagnostic Audit`);
-  const [clientPlantName, setClientPlantName] = useState('Exothermic CSTR Pilot Plant');
-  const [unitArea, setUnitArea] = useState('Unit 100 — Reaction & Cooling');
+  const [clientPlantName, setClientPlantName] = useState(
+    activeSheet?.titleBlock.plantName || 'Exothermic CSTR Pilot Plant'
+  );
+  const [unitArea, setUnitArea] = useState(
+    activeSheet?.titleBlock.sheetTitle || 'Unit 100 — Reaction & Cooling'
+  );
   const [preparedBy, setPreparedBy] = useState('Process Engineering Consultancy');
-  const [revision, setRevision] = useState('Rev 1.0');
+  const [revision, setRevision] = useState(activeSheet?.titleBlock.revision || 'Rev 1.0');
   const [logoDataUrl, setLogoDataUrl] = useState<string | null>(null);
   const [logoError, setLogoError] = useState<string | null>(null);
   const [exporting, setExporting] = useState<'html' | 'pdf' | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  const lastSyncedProjectRef = useRef<string>(`${projectName}|${activeSheet?.id ?? ''}`);
+  useEffect(() => {
+    const sig = `${projectName}|${activeSheet?.id ?? ''}`;
+    if (open && sig !== lastSyncedProjectRef.current) {
+      lastSyncedProjectRef.current = sig;
+      setReportTitle(`${projectName || 'ProcSense Project'} — Diagnostic Audit`);
+      if (activeSheet?.titleBlock.plantName) {
+        setClientPlantName(activeSheet.titleBlock.plantName);
+      }
+      if (activeSheet?.titleBlock.sheetTitle) {
+        setUnitArea(activeSheet.titleBlock.sheetTitle);
+      }
+      if (activeSheet?.titleBlock.revision) {
+        setRevision(activeSheet.titleBlock.revision);
+      }
+    }
+  }, [open, projectName, activeSheet]);
 
   const [includeSections, setIncludeSections] = useState({
     executiveSummary: true,
@@ -83,22 +142,85 @@ export const AuditReportModal: React.FC<AuditReportModalProps> = ({ open, onClos
 
   const capturePidSnapshot = async (): Promise<string | null> => {
     const el = document.querySelector('.react-flow__viewport')?.parentElement as HTMLElement | null;
-    if (!el) return null;
-    try {
-      const { toPng } = await import('html-to-image');
-      const png = await toPng(el, {
-        cacheBust: false,
-        backgroundColor: '#ffffff',
-        pixelRatio: 1.5,
-      });
-      return sanitizeRasterDataUrl(png);
-    } catch {
-      return null;
+    if (el) {
+      try {
+        const { toPng } = await import('html-to-image');
+        const png = await toPng(el, {
+          cacheBust: false,
+          backgroundColor: '#ffffff',
+          pixelRatio: 1.5,
+        });
+        const safe = sanitizeRasterDataUrl(png);
+        if (safe) return safe;
+      } catch {
+        // Fall through to off-tab geometric vector-to-PNG fallback
+      }
     }
+    // Off-tab fallback: render active sheet from pure geometric Vector SVG to PNG
+    if (activeSheet) {
+      try {
+        const svg = exportFlowsheetToVectorSvg(activeSheet, tagRegistry);
+        return await rasterizeSvgToPng(svg);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  const captureChartSnapshots = async (): Promise<AuditChartSnapshot[]> => {
+    const byKey = new Map<string, AuditChartSnapshot>();
+    for (const snap of getCachedChartSnapshots()) {
+      const safe = sanitizeRasterDataUrl(snap.dataUrl);
+      if (safe) {
+        byKey.set(snap.title.trim().toLowerCase(), { title: snap.title, dataUrl: safe });
+      }
+    }
+
+    // Also capture any currently mounted Plotly charts fresh from the DOM
+    if (typeof document !== 'undefined') {
+      const plotNodes = Array.from(document.querySelectorAll('.js-plotly-plot')) as HTMLElement[];
+      if (plotNodes.length > 0) {
+        try {
+          const PlotlyMod = await import('plotly.js-dist-min');
+          const Plotly = PlotlyMod.default ?? PlotlyMod;
+          let fallbackIdx = 1;
+          for (const node of plotNodes.slice(0, 8)) {
+            try {
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              const layoutTitle = (node as any)?._fullLayout?.title?.text;
+              const rawTitle =
+                typeof layoutTitle === 'string' && layoutTitle.trim() && layoutTitle !== 'Click to enter Plot title'
+                  ? layoutTitle.replace(/<[^>]+>/g, '').trim()
+                  : `Analytics Chart ${fallbackIdx++}`;
+              const dataUrl = await Plotly.toImage(node, {
+                format: 'png',
+                width: 960,
+                height: 460,
+                scale: 2,
+              });
+              const safe = sanitizeRasterDataUrl(dataUrl);
+              if (safe) {
+                byKey.set(rawTitle.toLowerCase(), { title: rawTitle, dataUrl: safe });
+              }
+            } catch {
+              // Skip unrendered or hidden Plotly container
+            }
+          }
+        } catch {
+          // Use cached snapshots only if Plotly import fails
+        }
+      }
+    }
+
+    return Array.from(byKey.values()).slice(0, 10);
   };
 
   const buildPayload = async (): Promise<{ config: AuditReportConfig; data: AuditReportData }> => {
-    const pidImg = includeSections.flowsheetRegistry ? await capturePidSnapshot() : null;
+    const [pidImg, chartSnapshots] = await Promise.all([
+      includeSections.flowsheetRegistry ? capturePidSnapshot() : Promise.resolve(null),
+      captureChartSnapshots(),
+    ]);
     const config: AuditReportConfig = {
       reportTitle: reportTitle.trim() || 'ProcSense Diagnostic Audit Report',
       clientPlantName: clientPlantName.trim(),
@@ -107,6 +229,7 @@ export const AuditReportModal: React.FC<AuditReportModalProps> = ({ open, onClos
       revision: revision.trim() || 'Rev 1.0',
       logoDataUrl,
       pidImageDataUrl: pidImg,
+      chartSnapshots,
       includeSections,
     };
     const data: AuditReportData = {

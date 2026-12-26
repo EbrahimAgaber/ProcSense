@@ -1,7 +1,9 @@
-import React, { useMemo, useState } from 'react';
-import { Download, Table2, X } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { ArrowUpRight, Download, Loader2, Table2, Upload, X } from 'lucide-react';
+import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { PIDEdge, StreamData } from '../../types';
+import { parseAspenStreamTableMatrix, parseCsvMatrix } from '../../utils/aspenStreamTableParser';
 
 interface StreamTableDrawerProps {
   open: boolean;
@@ -10,8 +12,13 @@ interface StreamTableDrawerProps {
 
 const PHASES: Array<NonNullable<StreamData['phase']>> = ['Liquid', 'Vapor', 'Two-Phase', 'Solid'];
 
+const FORMULA_PREFIXES = new Set(['=', '+', '-', '@', '\t', '\r']);
+
 function csvEscape(v: unknown): string {
-  const s = v === null || v === undefined ? '' : String(v);
+  let s = v === null || v === undefined ? '' : String(v);
+  if (s.length > 0 && FORMULA_PREFIXES.has(s[0])) {
+    s = `'${s}`;
+  }
   return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
@@ -19,7 +26,13 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
   const sheets = useWorkbenchStore((s) => s.sheets);
   const activeSheetId = useWorkbenchStore((s) => s.activeSheetId);
   const updateEdgeStream = useWorkbenchStore((s) => s.updateEdgeStream);
+  const applyStreamTableEntries = useWorkbenchStore((s) => s.applyStreamTableEntries);
+  const setDataset = useWorkbenchStore((s) => s.setDataset);
+  const setActiveModule = useWorkbenchStore((s) => s.setActiveModule);
   const [scope, setScope] = useState<'active' | 'plant'>('active');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const rows = useMemo(() => {
     const targetSheets = scope === 'plant' ? sheets : sheets.filter((s) => s.id === activeSheetId);
@@ -51,7 +64,7 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
 
   if (!open) return null;
 
-  const handleExportCsv = () => {
+  const buildCsvText = () => {
     const headers = [
       'Sheet',
       'Drawing No',
@@ -61,6 +74,7 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
       'To',
       'Phase',
       'Mass Flow (kg/h)',
+      'Mole Flow (kmol/h)',
       'Temp (°C)',
       'Press (bar)',
       'Composition',
@@ -82,6 +96,7 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
           r.toTag,
           s.phase ?? '',
           s.massFlowKgH ?? '',
+          s.moleFlowKmolH ?? '',
           s.temperatureC ?? '',
           s.pressureBar ?? '',
           s.compositionSummary ?? '',
@@ -94,13 +109,65 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
           .join(',');
       }),
     ];
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+    return lines.join('\n');
+  };
+
+  const handleExportCsv = () => {
+    const blob = new Blob([buildCsvText()], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `plant_hmb_stream_table_${scope}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleSendToWorksheet = async () => {
+    if (rows.length === 0) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const csv = buildCsvText();
+      const file = new File([csv], `hmb_stream_table_${scope}.csv`, { type: 'text/csv' });
+      const info = await api.uploadDataset(file);
+      const rowsRes = await api.getDatasetRows(info.dataset_id, 0, Math.min(info.rows, 5000));
+      setDataset(info, rowsRes.rows);
+      setActiveModule('worksheet');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Failed to send stream table to Worksheet.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportAspenTable = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBusy(true);
+    setNotice(null);
+    try {
+      const lower = file.name.toLowerCase();
+      let matrix: Array<Array<string | number | boolean | Date | null | undefined>>;
+      if (lower.endsWith('.xlsx')) {
+        const { readSheet } = await import('read-excel-file/browser');
+        matrix = (await readSheet(file)) as unknown as Array<Array<string | number | boolean | Date | null | undefined>>;
+      } else {
+        const text = await file.text();
+        matrix = parseCsvMatrix(text);
+      }
+      const parsed = parseAspenStreamTableMatrix(matrix);
+      const matched = applyStreamTableEntries(parsed.streams, activeSheetId);
+      setNotice(
+        matched > 0
+          ? `Updated ${matched} flowsheet stream(s) from ${file.name} (${parsed.streams.length} parsed).`
+          : `Parsed ${parsed.streams.length} stream(s) from ${file.name}, but none matched current edge stream numbers.`
+      );
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Failed to import Aspen/HYSYS stream table.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const parseOptNum = (val: string): number | null => {
@@ -145,8 +212,40 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
               Entire Plant ({sheets.length} sheets)
             </button>
           </div>
+          {notice && (
+            <span className="max-w-[320px] truncate rounded bg-blue-50 px-2 py-0.5 text-[10.5px] font-medium text-blue-800">
+              {notice}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-1.5">
+          <input
+            ref={importInputRef}
+            type="file"
+            accept=".xlsx,.csv"
+            onChange={handleImportAspenTable}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => importInputRef.current?.click()}
+            disabled={busy}
+            title="Import Aspen Plus / HYSYS stream summary (.xlsx or .csv) onto matching flowsheet edges"
+            className="inline-flex h-6 items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-40"
+          >
+            <Upload className="h-3 w-3" />
+            Import Aspen Table
+          </button>
+          <button
+            type="button"
+            onClick={handleSendToWorksheet}
+            disabled={busy || rows.length === 0}
+            title="Push this H&MB Stream Table into Data Worksheet for Regression, PCA & Graph Builder"
+            className="inline-flex h-6 items-center gap-1 rounded border border-blue-300 bg-blue-50 px-2 text-[11px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
+          >
+            {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <ArrowUpRight className="h-3 w-3" />}
+            Send → Worksheet
+          </button>
           <button
             type="button"
             onClick={handleExportCsv}
@@ -181,7 +280,8 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
                 <th className="px-2 py-1.5">From → To</th>
                 <th className="px-2 py-1.5">Description</th>
                 <th className="px-2 py-1.5">Phase</th>
-                <th className="px-2 py-1.5">Flow (kg/h)</th>
+                <th className="px-2 py-1.5">Mass (kg/h)</th>
+                <th className="px-2 py-1.5">Mole (kmol/h)</th>
                 <th className="px-2 py-1.5">T (°C)</th>
                 <th className="px-2 py-1.5">P (bar)</th>
                 <th className="px-2 py-1.5">Composition</th>
@@ -253,6 +353,21 @@ export const StreamTableDrawer: React.FC<StreamTableDrawerProps> = ({ open, onCl
                           updateEdgeStream(
                             edge.id,
                             { massFlowKgH: parseOptNum(e.target.value) },
+                            sheetId
+                          )
+                        }
+                        className="w-20 rounded border border-slate-200 px-1.5 py-0.5 font-mono text-[11px] focus:border-piw-accent focus:outline-none"
+                      />
+                    </td>
+                    <td className="px-1.5 py-1">
+                      <input
+                        type="number"
+                        step="any"
+                        value={s.moleFlowKmolH ?? ''}
+                        onChange={(e) =>
+                          updateEdgeStream(
+                            edge.id,
+                            { moleFlowKmolH: parseOptNum(e.target.value) },
                             sheetId
                           )
                         }

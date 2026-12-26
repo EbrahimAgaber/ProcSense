@@ -29,7 +29,8 @@ function resolveSessionSecret(): string {
 
 const SECRET_KEY = resolveSessionSecret();
 
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const SESSION_TTL_HOURS = Math.max(1, Math.min(168, Number(process.env.SESSION_TTL_HOURS) || 12));
+export const SESSION_TTL_MS = SESSION_TTL_HOURS * 60 * 60 * 1000; // Default 12 hours
 const LOCAL_WORKSTATION_SESSION_ID = 'sess_local_workstation';
 
 export interface AuthenticatedRequest extends Request {

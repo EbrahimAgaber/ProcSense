@@ -1,10 +1,14 @@
 /**
  * Pure-TypeScript Aspen Plus `.inp` / `.bkp` Plain-Text Flowsheet Importer.
  *
- * Parses standard Aspen Plus ASCII input/backup files (TITLE, FLOWSHEET, BLOCK,
- * STREAM sections) into an editable ProcSense FlowsheetSheet with automatic
- * left-to-right DAG topological layout, ISA/Lab symbol mapping, and H&MB
- * StreamData population — 100% offline with zero external dependencies.
+ * Parses standard Aspen Plus ASCII input/backup files (TITLE, IN-UNITS, FLOWSHEET,
+ * BLOCK, STREAM sections) into an editable ProcSense FlowsheetSheet with:
+ * - Global IN-UNITS unit-set resolution (SI, ENG, MET, METCBAR, explicit overrides)
+ * - Multi-line FLOWSHEET continuation support & heat/work stream detection
+ * - Unit-normalized Temperature (°C), Pressure (bar), Mass Flow (kg/h), Mole Flow (kmol/h),
+ *   and Vapor Fraction / Phase inference (Liquid / Vapor / Two-Phase)
+ * - Cycle-aware DAG topological layout (DFS feedback-arc handling for recycle loops)
+ * - 100% offline execution with zero external dependencies.
  *
  * Scope note: Imports flowsheet topology, equipment tags, and stream conditions
  * for PFD/P&ID drafting, analytics, and control diagnostics; does not execute
@@ -35,6 +39,9 @@ export interface ParsedAspenStream {
   pressureBar: number | null;
   massFlowKgH: number | null;
   moleFlowKmolH: number | null;
+  vaporFraction: number | null;
+  phase: NonNullable<StreamData['phase']>;
+  isUtilityOrEnergy?: boolean;
   compositions: Record<string, number>;
   sourceBlockId?: string;
   targetBlockId?: string;
@@ -47,10 +54,31 @@ export interface AspenImportResult {
     title: string;
     blocksParsed: number;
     streamsParsed: number;
+    recycleStreams: string[];
+    unitSet: string;
     unmappedModels: string[];
     warnings: string[];
   };
 }
+
+interface AspenUnitDefaults {
+  setName: string;
+  temp: string;
+  pres: string;
+  massFlow: string;
+  moleFlow: string;
+}
+
+const ASPEN_UNIT_SETS: Record<string, Omit<AspenUnitDefaults, 'setName'>> = {
+  SI: { temp: 'K', pres: 'PA', massFlow: 'KG/SEC', moleFlow: 'KMOL/SEC' },
+  'SI-CBAR': { temp: 'C', pres: 'BAR', massFlow: 'KG/HR', moleFlow: 'KMOL/HR' },
+  ENG: { temp: 'F', pres: 'PSI', massFlow: 'LB/HR', moleFlow: 'LBMOL/HR' },
+  MET: { temp: 'C', pres: 'BAR', massFlow: 'KG/HR', moleFlow: 'KMOL/HR' },
+  METCBAR: { temp: 'C', pres: 'BAR', massFlow: 'KG/HR', moleFlow: 'KMOL/HR' },
+  METBAR: { temp: 'C', pres: 'BAR', massFlow: 'KG/HR', moleFlow: 'KMOL/HR' },
+  METTEMP: { temp: 'C', pres: 'ATM', massFlow: 'KG/HR', moleFlow: 'KMOL/HR' },
+  CGS: { temp: 'C', pres: 'ATM', massFlow: 'G/SEC', moleFlow: 'MOL/SEC' },
+};
 
 const ASPEN_MODEL_MAP: Record<string, { kind: PIDNodeKind; label: string }> = {
   RCSTR: { kind: 'cstr', label: 'CSTR Reactor' },
@@ -93,7 +121,7 @@ function stripComment(line: string): string {
   return semi >= 0 ? line.slice(0, semi) : line;
 }
 
-function normalizeTempToC(val: number, unit?: string): number {
+export function normalizeTempToC(val: number, unit?: string): number {
   const u = (unit || 'C').toUpperCase();
   if (u === 'K') return Number((val - 273.15).toFixed(2));
   if (u === 'F') return Number((((val - 32) * 5) / 9).toFixed(2));
@@ -101,7 +129,7 @@ function normalizeTempToC(val: number, unit?: string): number {
   return Number(val.toFixed(2));
 }
 
-function normalizePresToBar(val: number, unit?: string): number {
+export function normalizePresToBar(val: number, unit?: string): number {
   const u = (unit || 'BAR').toUpperCase();
   if (u === 'ATM') return Number((val * 1.01325).toFixed(3));
   if (u === 'PSI' || u === 'PSIA') return Number((val * 0.0689476).toFixed(3));
@@ -113,14 +141,28 @@ function normalizePresToBar(val: number, unit?: string): number {
   return Number(val.toFixed(3));
 }
 
-function normalizeMassFlowToKgH(val: number, unit?: string): number {
+export function normalizeMassFlowToKgH(val: number, unit?: string): number {
   const u = (unit || 'KG/HR').toUpperCase();
   if (u === 'LB/HR') return Number((val * 0.453592).toFixed(2));
   if (u === 'KG/SEC' || u === 'KG/S') return Number((val * 3600).toFixed(2));
   if (u === 'KG/MIN') return Number((val * 60).toFixed(2));
+  if (u === 'G/SEC' || u === 'G/S') return Number((val * 3.6).toFixed(2));
   if (u === 'TONNE/DAY' || u === 'MT/DAY') return Number(((val * 1000) / 24).toFixed(2));
   if (u === 'G/MIN') return Number((val * 0.06).toFixed(3));
   return Number(val.toFixed(2));
+}
+
+export function normalizeMoleFlowToKmolH(val: number, unit?: string): number {
+  const u = (unit || 'KMOL/HR').toUpperCase();
+  if (u === 'LBMOL/HR') return Number((val * 0.45359237).toFixed(3));
+  if (u === 'KMOL/SEC' || u === 'KMOL/S') return Number((val * 3600).toFixed(3));
+  if (u === 'KMOL/MIN') return Number((val * 60).toFixed(3));
+  if (u === 'KMOL/DAY') return Number((val / 24).toFixed(3));
+  if (u === 'MOL/SEC' || u === 'MOL/S') return Number((val * 3.6).toFixed(3));
+  if (u === 'MOL/MIN') return Number((val * 0.06).toFixed(4));
+  if (u === 'MOL/HR') return Number((val * 0.001).toFixed(4));
+  if (u === 'MMOL/HR') return Number((val * 1e-6).toFixed(6));
+  return Number(val.toFixed(3));
 }
 
 function parseKvNumberAndUnit(text: string, key: string): { value: number; unit?: string } | null {
@@ -132,9 +174,86 @@ function parseKvNumberAndUnit(text: string, key: string): { value: number; unit?
   return { value: num, unit: m[2]?.trim() };
 }
 
+function parseStreamTokens(raw: string): Array<{ id: string; isEnergy: boolean }> {
+  const out: Array<{ id: string; isEnergy: boolean }> = [];
+  // Strip parenthesized port tags like (IN), (OUT), (Q-OUT) while detecting heat/work ports
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.startsWith('(') && tok.endsWith(')')) continue;
+    const clean = tok.replace(/^\(|\)$/g, '').replace(/["']/g, '').trim();
+    if (!clean) continue;
+    const nextTok = tokens[i + 1] ?? '';
+    const isPortEnergy = /^\((?:Q|W|HEAT|WORK)/i.test(nextTok);
+    const isNameEnergy = /^(?:Q|W)[-_]/i.test(clean);
+    out.push({ id: clean, isEnergy: isPortEnergy || isNameEnergy });
+  }
+  return out;
+}
+
+/**
+ * Identify back-edges (recycle loops) via DFS starting from feed-entry blocks
+ * so recycle streams do not corrupt left-to-right topological column ranking.
+ */
+function findRecycleStreamIds(
+  blockMap: Map<string, ParsedAspenBlock>,
+  streamMap: Map<string, ParsedAspenStream>
+): Set<string> {
+  const adj = new Map<string, Array<{ target: string; streamId: string }>>();
+  const inDegree = new Map<string, number>();
+  for (const id of blockMap.keys()) {
+    adj.set(id, []);
+    inDegree.set(id, 0);
+  }
+  for (const st of streamMap.values()) {
+    if (st.sourceBlockId && st.targetBlockId) {
+      adj.get(st.sourceBlockId)?.push({ target: st.targetBlockId, streamId: st.id });
+      inDegree.set(st.targetBlockId, (inDegree.get(st.targetBlockId) ?? 0) + 1);
+    }
+  }
+
+  // Prioritize feed-entry blocks (blocks that receive external boundary feed streams)
+  const feedEntryBlocks = new Set<string>();
+  for (const st of streamMap.values()) {
+    if (!st.sourceBlockId && st.targetBlockId) {
+      feedEntryBlocks.add(st.targetBlockId);
+    }
+  }
+
+  const orderedStarts = Array.from(blockMap.keys()).sort((a, b) => {
+    const aFeed = feedEntryBlocks.has(a) ? 0 : 1;
+    const bFeed = feedEntryBlocks.has(b) ? 0 : 1;
+    if (aFeed !== bFeed) return aFeed - bFeed;
+    return (inDegree.get(a) ?? 0) - (inDegree.get(b) ?? 0);
+  });
+
+  const state = new Map<string, 0 | 1 | 2>(); // 0=unvisited, 1=visiting, 2=visited
+  const recycleIds = new Set<string>();
+
+  const dfs = (u: string) => {
+    state.set(u, 1);
+    for (const edge of adj.get(u) ?? []) {
+      const vState = state.get(edge.target) ?? 0;
+      if (vState === 1 || edge.target === u) {
+        recycleIds.add(edge.streamId);
+      } else if (vState === 0) {
+        dfs(edge.target);
+      }
+    }
+    state.set(u, 2);
+  };
+
+  for (const start of orderedStarts) {
+    if ((state.get(start) ?? 0) === 0) {
+      dfs(start);
+    }
+  }
+  return recycleIds;
+}
+
 /**
  * Parses an Aspen Plus `.inp` or `.bkp` text file into a ProcSense FlowsheetSheet
- * with automatic DAG topological layout and H&MB stream data.
+ * with automatic cycle-aware DAG topological layout and H&MB stream data.
  */
 export function parseAspenInpToFlowsheet(
   rawText: string,
@@ -144,9 +263,17 @@ export function parseAspenInpToFlowsheet(
   const warnings: string[] = [];
   const unmappedModels = new Set<string>();
 
-  let title = filename.replace(/\.(inp|bkp)$/i, '') || 'Aspen Plus Flowsheet';
+  let title = filename.replace(/\.(inp|bkp|txt)$/i, '') || 'Aspen Plus Flowsheet';
   const blockMap = new Map<string, ParsedAspenBlock>();
   const streamMap = new Map<string, ParsedAspenStream>();
+
+  const unitDefaults: AspenUnitDefaults = {
+    setName: 'MET',
+    temp: 'C',
+    pres: 'BAR',
+    massFlow: 'KG/HR',
+    moleFlow: 'KMOL/HR',
+  };
 
   const ensureStream = (id: string): ParsedAspenStream => {
     const clean = id.trim();
@@ -157,31 +284,111 @@ export function parseAspenInpToFlowsheet(
         pressureBar: null,
         massFlowKgH: null,
         moleFlowKmolH: null,
+        vaporFraction: null,
+        phase: 'Liquid',
         compositions: {},
       });
     }
     return streamMap.get(clean)!;
   };
 
-  let section: 'none' | 'flowsheet' | 'stream' | 'block' = 'none';
+  let section: 'none' | 'in-units' | 'flowsheet' | 'stream' | 'block' = 'none';
   let activeStreamId: string | null = null;
   let activeStreamBuffer: string[] = [];
+  let activeFlowsheetBlockText: string | null = null;
+
+  const parseInUnitsText = (text: string) => {
+    const tokens = text.trim().split(/\s+/);
+    for (const tok of tokens) {
+      const upper = tok.toUpperCase();
+      if (upper in ASPEN_UNIT_SETS) {
+        const preset = ASPEN_UNIT_SETS[upper];
+        unitDefaults.setName = upper;
+        unitDefaults.temp = preset.temp;
+        unitDefaults.pres = preset.pres;
+        unitDefaults.massFlow = preset.massFlow;
+        unitDefaults.moleFlow = preset.moleFlow;
+      }
+    }
+    const tMatch = text.match(/\bTEMPERATURE\s*=\s*([A-Za-z0-9/._-]+)/i);
+    if (tMatch) unitDefaults.temp = tMatch[1].toUpperCase();
+    const pMatch = text.match(/\bPRESSURE\s*=\s*([A-Za-z0-9/._-]+)/i);
+    if (pMatch) unitDefaults.pres = pMatch[1].toUpperCase();
+    const mfMatch = text.match(/\bMASS-FLOW\s*=\s*([A-Za-z0-9/._-]+)/i);
+    if (mfMatch) unitDefaults.massFlow = mfMatch[1].toUpperCase();
+    const molMatch = text.match(/\bMOLE-FLOW\s*=\s*([A-Za-z0-9/._-]+)/i);
+    if (molMatch) unitDefaults.moleFlow = molMatch[1].toUpperCase();
+  };
+
+  const flushFlowsheetBlock = () => {
+    if (!activeFlowsheetBlockText) return;
+    const stmt = activeFlowsheetBlockText.trim();
+    activeFlowsheetBlockText = null;
+    const m = stmt.match(/^BLOCK\s+([A-Za-z0-9_.-]+)\s+(.*)$/i);
+    if (!m) return;
+
+    const id = m[1];
+    const rest = m[2];
+    const inMatch = rest.match(/\bIN\s*=\s*(.*?)(?=\s+\bOUT\s*=|$)/i);
+    const outMatch = rest.match(/\bOUT\s*=\s*(.*?)(?=\s+\bIN\s*=|$)/i);
+    const inTokens = inMatch ? parseStreamTokens(inMatch[1]) : [];
+    const outTokens = outMatch ? parseStreamTokens(outMatch[1]) : [];
+
+    const inStreams = inTokens.map((t) => t.id);
+    const outStreams = outTokens.map((t) => t.id);
+
+    const existing = blockMap.get(id);
+    if (existing) {
+      existing.inStreams.push(...inStreams);
+      existing.outStreams.push(...outStreams);
+    } else {
+      blockMap.set(id, {
+        id,
+        model: 'UNIT',
+        kind: 'cstr',
+        inStreams,
+        outStreams,
+      });
+    }
+    for (const t of inTokens) {
+      const st = ensureStream(t.id);
+      st.targetBlockId = id;
+      if (t.isEnergy) st.isUtilityOrEnergy = true;
+    }
+    for (const t of outTokens) {
+      const st = ensureStream(t.id);
+      st.sourceBlockId = id;
+      if (t.isEnergy) st.isUtilityOrEnergy = true;
+    }
+  };
 
   const flushStreamBuffer = () => {
     if (!activeStreamId || activeStreamBuffer.length === 0) return;
     const st = ensureStream(activeStreamId);
     const joined = activeStreamBuffer.join(' ');
     const temp = parseKvNumberAndUnit(joined, 'TEMP');
-    if (temp) st.temperatureC = normalizeTempToC(temp.value, temp.unit);
+    if (temp) st.temperatureC = normalizeTempToC(temp.value, temp.unit ?? unitDefaults.temp);
     const pres = parseKvNumberAndUnit(joined, 'PRES');
-    if (pres) st.pressureBar = normalizePresToBar(pres.value, pres.unit);
+    if (pres) st.pressureBar = normalizePresToBar(pres.value, pres.unit ?? unitDefaults.pres);
     const mflow = parseKvNumberAndUnit(joined, 'MASS-FLOW');
-    if (mflow) st.massFlowKgH = normalizeMassFlowToKgH(mflow.value, mflow.unit);
+    if (mflow) st.massFlowKgH = normalizeMassFlowToKgH(mflow.value, mflow.unit ?? unitDefaults.massFlow);
     const molFlow = parseKvNumberAndUnit(joined, 'MOLE-FLOW');
-    if (molFlow) st.moleFlowKmolH = Number(molFlow.value.toFixed(3));
+    if (molFlow) {
+      st.moleFlowKmolH = normalizeMoleFlowToKmolH(molFlow.value, molFlow.unit ?? unitDefaults.moleFlow);
+    }
+    const vfrac = parseKvNumberAndUnit(joined, 'VFRAC') ?? parseKvNumberAndUnit(joined, 'VAP-FRAC');
+    if (vfrac) {
+      const vf = Math.max(0, Math.min(1, vfrac.value));
+      st.vaporFraction = Number(vf.toFixed(4));
+      if (vf >= 0.999) st.phase = 'Vapor';
+      else if (vf <= 0.001) st.phase = 'Liquid';
+      else st.phase = 'Two-Phase';
+    }
 
     // Extract MOLE-FRAC / MASS-FRAC component pairs (e.g. MOLE-FRAC BENZENE 0.5 / TOLUENE 0.5)
-    const fracMatch = joined.match(/(?:MOLE-FRAC|MASS-FRAC)\s+([^;]+?)(?=\b(?:SUBSTREAM|TEMP|PRES|MASS-FLOW|MOLE-FLOW|PARAM)\b|$)/i);
+    const fracMatch = joined.match(
+      /(?:MOLE-FRAC|MASS-FRAC)\s+([^;]+?)(?=\b(?:SUBSTREAM|TEMP|PRES|VFRAC|VAP-FRAC|MASS-FLOW|MOLE-FLOW|PARAM)\b|$)/i
+    );
     if (fracMatch) {
       const pairs = fracMatch[1].split('/');
       for (const p of pairs) {
@@ -203,17 +410,24 @@ export function parseAspenInpToFlowsheet(
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
 
-    // Top-level keywords start at column 0 (no leading indentation) or match section headers
+    // Top-level keywords start at column 0 (no leading indentation)
     const isTopLevel = !/^\s/.test(rawLine);
 
     if (isTopLevel) {
       flushStreamBuffer();
+      flushFlowsheetBlock();
       activeStreamId = null;
 
       const titleMatch = trimmed.match(/^TITLE\s+['"]?(.+?)['"]?$/i);
       if (titleMatch) {
         title = titleMatch[1].trim();
         section = 'none';
+        continue;
+      }
+
+      if (/^IN-UNITS\b/i.test(trimmed)) {
+        section = 'in-units';
+        parseInUnitsText(trimmed.replace(/^IN-UNITS\b/i, ''));
         continue;
       }
 
@@ -261,54 +475,22 @@ export function parseAspenInpToFlowsheet(
       }
     }
 
-    if (section === 'flowsheet') {
-      // e.g. BLOCK R-101 IN=S1 S2 OUT=S3
-      const m = trimmed.match(/^BLOCK\s+([A-Za-z0-9_.-]+)\s+(.*)$/i);
-      if (m) {
-        const id = m[1];
-        const rest = m[2];
-        const inMatch = rest.match(/\bIN\s*=\s*(.*?)(?=\s+\bOUT\s*=|$)/i);
-        const outMatch = rest.match(/\bOUT\s*=\s*(.*?)(?=\s+\bIN\s*=|$)/i);
-        const inStreams = inMatch
-          ? inMatch[1]
-              .trim()
-              .split(/\s+/)
-              .map((s) => s.replace(/^\(|\)$/g, '').trim())
-              .filter(Boolean)
-          : [];
-        const outStreams = outMatch
-          ? outMatch[1]
-              .trim()
-              .split(/\s+/)
-              .map((s) => s.replace(/^\(|\)$/g, '').trim())
-              .filter(Boolean)
-          : [];
-
-        const existing = blockMap.get(id);
-        if (existing) {
-          existing.inStreams.push(...inStreams);
-          existing.outStreams.push(...outStreams);
-        } else {
-          blockMap.set(id, {
-            id,
-            model: 'UNIT',
-            kind: 'cstr',
-            inStreams,
-            outStreams,
-          });
-        }
-        for (const s of inStreams) {
-          ensureStream(s).targetBlockId = id;
-        }
-        for (const s of outStreams) {
-          ensureStream(s).sourceBlockId = id;
-        }
+    if (section === 'in-units') {
+      parseInUnitsText(trimmed);
+    } else if (section === 'flowsheet') {
+      if (/^BLOCK\s+/i.test(trimmed)) {
+        flushFlowsheetBlock();
+        activeFlowsheetBlockText = trimmed;
+      } else if (activeFlowsheetBlockText) {
+        // Multi-line continuation of a FLOWSHEET BLOCK statement (e.g. wrapped IN=/OUT= streams)
+        activeFlowsheetBlockText += ` ${trimmed}`;
       }
     } else if (section === 'stream' && activeStreamId) {
       activeStreamBuffer.push(trimmed);
     }
   }
   flushStreamBuffer();
+  flushFlowsheetBlock();
 
   if (blockMap.size === 0) {
     throw new Error(
@@ -316,7 +498,25 @@ export function parseAspenInpToFlowsheet(
     );
   }
 
-  // Compute DAG topological layers (left-to-right column ranks)
+  // Infer vapor phase for compressor outlets when VFRAC wasn't explicitly specified
+  for (const st of streamMap.values()) {
+    if (st.vaporFraction === null && st.sourceBlockId) {
+      const srcBlock = blockMap.get(st.sourceBlockId);
+      if (srcBlock && (srcBlock.model === 'COMPR' || srcBlock.model === 'MCOMPR')) {
+        st.phase = 'Vapor';
+      }
+    }
+  }
+
+  // Detect recycle back-edges so cycles do not corrupt left-to-right topological ranks
+  const recycleStreamIds = findRecycleStreamIds(blockMap, streamMap);
+  if (recycleStreamIds.size > 0) {
+    warnings.push(
+      `Detected ${recycleStreamIds.size} recycle loop stream(s) (${Array.from(recycleStreamIds).join(', ')}) and preserved left-to-right DAG layout.`
+    );
+  }
+
+  // Compute DAG topological layers (excluding recycle back-edges)
   const blockIds = Array.from(blockMap.keys());
   const rank = new Map<string, number>();
   for (const id of blockIds) rank.set(id, 0);
@@ -324,6 +524,7 @@ export function parseAspenInpToFlowsheet(
   for (let pass = 0; pass < blockIds.length; pass++) {
     let changed = false;
     for (const st of streamMap.values()) {
+      if (recycleStreamIds.has(st.id)) continue;
       if (st.sourceBlockId && st.targetBlockId && st.sourceBlockId !== st.targetBlockId) {
         const rSrc = rank.get(st.sourceBlockId) ?? 0;
         const rTgt = rank.get(st.targetBlockId) ?? 0;
@@ -399,10 +600,12 @@ export function parseAspenInpToFlowsheet(
     const streamData: StreamData = {
       streamNo: st.id,
       name: st.id,
-      phase: 'Liquid',
+      phase: st.phase,
       temperatureC: st.temperatureC,
       pressureBar: st.pressureBar,
       massFlowKgH: st.massFlowKgH,
+      moleFlowKmolH: st.moleFlowKmolH,
+      vaporFraction: st.vaporFraction,
       compositionSummary: compSummary,
     };
 
@@ -440,15 +643,21 @@ export function parseAspenInpToFlowsheet(
     }
 
     if (srcNodeId && tgtNodeId) {
+      const isRecycle = recycleStreamIds.has(st.id);
+      const isEnergy = Boolean(st.isUtilityOrEnergy);
       edges.push({
         id: `aspen-edge-${edgeCounter++}`,
         source: srcNodeId,
         target: tgtNodeId,
         type: 'orthogonalJump',
-        label: st.id,
-        style: { stroke: '#0369a1', strokeWidth: 2.2 },
+        label: isRecycle ? `${st.id} (Recycle)` : st.id,
+        style: isEnergy
+          ? { stroke: '#0d9488', strokeWidth: 1.9, strokeDasharray: '10 3 2 3' }
+          : isRecycle
+            ? { stroke: '#0284c7', strokeWidth: 2.2, strokeDasharray: '7 3' }
+            : { stroke: '#0369a1', strokeWidth: 2.2 },
         data: {
-          streamType: 'process',
+          streamType: isEnergy ? 'utility' : 'process',
           stream: streamData,
         },
       });
@@ -471,7 +680,7 @@ export function parseAspenInpToFlowsheet(
       drawingNumber: 'PFD-ASPEN-001',
       sheetTitle: title,
       plantName: 'Imported from Aspen Plus (.inp/.bkp)',
-      notes: 'Topology & H&MB imported via ProcSense Aspen Bridge. Edit tags, add control loops, or switch to P&ID mode.',
+      notes: `Topology & H&MB imported via ProcSense Aspen Bridge (IN-UNITS: ${unitDefaults.setName}). Edit tags, add control loops, or switch to P&ID mode.`,
     }),
   };
 
@@ -482,6 +691,8 @@ export function parseAspenInpToFlowsheet(
       title,
       blocksParsed: blockMap.size,
       streamsParsed: streamMap.size,
+      recycleStreams: Array.from(recycleStreamIds),
+      unitSet: unitDefaults.setName,
       unmappedModels: Array.from(unmappedModels),
       warnings,
     },

@@ -7,6 +7,7 @@ import {
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
+  useViewport,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
@@ -259,12 +260,26 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
       case 'exportPng':
         void exportDiagram('png');
         break;
-      case 'exportSvg':
-        void exportDiagram('svg');
+      case 'exportSvg': {
+        const st = useWorkbenchStore.getState();
+        const currentSheet = st.sheets.find((s) => s.id === st.activeSheetId) ?? st.sheets[0];
+        if (!currentSheet) break;
+        const svg = exportFlowsheetToVectorSvg(currentSheet, st.tagRegistry);
+        const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${currentSheet.titleBlock.drawingNumber || 'pid_flowsheet'}_vector.svg`;
+        a.click();
+        URL.revokeObjectURL(url);
         break;
+      }
       case 'exportPdf':
       case 'openPdfModal':
         setPdfModalOpen(true);
+        break;
+      case 'openAspenModal':
+        setExamplesModalOpen(true);
         break;
       case 'importJson':
         fileInputRef.current?.click();
@@ -275,6 +290,23 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
   }, [pidCanvasCommand, fitView, zoomIn, zoomOut, exportDiagram]);
 
   const isBlueprint = canvasTheme === 'blueprint';
+
+  const setSheetUnderlay = useWorkbenchStore((s) => s.setSheetUnderlay);
+  const updateSheetUnderlay = useWorkbenchStore((s) => s.updateSheetUnderlay);
+  const viewport = useViewport();
+  const activeUnderlay = activeSheet?.underlay ?? null;
+
+  // Floating subtle Drawing Stamp + Blueprint Underlay Overlay
+  const underlayTransformStyle = useMemo<React.CSSProperties | undefined>(() => {
+    if (!activeUnderlay) return undefined;
+    return {
+      transform: `translate(${viewport.x + activeUnderlay.offsetX * viewport.zoom}px, ${viewport.y + activeUnderlay.offsetY * viewport.zoom}px) scale(${viewport.zoom * activeUnderlay.scale})`,
+      transformOrigin: '0 0',
+      width: activeUnderlay.width,
+      height: activeUnderlay.height,
+      opacity: activeUnderlay.opacity,
+    };
+  }, [activeUnderlay, viewport.x, viewport.y, viewport.zoom]);
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-piw-canvas">
@@ -351,10 +383,26 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
 
         {/* React Flow Drafting Area */}
         <div
-          className={`relative flex-1 ${isBlueprint ? 'bg-[#FAFBFD]' : 'bg-[#0F172A]'}`}
+          className={`relative flex-1 overflow-hidden ${isBlueprint ? 'bg-[#FAFBFD]' : 'bg-[#0F172A]'}`}
           onDragOver={onDragOver}
           onDrop={onDrop}
         >
+          {/* Pan/Zoom-Synchronized Aspen PDF / Image Blueprint Underlay */}
+          {activeUnderlay && underlayTransformStyle && (
+            <div
+              className="pointer-events-none absolute inset-0 z-[1] overflow-hidden"
+              aria-hidden="true"
+            >
+              <img
+                src={activeUnderlay.imageDataUrl}
+                alt={activeUnderlay.filename}
+                style={underlayTransformStyle}
+                className="max-w-none select-none"
+                draggable={false}
+              />
+            </div>
+          )}
+
           {/* Floating subtle Drawing Stamp */}
           {!compact && activeSheet && (
             <div className="pointer-events-none absolute left-3 top-2.5 z-10 flex items-center gap-2 rounded-md border border-slate-200/80 bg-white/90 px-2.5 py-1 text-[10.5px] shadow-xs backdrop-blur-xs">
@@ -374,6 +422,47 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
             </div>
           )}
 
+          {/* Floating Blueprint Underlay Controls (Opacity, Scale, Clear) */}
+          {!compact && activeUnderlay && (
+            <div className="absolute right-3 top-2.5 z-10 flex items-center gap-2 rounded-lg border border-blue-200 bg-white/95 px-2.5 py-1 text-[10.5px] text-slate-700 shadow-sm backdrop-blur-xs">
+              <span className="max-w-[140px] truncate font-semibold text-blue-800" title={activeUnderlay.filename}>
+                Underlay: {activeUnderlay.filename}
+              </span>
+              <label className="inline-flex items-center gap-1">
+                <span className="text-slate-500">Opacity</span>
+                <input
+                  type="range"
+                  min={0.1}
+                  max={0.95}
+                  step={0.05}
+                  value={activeUnderlay.opacity}
+                  onChange={(e) => updateSheetUnderlay({ opacity: Number(e.target.value) })}
+                  className="h-1.5 w-16 accent-piw-accent"
+                />
+              </label>
+              <label className="inline-flex items-center gap-1">
+                <span className="text-slate-500">Scale</span>
+                <input
+                  type="range"
+                  min={0.4}
+                  max={2.2}
+                  step={0.05}
+                  value={activeUnderlay.scale}
+                  onChange={(e) => updateSheetUnderlay({ scale: Number(e.target.value) })}
+                  className="h-1.5 w-16 accent-piw-accent"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => setSheetUnderlay(null)}
+                className="rounded px-1.5 py-0.5 text-[10px] font-semibold text-red-600 hover:bg-red-50"
+                title="Remove blueprint underlay"
+              >
+                Clear
+              </button>
+            </div>
+          )}
+
           <ReactFlow
             nodes={displayNodes}
             edges={displayEdges}
@@ -389,6 +478,7 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
             snapToGrid={snapToGrid}
             snapGrid={[10, 10]}
             colorMode={isBlueprint ? 'light' : 'dark'}
+            className="relative z-[2]"
           >
             {showGrid && (
               <Background

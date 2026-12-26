@@ -51,6 +51,8 @@ export interface StreamData {
   name?: string;
   phase?: 'Liquid' | 'Vapor' | 'Two-Phase' | 'Solid';
   massFlowKgH?: number | null;
+  moleFlowKmolH?: number | null;
+  vaporFraction?: number | null;
   temperatureC?: number | null;
   pressureBar?: number | null;
   compositionSummary?: string;
@@ -60,6 +62,20 @@ export interface StreamData {
   insulation?: string;
 }
 
+export interface FlowsheetUnderlay {
+  filename: string;
+  imageDataUrl: string;
+  width: number;
+  height: number;
+  opacity: number;
+  scale: number;
+  offsetX: number;
+  offsetY: number;
+  locked: boolean;
+  pageNumber?: number;
+  pageCount?: number;
+}
+
 export interface FlowsheetSheet {
   id: string;
   name: string;
@@ -67,6 +83,7 @@ export interface FlowsheetSheet {
   nodes: PIDNode[];
   edges: PIDEdge[];
   titleBlock: DrawingTitleBlock;
+  underlay?: FlowsheetUnderlay | null;
 }
 
 export type PDFPagePreset =
@@ -136,6 +153,7 @@ export type PidCanvasCommandType =
   | 'exportSvg'
   | 'exportPdf'
   | 'openPdfModal'
+  | 'openAspenModal'
   | 'importJson';
 
 export interface PidCanvasCommand {

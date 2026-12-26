@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { BarChart3, Brush, X } from 'lucide-react';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
+import { tCritical95 } from '../../utils/studentT';
 import { PlotlyChart } from '../common/PlotlyChart';
 
 type ChartKind = 'box' | 'violin' | 'scatter' | 'histogram' | 'error_bar';
@@ -122,7 +123,8 @@ export const GraphBuilderView: React.FC = () => {
           b.y.length > 1
             ? Math.sqrt(b.y.reduce((s, v) => s + (v - mean) ** 2, 0) / (b.y.length - 1))
             : 0;
-        const err = errorBarKind === 'ci95' ? (1.96 * sd) / Math.sqrt(b.y.length) : sd;
+        const tCrit = b.y.length > 1 ? tCritical95(b.y.length - 1) : 0;
+        const err = errorBarKind === 'ci95' ? (tCrit * sd) / Math.sqrt(b.y.length) : sd;
         names.push(name);
         means.push(mean);
         errors.push(err);

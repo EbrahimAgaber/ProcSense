@@ -22,7 +22,8 @@ const MAX_PLS_MODELS_PER_SESSION = 20;
 const MAX_SUPERVISED_MODELS_PER_SESSION = 20;
 const MAX_SESSION_BYTES = 150 * 1024 * 1024; // 150 MB per session
 const MAX_GLOBAL_BYTES = 500 * 1024 * 1024; // 500 MB global budget
-const SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const SESSION_TTL_HOURS = Math.max(1, Math.min(168, Number(process.env.SESSION_TTL_HOURS) || 12));
+export const SESSION_TTL_MS = SESSION_TTL_HOURS * 60 * 60 * 1000; // Aligned with auth token TTL (default 12h)
 
 interface StoredDataset {
   entry: DatasetEntry;

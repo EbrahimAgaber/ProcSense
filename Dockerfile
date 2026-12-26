@@ -2,7 +2,7 @@
 # Multi-stage Air-Gapped Production Image for ProcSense (Process Intelligence Workbench)
 # Zero outbound network calls required at runtime.
 
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 WORKDIR /app
 
 # Install dependencies (supports both npm lockfile and fresh install)
@@ -16,7 +16,7 @@ RUN npm run lint && npm run build
 # Prune build-only dev tools while keeping tsx runtime loader for TypeScript server + worker_threads
 RUN npm prune --omit=dev && npm install --no-save --no-audit --no-fund tsx@4.19.2
 
-FROM node:20-alpine AS runner
+FROM node:22-alpine AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production \
