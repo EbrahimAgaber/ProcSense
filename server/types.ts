@@ -792,11 +792,21 @@ export interface ProjectSnapshot {
     pcaResult?: PCAResponse | unknown | null;
     pcaModel?: PCAModelEntry | null;
     plsResult?: PLSResponse | unknown | null;
+    plsModel?: PLSModelEntry | null;
     supervisedResult?: SupervisedFDDResponse | unknown | null;
     noiseStressResult?: NoiseStressTestResponse | unknown | null;
     spcResult?: SPCResponse | unknown | null;
     capabilityResult?: CapabilityResponse | unknown | null;
     regressionResult?: RegressionResponse | unknown | null;
+    hypothesisResult?: unknown | null;
+    gageRRResult?: unknown | null;
+    reliabilityResult?: unknown | null;
+    logisticResult?: unknown | null;
+    batchMpcaResult?: unknown | null;
+    fopdtResult?: unknown | null;
+    pidResult?: unknown | null;
+    clpmResult?: unknown | null;
+    monteCarloResult?: unknown | null;
   };
   doe: {
     designType?: DOEDesignType;

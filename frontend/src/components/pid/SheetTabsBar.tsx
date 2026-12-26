@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
+import { ConfirmDialog } from '../common/ConfirmDialog';
 
 interface SheetTabsBarProps {
   streamTableOpen: boolean;
@@ -48,6 +49,7 @@ export const SheetTabsBar: React.FC<SheetTabsBarProps> = ({
   const [titleBlockOpen, setTitleBlockOpen] = useState(false);
   const [editingSheetId, setEditingSheetId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
+  const [pendingDeleteSheet, setPendingDeleteSheet] = useState<{ id: string; name: string } | null>(null);
 
   const activeSheet = sheets.find((s) => s.id === activeSheetId) ?? sheets[0];
 
@@ -115,10 +117,10 @@ export const SheetTabsBar: React.FC<SheetTabsBarProps> = ({
               {isActive && sheets.length > 1 && (
                 <button
                   type="button"
-                  onClick={() => deleteSheet(sh.id)}
+                  onClick={() => setPendingDeleteSheet({ id: sh.id, name: sh.name })}
                   title="Delete sheet"
                   aria-label={`Delete ${sh.name}`}
-                  className="ml-0.5 rounded p-0.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                  className="ml-0.5 rounded p-0.5 text-slate-500 hover:bg-red-50 hover:text-red-600"
                 >
                   <Trash2 className="h-2.5 w-2.5" />
                 </button>
@@ -372,6 +374,23 @@ export const SheetTabsBar: React.FC<SheetTabsBarProps> = ({
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={pendingDeleteSheet !== null}
+        title="Delete P&ID Sheet?"
+        message={
+          pendingDeleteSheet
+            ? `Delete sheet "${pendingDeleteSheet.name}" and its equipment/piping layout? You can still undo via Ctrl+Z while in P&ID Studio.`
+            : ''
+        }
+        confirmLabel="Delete Sheet"
+        onConfirm={() => {
+          if (pendingDeleteSheet) {
+            deleteSheet(pendingDeleteSheet.id);
+            setPendingDeleteSheet(null);
+          }
+        }}
+        onCancel={() => setPendingDeleteSheet(null)}
+      />
     </div>
   );
 };

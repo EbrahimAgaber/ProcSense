@@ -25,6 +25,7 @@ import { defaultInstrumentSigma, inferInstrumentClass } from '../../data/default
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { InstrumentClass } from '../../types';
 import { lttbIndices } from '../../utils/lttb';
+import { ConfirmDialog } from '../common/ConfirmDialog';
 import { PlotlyChart } from '../common/PlotlyChart';
 import { BatchMpcaPanel } from './BatchMpcaPanel';
 import { ControlLoopLabPanel } from './ControlLoopLabPanel';
@@ -145,6 +146,7 @@ export const FDDLabView: React.FC = () => {
   const [modelActionBusy, setModelActionBusy] = useState<boolean>(false);
   const [modelStatusMsg, setModelStatusMsg] = useState<string | null>(null);
   const [scoreResult, setScoreResult] = useState<ScoreSavedModelResponse | null>(null);
+  const [pendingDeleteModel, setPendingDeleteModel] = useState<SavedModelMetadata | null>(null);
 
   const refreshSavedModels = async () => {
     try {
@@ -535,7 +537,7 @@ export const FDDLabView: React.FC = () => {
         <div
           role="tablist"
           aria-label="FDD analysis modes"
-          className="inline-flex items-center rounded-lg bg-piw-subtle p-0.5"
+          className="inline-flex flex-wrap items-center gap-0.5 rounded-lg bg-piw-subtle p-0.5"
         >
           {(
             [
@@ -2172,6 +2174,24 @@ export const FDDLabView: React.FC = () => {
           </section>
         </div>
       </div>
+      <ConfirmDialog
+        open={pendingDeleteModel !== null}
+        title="Delete Saved Model?"
+        message={
+          pendingDeleteModel
+            ? `Permanently delete saved ${pendingDeleteModel.modelType.toUpperCase()} model "${pendingDeleteModel.name}" from your local model registry?`
+            : ''
+        }
+        confirmLabel="Delete Model"
+        onConfirm={() => {
+          if (pendingDeleteModel) {
+            const id = pendingDeleteModel.id;
+            setPendingDeleteModel(null);
+            void handleDeleteSavedModel(id);
+          }
+        }}
+        onCancel={() => setPendingDeleteModel(null)}
+      />
     </div>
   );
 };

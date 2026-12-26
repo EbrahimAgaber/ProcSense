@@ -70,6 +70,8 @@ export const GraphBuilderView: React.FC = () => {
 
   const effY = yCol && numericCols.includes(yCol) ? yCol : numericCols[0] || '';
   const effX = xCol && numericCols.includes(xCol) ? xCol : numericCols[1] || numericCols[0] || '';
+  const allColNames = useMemo(() => allCols.map((c) => c.name), [allCols]);
+  const effGroup = groupCol && allColNames.includes(groupCol) ? groupCol : '';
   const brushedSet = useMemo(() => new Set(brushedRowIndices), [brushedRowIndices]);
 
   const plotData = useMemo(() => {
@@ -81,7 +83,7 @@ export const GraphBuilderView: React.FC = () => {
       if (!Number.isFinite(yv)) continue;
       const xv = chartKind === 'scatter' ? Number(r[effX]) : 0;
       if (chartKind === 'scatter' && !Number.isFinite(xv)) continue;
-      const gKey = groupCol ? String(r[groupCol] ?? 'Missing') : effY;
+      const gKey = effGroup ? String(r[effGroup] ?? 'Missing') : effY;
       if (!grouped.has(gKey)) grouped.set(gKey, { x: [], y: [], rowIdx: [] });
       const bucket = grouped.get(gKey)!;
       bucket.x.push(xv);

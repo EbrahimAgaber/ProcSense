@@ -76,6 +76,8 @@ const STREAM_MODES: Array<{
 const FDD_METHODS: Array<{ id: FddSubTab; label: string }> = [
   { id: 'pca', label: 'PCA Monitor' },
   { id: 'pls', label: 'Soft Sensor (PLS)' },
+  { id: 'batch', label: 'Batch MPCA' },
+  { id: 'control', label: 'Control Lab' },
   { id: 'supervised', label: 'Fault Classifier' },
   { id: 'noise', label: 'Noise Test' },
 ];

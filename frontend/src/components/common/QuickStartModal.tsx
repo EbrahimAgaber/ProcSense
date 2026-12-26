@@ -129,8 +129,11 @@ export const QuickStartModal: React.FC<QuickStartModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="quickstart-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
-      <div className="w-full max-w-2xl overflow-hidden rounded-xl border border-piw-borderStrong bg-piw-surface shadow-2xl">
+      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-y-auto rounded-xl border border-piw-borderStrong bg-piw-surface shadow-2xl">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-piw-border px-5 py-4">
           <div>

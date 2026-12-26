@@ -471,6 +471,7 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
+            onNodeDragStart={() => useWorkbenchStore.getState().recordHistorySnapshot()}
             onNodeClick={(_, node) => setSelectedNodeId(node.id)}
             onPaneClick={() => setSelectedNodeId(null)}
             fitView

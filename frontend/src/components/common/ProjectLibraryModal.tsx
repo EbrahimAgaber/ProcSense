@@ -14,6 +14,7 @@ import {
 import { api } from '../../api/client';
 import { useWorkbenchStore } from '../../store/useWorkbenchStore';
 import type { ProjectListItem } from '../../types';
+import { ConfirmDialog } from './ConfirmDialog';
 
 interface ProjectLibraryModalProps {
   open: boolean;
@@ -51,6 +52,7 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
   const isDesktop = typeof window !== 'undefined' && Boolean(window.procsenseDesktop?.isDesktop);
   const projectName = useWorkbenchStore((s) => s.projectName);
   const setProjectName = useWorkbenchStore((s) => s.setProjectName);
+  const markClean = useWorkbenchStore((s) => s.markClean);
   const hydrateFromProjectImport = useWorkbenchStore((s) => s.hydrateFromProjectImport);
 
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
@@ -60,6 +62,7 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
   const [nameInput, setNameInput] = useState(projectName || 'CSTR Unit-100 Audit');
   const [descInput, setDescInput] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<ProjectListItem | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const fetchProjects = useCallback(async () => {
@@ -83,6 +86,18 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
     }
   }, [open, projectName, fetchProjects]);
 
+  useEffect(() => {
+    if (!open || pendingDelete) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, pendingDelete, onClose]);
+
   if (!open) return null;
 
   const buildSavePayload = () => {
@@ -92,6 +107,7 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
       description: descInput.trim() || undefined,
       dataset_id: st.dataset?.dataset_id ?? null,
       pca_model_id: st.pcaResult?.model_id ?? null,
+      pls_model_id: st.plsResult?.model_id ?? null,
       pid: {
         nodes: st.nodes,
         edges: st.edges,
@@ -141,6 +157,7 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
       const cleanName = nameInput.trim() || 'ProcSense Project';
       setProjectName(cleanName);
       const saveRes = await api.saveProject(buildSavePayload());
+      markClean();
       if (alsoDownload) {
         const blob = await api.exportProjectBlob(saveRes.project.id, false);
         const safeName = cleanName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 64) || 'procsense_project';
@@ -540,7 +557,7 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleDeleteSaved(p)}
+                        onClick={() => setPendingDelete(p)}
                         disabled={busyAction !== null}
                         title="Delete saved snapshot"
                         aria-label={`Delete ${p.name}`}
@@ -605,6 +622,24 @@ export const ProjectLibraryModal: React.FC<ProjectLibraryModalProps> = ({
           </button>
         </div>
       </div>
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title="Delete Saved Project?"
+        message={
+          pendingDelete
+            ? `Permanently delete "${pendingDelete.name}" from your local project library? This cannot be undone.`
+            : ''
+        }
+        confirmLabel="Delete Project"
+        onConfirm={() => {
+          if (pendingDelete) {
+            const target = pendingDelete;
+            setPendingDelete(null);
+            void handleDeleteSaved(target);
+          }
+        }}
+        onCancel={() => setPendingDelete(null)}
+      />
     </div>
   );
 };

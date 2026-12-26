@@ -538,11 +538,21 @@ export const projectSnapshotSchema = z.object({
       .nullable()
       .optional(),
     plsResult: z.unknown().nullable().optional(),
+    plsModel: z.unknown().nullable().optional(),
     supervisedResult: z.unknown().nullable().optional(),
     noiseStressResult: z.unknown().nullable().optional(),
     spcResult: z.unknown().nullable().optional(),
     capabilityResult: z.unknown().nullable().optional(),
     regressionResult: z.unknown().nullable().optional(),
+    hypothesisResult: z.unknown().nullable().optional(),
+    gageRRResult: z.unknown().nullable().optional(),
+    reliabilityResult: z.unknown().nullable().optional(),
+    logisticResult: z.unknown().nullable().optional(),
+    batchMpcaResult: z.unknown().nullable().optional(),
+    fopdtResult: z.unknown().nullable().optional(),
+    pidResult: z.unknown().nullable().optional(),
+    clpmResult: z.unknown().nullable().optional(),
+    monteCarloResult: z.unknown().nullable().optional(),
   }),
   doe: z
     .object({
@@ -563,6 +573,7 @@ export const projectSaveRequestSchema = z.object({
   description: z.string().max(1000).optional(),
   dataset_id: z.string().trim().min(1).max(100).nullable().optional(),
   pca_model_id: z.string().trim().min(1).max(100).nullable().optional(),
+  pls_model_id: z.string().trim().min(1).max(100).nullable().optional(),
   cleaning_strategy: z.enum(['drop', 'ffill', 'mean', 'median']).nullable().optional(),
   pid: z.object({
     nodes: z.array(z.unknown()).max(2000),
@@ -582,6 +593,15 @@ export const projectSaveRequestSchema = z.object({
       spcResult: z.unknown().nullable().optional(),
       capabilityResult: z.unknown().nullable().optional(),
       regressionResult: z.unknown().nullable().optional(),
+      hypothesisResult: z.unknown().nullable().optional(),
+      gageRRResult: z.unknown().nullable().optional(),
+      reliabilityResult: z.unknown().nullable().optional(),
+      logisticResult: z.unknown().nullable().optional(),
+      batchMpcaResult: z.unknown().nullable().optional(),
+      fopdtResult: z.unknown().nullable().optional(),
+      pidResult: z.unknown().nullable().optional(),
+      clpmResult: z.unknown().nullable().optional(),
+      monteCarloResult: z.unknown().nullable().optional(),
     })
     .optional()
     .default({}),

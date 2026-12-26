@@ -656,11 +656,19 @@ export const WorksheetView: React.FC = () => {
                         <tr
                           key={row.id}
                           onClick={() => {
-                            if (globalRowIndex < replayRows.length) {
+                            if (
+                              !debouncedRowSearch &&
+                              sorting.length === 0 &&
+                              globalRowIndex < replayRows.length
+                            ) {
                               setReplayIndex(globalRowIndex);
                             }
                           }}
-                          title="Click row to jump Live Replay to this sample"
+                          title={
+                            debouncedRowSearch || sorting.length > 0
+                              ? 'Clear sort/search to jump Live Replay by row index'
+                              : 'Click row to jump Live Replay to this sample'
+                          }
                           className={`cursor-pointer border-b border-piw-border transition-colors ${
                             isActiveReplay
                               ? 'bg-piw-accentSoft/75 hover:bg-piw-accentSoft'

@@ -20,6 +20,11 @@ import {
   buildDefaultSingleCstrSheet,
   buildTwoSheetPlantTemplate,
 } from '../data/defaultPlantFlowsheet';
+import {
+  deleteUnderlayImage,
+  loadUnderlayImage,
+  saveUnderlayImage,
+} from '../utils/underlayStorage';
 import type {
   ActiveModule,
   AlarmSeverity,
@@ -92,7 +97,7 @@ function withHistory(state: {
   sheets: FlowsheetSheet[];
   activeSheetId: string;
   historyPast: PIDHistorySnapshot[];
-}): { historyPast: PIDHistorySnapshot[]; historyFuture: PIDHistorySnapshot[] } {
+}): { historyPast: PIDHistorySnapshot[]; historyFuture: PIDHistorySnapshot[]; isDirty: boolean } {
   const snapshot: PIDHistorySnapshot = {
     nodes: state.nodes,
     edges: state.edges,
@@ -103,6 +108,7 @@ function withHistory(state: {
   return {
     historyPast: [...state.historyPast.slice(-(MAX_HISTORY - 1)), snapshot],
     historyFuture: [],
+    isDirty: true,
   };
 }
 
@@ -273,6 +279,10 @@ interface WorkbenchState {
   setRsmResult: (res: RSMResult | null) => void;
   setMultiRsmResult: (res: import('../types').MultiResponseRSMResult | null) => void;
   setProjectName: (name: string) => void;
+  isDirty: boolean;
+  markClean: () => void;
+  recordHistorySnapshot: () => void;
+  hydrateUnderlays: () => Promise<void>;
   hydrateFromProjectImport: (payload: {
     projectName: string;
     snapshot: import('../types').ProjectImportResponse['snapshot'];
@@ -409,6 +419,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       replayBarOpen: true,
       appearance: { ...DEFAULT_APPEARANCE },
       pidCanvasCommand: null,
+      isDirty: false,
 
       sheets: [INITIAL_DEFAULT_SHEET],
       activeSheetId: INITIAL_DEFAULT_SHEET.id,
@@ -1244,26 +1255,50 @@ export const useWorkbenchStore = create<WorkbenchState>()(
       setBrushedRowIndices: (brushedRowIndices) => set({ brushedRowIndices }),
       clearBrushedRows: () => set({ brushedRowIndices: [] }),
 
-      setPcaResult: (pcaResult) => set({ pcaResult }),
+      setPcaResult: (pcaResult) => set((s) => ({ pcaResult, isDirty: s.isDirty || pcaResult !== null })),
       setPcaContribution: (pcaContribution) => set({ pcaContribution }),
-      setPlsResult: (plsResult) => set({ plsResult }),
-      setSupervisedResult: (supervisedResult) => set({ supervisedResult }),
-      setNoiseResult: (noiseResult) => set({ noiseResult }),
-      setSpcResult: (spcResult) => set({ spcResult }),
-      setCapabilityResult: (capabilityResult) => set({ capabilityResult }),
-      setRegressionResult: (regressionResult) => set({ regressionResult }),
+      setPlsResult: (plsResult) => set((s) => ({ plsResult, isDirty: s.isDirty || plsResult !== null })),
+      setSupervisedResult: (supervisedResult) =>
+        set((s) => ({ supervisedResult, isDirty: s.isDirty || supervisedResult !== null })),
+      setNoiseResult: (noiseResult) =>
+        set((s) => ({ noiseResult, isDirty: s.isDirty || noiseResult !== null })),
+      setSpcResult: (spcResult) => set((s) => ({ spcResult, isDirty: s.isDirty || spcResult !== null })),
+      setCapabilityResult: (capabilityResult) =>
+        set((s) => ({ capabilityResult, isDirty: s.isDirty || capabilityResult !== null })),
+      setRegressionResult: (regressionResult) =>
+        set((s) => ({ regressionResult, isDirty: s.isDirty || regressionResult !== null })),
       setFocusedSpcColumn: (focusedSpcColumn) => set({ focusedSpcColumn }),
 
       setDoeActiveTab: (doeActiveTab) => set({ doeActiveTab }),
       setDoeDesignType: (doeDesignType) => set({ doeDesignType }),
-      setDoeFactors: (doeFactors) => set({ doeFactors }),
-      setDoeRuns: (doeRuns) => set({ doeRuns }),
+      setDoeFactors: (doeFactors) => set({ doeFactors, isDirty: true }),
+      setDoeRuns: (doeRuns) => set({ doeRuns, isDirty: true }),
       setDoeAlpha: (doeAlpha) => set({ doeAlpha }),
       setDoeResponseName: (doeResponseName) => set({ doeResponseName }),
-      setDoeMultiResponses: (doeMultiResponses) => set({ doeMultiResponses }),
-      setRsmResult: (rsmResult) => set({ rsmResult }),
-      setMultiRsmResult: (multiRsmResult) => set({ multiRsmResult }),
+      setDoeMultiResponses: (doeMultiResponses) => set({ doeMultiResponses, isDirty: true }),
+      setRsmResult: (rsmResult) => set((s) => ({ rsmResult, isDirty: s.isDirty || rsmResult !== null })),
+      setMultiRsmResult: (multiRsmResult) =>
+        set((s) => ({ multiRsmResult, isDirty: s.isDirty || multiRsmResult !== null })),
       setProjectName: (projectName) => set({ projectName }),
+      markClean: () => set({ isDirty: false }),
+      recordHistorySnapshot: () => set((state) => withHistory(state)),
+      hydrateUnderlays: async () => {
+        const sheets = get().sheets;
+        const missing = sheets.filter((s) => s.underlay && !s.underlay.imageDataUrl);
+        if (missing.length === 0) return;
+        const loaded = await Promise.all(
+          missing.map(async (s) => ({ id: s.id, url: await loadUnderlayImage(s.id) }))
+        );
+        const byId = new Map(loaded.filter((x) => x.url).map((x) => [x.id, x.url as string]));
+        if (byId.size === 0) return;
+        set((state) => ({
+          sheets: state.sheets.map((s) =>
+            s.underlay && byId.has(s.id)
+              ? { ...s, underlay: { ...s.underlay, imageDataUrl: byId.get(s.id)! } }
+              : s
+          ),
+        }));
+      },
 
       hydrateFromProjectImport: ({ projectName, snapshot, datasetInfo, rows }) =>
         set((state) => {
@@ -1327,6 +1362,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             multiRsmResult: snapshot.doe?.multiRsmResult ?? null,
             historyPast: [],
             historyFuture: [],
+            isDirty: false,
             selectedNodeId: null,
           };
         }),
@@ -1334,7 +1370,12 @@ export const useWorkbenchStore = create<WorkbenchState>()(
     {
       name: 'piw-workbench-v3',
       partialize: (state) => ({
-        sheets: state.sheets,
+        // Strip heavy base64 raster imageDataUrl from localStorage (stored in IndexedDB via underlayStorage)
+        sheets: state.sheets.map((s) =>
+          s.underlay && s.underlay.imageDataUrl
+            ? { ...s, underlay: { ...s.underlay, imageDataUrl: '' } }
+            : s
+        ),
         activeSheetId: state.activeSheetId,
         tagRegistry: state.tagRegistry,
         faultNodeMap: state.faultNodeMap,

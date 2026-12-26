@@ -115,9 +115,19 @@ export const App: React.FC = () => {
     };
   }, [setDataset, autoMapColumns]);
 
+  // Hydrate heavy PDF/Image underlays from IndexedDB on startup
+  useEffect(() => {
+    void useWorkbenchStore.getState().hydrateUnderlays();
+  }, []);
+
   // Electron native menu IPC subscription
   useEffect(() => {
     const unsubscribe = window.procsenseDesktop?.onMenuAction((action) => {
+      const isTextFocused = () => {
+        const el = document.activeElement as HTMLElement | null;
+        const tag = el?.tagName ?? '';
+        return tag === 'INPUT' || tag === 'TEXTAREA' || Boolean(el?.isContentEditable);
+      };
       switch (action) {
         case 'nav:pid':
           setActiveModule('pid');
@@ -141,6 +151,22 @@ export const App: React.FC = () => {
         case 'file:export-report':
           setReportModalOpen(true);
           break;
+        case 'edit:undo':
+          if (isTextFocused()) {
+            document.execCommand('undo');
+          } else {
+            const st = useWorkbenchStore.getState();
+            if (st.activeModule === 'pid' || st.splitView) st.undo();
+          }
+          break;
+        case 'edit:redo':
+          if (isTextFocused()) {
+            document.execCommand('redo');
+          } else {
+            const st = useWorkbenchStore.getState();
+            if (st.activeModule === 'pid' || st.splitView) st.redo();
+          }
+          break;
         default:
           break;
       }
@@ -159,7 +185,7 @@ export const App: React.FC = () => {
     root.dataset.density = density;
   }, [fontFamily, fontSize, density]);
 
-  // Global desktop keyboard shortcuts (Ctrl+1..5, Ctrl+O, Ctrl+S, Ctrl+F1, Ctrl+Z/Y, Space replay toggle)
+  // Global desktop keyboard shortcuts (Ctrl+1..5, Ctrl+O, Ctrl+S, Ctrl+Shift+E, Ctrl+F1, Ctrl+Z/Y in P&ID, Space replay)
   useEffect(() => {
     const moduleOrder: ActiveModule[] = ['pid', 'worksheet', 'fdd', 'stats', 'doe'];
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -180,18 +206,29 @@ export const App: React.FC = () => {
         }
 
         const key = e.key.toLowerCase();
-        if (!isTextInput && key === 'z') {
+        if (e.shiftKey && key === 'e') {
           e.preventDefault();
-          if (e.shiftKey) {
-            useWorkbenchStore.getState().redo();
-          } else {
-            useWorkbenchStore.getState().undo();
+          setReportModalOpen(true);
+          return;
+        }
+        if (!isTextInput && key === 'z') {
+          const st = useWorkbenchStore.getState();
+          if (st.activeModule === 'pid' || st.splitView) {
+            e.preventDefault();
+            if (e.shiftKey) {
+              st.redo();
+            } else {
+              st.undo();
+            }
           }
           return;
         }
         if (!isTextInput && e.ctrlKey && !e.shiftKey && key === 'y') {
-          e.preventDefault();
-          useWorkbenchStore.getState().redo();
+          const st = useWorkbenchStore.getState();
+          if (st.activeModule === 'pid' || st.splitView) {
+            e.preventDefault();
+            st.redo();
+          }
           return;
         }
 
@@ -235,12 +272,12 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [setActiveModule]);
 
-  // Unsaved-changes beforeunload guard when a custom dataset is uploaded or P&ID has edits
+  // Unsaved-changes beforeunload guard driven by dirty flag (cleared on project save/import)
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       const st = useWorkbenchStore.getState();
       const hasCustomDataset = st.dataset !== null && st.dataset.dataset_id !== 'sample_cstr_v1';
-      if (hasCustomDataset || st.historyPast.length > 0) {
+      if (st.isDirty || hasCustomDataset) {
         e.preventDefault();
         e.returnValue = '';
       }

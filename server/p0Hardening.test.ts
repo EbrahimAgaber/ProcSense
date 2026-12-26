@@ -161,3 +161,74 @@ test('P0-Session: POST /api/session renews existing valid Bearer sessionId and s
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('Sprint2-Snapshot: POST /api/projects/save preserves createdAt on update and persists extended analytics', async () => {
+  const app = express();
+  app.use(express.json({ limit: '5mb' }));
+  app.use('/api', createApiRouter({ disableRateLimit: true, dataDir: ':memory:' }));
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}/api`;
+
+  try {
+    const sessRes = await fetch(`${base}/session`, { method: 'POST' });
+    const { token } = (await sessRes.json()) as { token: string };
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+    const firstSaveRes = await fetch(`${base}/projects/save`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'proj_audit_preserve',
+        name: 'Audit Snapshot v1',
+        pid: { nodes: [], edges: [], tagRegistry: {} },
+        analytics: {
+          fopdtResult: { kp: 1.8, tau: 10, theta: 2 },
+          hypothesisResult: { test: 'welch_t', p_value: 0.012 },
+        },
+      }),
+    });
+    assert.equal(firstSaveRes.status, 200);
+    const first = (await firstSaveRes.json()) as {
+      project: { id: string; createdAt: string; updatedAt: string };
+    };
+
+    await new Promise((r) => setTimeout(r, 25));
+
+    const secondSaveRes = await fetch(`${base}/projects/save`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: 'proj_audit_preserve',
+        name: 'Audit Snapshot v2',
+        pid: { nodes: [], edges: [], tagRegistry: {} },
+        analytics: {
+          fopdtResult: { kp: 1.8, tau: 10, theta: 2 },
+          hypothesisResult: { test: 'welch_t', p_value: 0.012 },
+          monteCarloResult: { draws: 10000, prob_in_spec: 0.94 },
+        },
+      }),
+    });
+    assert.equal(secondSaveRes.status, 200);
+    const second = (await secondSaveRes.json()) as {
+      project: { id: string; createdAt: string; updatedAt: string };
+    };
+
+    assert.equal(second.project.createdAt, first.project.createdAt, 'createdAt must be preserved on update');
+    assert.notEqual(second.project.updatedAt, first.project.updatedAt, 'updatedAt must advance on update');
+
+    const exportRes = await fetch(`${base}/projects/proj_audit_preserve/export`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(exportRes.status, 200);
+    const exported = (await exportRes.json()) as {
+      analytics: { fopdtResult?: { kp: number }; monteCarloResult?: { draws: number } };
+    };
+    assert.equal(exported.analytics.fopdtResult?.kp, 1.8);
+    assert.equal(exported.analytics.monteCarloResult?.draws, 10000);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

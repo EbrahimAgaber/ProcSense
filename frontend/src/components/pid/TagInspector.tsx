@@ -221,7 +221,7 @@ export const TagInspector: React.FC = () => {
     return (
       <aside
         aria-label="Tag Inspector"
-        className="flex h-full w-[304px] shrink-0 flex-col border-l border-piw-border bg-piw-surface p-4 text-xs"
+        className="flex h-full w-[296px] shrink-0 flex-col border-l border-piw-border bg-piw-surface p-4 text-xs"
       >
         <div className="mb-1 flex items-center justify-between">
           <div className="text-[13px] font-semibold text-slate-900">Flowsheet Tags</div>

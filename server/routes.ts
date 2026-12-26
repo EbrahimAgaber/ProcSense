@@ -928,6 +928,18 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
       const now = new Date().toISOString();
       const projectId = body.id || `proj_${crypto.randomBytes(5).toString('hex')}`;
 
+      let preservedCreatedAt = now;
+      if (body.id) {
+        try {
+          const existing = await projectStore.getProject(req.sessionId!, projectId);
+          if (existing?.metadata?.createdAt) {
+            preservedCreatedAt = existing.metadata.createdAt;
+          }
+        } catch {
+          // New project ID
+        }
+      }
+
       let datasetBlock: ProjectSnapshot['dataset'] = null;
       if (body.dataset_id) {
         const ds = store.getDataset(body.dataset_id, req.sessionId);
@@ -948,13 +960,22 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
         }
       }
 
+      let plsModelEntry: ProjectSnapshot['analytics']['plsModel'] = null;
+      if (body.pls_model_id) {
+        try {
+          plsModelEntry = store.getPlsModel(body.pls_model_id, req.sessionId);
+        } catch {
+          plsModelEntry = null;
+        }
+      }
+
       const snapshot: ProjectSnapshot = {
         schemaVersion: body.pid.sheets && body.pid.sheets.length > 0 ? '1.1' : '1.0',
         metadata: {
           id: projectId,
           name: body.name,
           description: body.description,
-          createdAt: now,
+          createdAt: preservedCreatedAt,
           updatedAt: now,
           appVersion: PROCSENSE_SOFTWARE_VERSION,
         },
@@ -964,11 +985,21 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
           pcaResult: body.analytics?.pcaResult ?? null,
           pcaModel: pcaModelEntry,
           plsResult: body.analytics?.plsResult ?? null,
+          plsModel: plsModelEntry,
           supervisedResult: body.analytics?.supervisedResult ?? null,
           noiseStressResult: body.analytics?.noiseStressResult ?? null,
           spcResult: body.analytics?.spcResult ?? null,
           capabilityResult: body.analytics?.capabilityResult ?? null,
           regressionResult: body.analytics?.regressionResult ?? null,
+          hypothesisResult: body.analytics?.hypothesisResult ?? null,
+          gageRRResult: body.analytics?.gageRRResult ?? null,
+          reliabilityResult: body.analytics?.reliabilityResult ?? null,
+          logisticResult: body.analytics?.logisticResult ?? null,
+          batchMpcaResult: body.analytics?.batchMpcaResult ?? null,
+          fopdtResult: body.analytics?.fopdtResult ?? null,
+          pidResult: body.analytics?.pidResult ?? null,
+          clpmResult: body.analytics?.clpmResult ?? null,
+          monteCarloResult: body.analytics?.monteCarloResult ?? null,
         },
         doe: body.doe ?? null,
       };
@@ -1049,6 +1080,9 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
 
       if (snapshot.analytics?.pcaModel) {
         store.putPcaModel(snapshot.analytics.pcaModel, req.sessionId);
+      }
+      if (snapshot.analytics?.plsModel) {
+        store.putPlsModel(snapshot.analytics.plsModel, req.sessionId);
       }
 
       const saved = await projectStore.saveProject(req.sessionId!, snapshot);

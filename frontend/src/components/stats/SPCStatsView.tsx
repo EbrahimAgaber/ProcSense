@@ -662,7 +662,7 @@ export const SPCStatsView: React.FC = () => {
         <div
           role="tablist"
           aria-label="SPC and statistical analysis modes"
-          className="inline-flex items-center rounded-lg bg-piw-subtle p-0.5"
+          className="inline-flex flex-wrap items-center gap-0.5 rounded-lg bg-piw-subtle p-0.5"
         >
           {(
             [

@@ -82,8 +82,16 @@ function buildAppMenu(): void {
     {
       label: 'Edit',
       submenu: [
-        { role: 'undo' },
-        { role: 'redo' },
+        {
+          label: 'Undo',
+          accelerator: 'CmdOrCtrl+Z',
+          click: () => sendMenuAction('edit:undo'),
+        },
+        {
+          label: 'Redo',
+          accelerator: isMac ? 'Cmd+Shift+Z' : 'Ctrl+Y',
+          click: () => sendMenuAction('edit:redo'),
+        },
         { type: 'separator' },
         { role: 'cut' },
         { role: 'copy' },
