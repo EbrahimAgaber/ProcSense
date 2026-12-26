@@ -240,6 +240,11 @@ interface WorkbenchState {
   mapColumnToTag: (tagId: string, column: string | undefined) => void;
   autoMapColumns: () => void;
   setFaultNodeMap: (faultLabel: string, nodeIds: string[]) => void;
+  createBlankProject: (options?: {
+    name?: string;
+    discipline?: SheetDiscipline;
+    initialModule?: ActiveModule;
+  }) => void;
   resetToDefaultCstr: () => void;
   importFlowsheetJson: (payload: {
     nodes: PIDNode[];
@@ -1135,6 +1140,87 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         set((state) => ({
           faultNodeMap: { ...state.faultNodeMap, [faultLabel]: nodeIds },
         })),
+
+      createBlankProject: (options) => {
+        clearChartSnapshots();
+        const discipline: SheetDiscipline = options?.discipline ?? 'pid';
+        const initialModule: ActiveModule = options?.initialModule ?? 'pid';
+        const projectName = options?.name?.trim() || 'Untitled Project';
+        const disciplineMeta: Record<
+          SheetDiscipline,
+          { sheetName: string; dwgPrefix: string; title: string }
+        > = {
+          pid: {
+            sheetName: 'Sheet 1 — P&ID',
+            dwgPrefix: 'PID-100-001',
+            title: 'Process & Instrumentation Diagram',
+          },
+          pfd: {
+            sheetName: 'Sheet 1 — PFD',
+            dwgPrefix: 'PFD-100-001',
+            title: 'Process Flow Diagram',
+          },
+          experimental: {
+            sheetName: 'Sheet 1 — Lab Setup',
+            dwgPrefix: 'EXP-100-001',
+            title: 'Experimental / Pilot Rig Setup',
+          },
+        };
+        const meta = disciplineMeta[discipline];
+        const blankSheet: FlowsheetSheet = {
+          id: `sheet-blank-${Date.now()}`,
+          name: meta.sheetName,
+          discipline,
+          nodes: [],
+          edges: [],
+          titleBlock: createDefaultTitleBlock({
+            drawingNumber: meta.dwgPrefix,
+            sheetTitle: meta.title,
+            plantName: projectName,
+          }),
+        };
+        set({
+          projectName,
+          activeModule: initialModule,
+          splitView: false,
+          sheets: [blankSheet],
+          activeSheetId: blankSheet.id,
+          nodes: [],
+          edges: [],
+          tagRegistry: {},
+          faultNodeMap: {},
+          selectedNodeId: null,
+          historyPast: [],
+          historyFuture: [],
+          dataset: null,
+          replayRows: [],
+          replayIndex: 0,
+          isPlaying: false,
+          brushedRowIndices: [],
+          monitorMode: 'replay',
+          liveDrawerOpen: false,
+          liveStream: null,
+          liveConnected: false,
+          liveBuffer: [],
+          liveLatestTick: null,
+          liveAlarms: [],
+          pcaResult: null,
+          pcaContribution: null,
+          plsResult: null,
+          supervisedResult: null,
+          noiseResult: null,
+          spcResult: null,
+          capabilityResult: null,
+          regressionResult: null,
+          focusedSpcColumn: null,
+          doeActiveTab: 'design',
+          doeRuns: [],
+          doeMultiResponses: [],
+          rsmResult: null,
+          multiRsmResult: null,
+          isDirty: false,
+        });
+      },
 
       resetToDefaultCstr: () =>
         set((state) => {

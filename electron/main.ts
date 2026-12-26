@@ -61,6 +61,17 @@ function buildAppMenu(): void {
       label: 'File',
       submenu: [
         {
+          label: 'Start Page (Home)',
+          accelerator: 'CmdOrCtrl+Shift+H',
+          click: () => sendMenuAction('file:home'),
+        },
+        {
+          label: 'New Blank Project',
+          accelerator: 'CmdOrCtrl+N',
+          click: () => sendMenuAction('file:new-blank'),
+        },
+        { type: 'separator' },
+        {
           label: 'Open Project…',
           accelerator: 'CmdOrCtrl+O',
           click: () => sendMenuAction('file:open-project'),
@@ -201,11 +212,12 @@ function assertTrustedIpcSender(event: Electron.IpcMainInvokeEvent): void {
 function registerIpcHandlers(): void {
   ipcMain.handle('desktop:get-info', (event) => {
     assertTrustedIpcSender(event);
+    const devUrl = !app.isPackaged ? process.env.PROCSENSE_DEV_URL?.trim() : undefined;
     return {
       isDesktop: true,
       version: app.getVersion(),
       platform: process.platform,
-      apiBaseUrl: apiServer?.url ?? '',
+      apiBaseUrl: apiServer?.url ?? devUrl ?? '',
       dataDir: activeDataDir,
     };
   });
@@ -305,6 +317,11 @@ async function createMainWindow(): Promise<void> {
     }
   });
 
+  // Never let a renderer beforeunload handler silently block the window X close button
+  mainWindow.webContents.on('will-prevent-unload', (event) => {
+    event.preventDefault();
+  });
+
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show();
   });
@@ -326,15 +343,17 @@ async function bootstrap(): Promise<void> {
   process.env.DATA_DIR = activeDataDir;
   process.env.PROCSENSE_SINGLE_TENANT = '1';
 
-  const startApiServer = await loadStartApiServer();
-  const isDevUrl = !app.isPackaged && Boolean(process.env.PROCSENSE_DEV_URL?.trim());
-  apiServer = await startApiServer({
-    host: '127.0.0.1',
-    port: 0,
-    dataDir: activeDataDir,
-    serveStaticDist: !isDevUrl,
-    disableRateLimit: true,
-  });
+  const devUrl = !app.isPackaged ? process.env.PROCSENSE_DEV_URL?.trim() : undefined;
+  if (!devUrl) {
+    const startApiServer = await loadStartApiServer();
+    apiServer = await startApiServer({
+      host: '127.0.0.1',
+      port: 0,
+      dataDir: activeDataDir,
+      serveStaticDist: true,
+      disableRateLimit: true,
+    });
+  }
 
   registerIpcHandlers();
   buildAppMenu();
@@ -371,11 +390,9 @@ app.on('before-quit', (event) => {
     shuttingDown = true;
     const srv = apiServer;
     apiServer = null;
-    srv
-      .close()
-      .catch(() => {})
-      .finally(() => {
-        app.quit();
-      });
+    const timeout = new Promise<void>((resolve) => setTimeout(resolve, 1000));
+    Promise.race([srv.close().catch(() => {}), timeout]).finally(() => {
+      app.exit(0);
+    });
   }
 });

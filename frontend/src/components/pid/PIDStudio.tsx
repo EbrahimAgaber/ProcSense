@@ -484,6 +484,32 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
             </div>
           )}
 
+          {/* Subtle Empty-Canvas Guidance Overlay when starting a blank flowsheet */}
+          {!compact && nodes.length === 0 && !activeSheet?.underlay && (
+            <div className="pointer-events-none absolute inset-0 z-[3] flex items-center justify-center p-6">
+              <div
+                className={`max-w-md rounded-2xl border px-6 py-5 text-center shadow-xs backdrop-blur-[2px] ${
+                  isBlueprint
+                    ? 'border-slate-200/90 bg-white/85 text-slate-700'
+                    : 'border-slate-700/80 bg-slate-900/80 text-slate-200'
+                }`}
+              >
+                <div className="text-[13.5px] font-semibold">
+                  Clean Flowsheet Canvas Ready
+                </div>
+                <p
+                  className={`mt-1.5 text-[12px] leading-relaxed ${
+                    isBlueprint ? 'text-slate-500' : 'text-slate-400'
+                  }`}
+                >
+                  Drag or click any ISA-5.1 / PFD symbol from the left library to place equipment, or use{' '}
+                  <span className="font-semibold">Aspen / PDF</span> in the top toolbar to import an{' '}
+                  <span className="font-mono">.inp</span> flowsheet or tracing underlay.
+                </p>
+              </div>
+            </div>
+          )}
+
           <ReactFlow
             nodes={displayNodes}
             edges={displayEdges}

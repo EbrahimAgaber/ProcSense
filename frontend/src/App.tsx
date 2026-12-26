@@ -6,6 +6,7 @@ import { AuditTourBar } from './components/common/AuditTourBar';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { ProjectLibraryModal } from './components/common/ProjectLibraryModal';
 import { QuickStartModal } from './components/common/QuickStartModal';
+import { StartHomeView } from './components/home/StartHomeView';
 import { PIDStudio } from './components/pid/PIDStudio';
 import { LiveMonitorDrawer } from './components/replay/LiveMonitorDrawer';
 import { LiveReplayBar } from './components/replay/LiveReplayBar';
@@ -51,14 +52,15 @@ export const App: React.FC = () => {
   const activeModule = useWorkbenchStore((s) => s.activeModule);
   const setActiveModule = useWorkbenchStore((s) => s.setActiveModule);
   const splitView = useWorkbenchStore((s) => s.splitView);
-  const setDataset = useWorkbenchStore((s) => s.setDataset);
-  const autoMapColumns = useWorkbenchStore((s) => s.autoMapColumns);
+  const createBlankProject = useWorkbenchStore((s) => s.createBlankProject);
   const fontFamily = useWorkbenchStore((s) => s.appearance.fontFamily);
   const fontSize = useWorkbenchStore((s) => s.appearance.fontSize);
   const density = useWorkbenchStore((s) => s.appearance.density);
 
   const isDesktop = typeof window !== 'undefined' && Boolean(window.procsenseDesktop?.isDesktop);
 
+  const [appView, setAppView] = useState<'home' | 'workbench'>('home');
+  const [hasEnteredWorkbench, setHasEnteredWorkbench] = useState(false);
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [projectLibraryOpen, setProjectLibraryOpen] = useState(false);
   const [quickStartOpen, setQuickStartOpen] = useState(false);
@@ -88,32 +90,12 @@ export const App: React.FC = () => {
     }
   };
 
+  // Warm up local API health check without injecting CSTR demo data onto a clean start
   useEffect(() => {
-    let mounted = true;
-    api
-      .health()
-      .then(async () => {
-        if (!mounted) return;
-        if (!useWorkbenchStore.getState().dataset) {
-          try {
-            const info = await api.loadSampleCstr();
-            const rowsRes = await api.getDatasetRows(info.dataset_id, 0, Math.min(info.rows, 5000));
-            if (mounted && !useWorkbenchStore.getState().dataset) {
-              setDataset(info, rowsRes.rows);
-              autoMapColumns();
-            }
-          } catch {
-            // Optional auto-load when user uploads their own file
-          }
-        }
-      })
-      .catch(() => {
-        // Handled per-action when user triggers API requests
-      });
-    return () => {
-      mounted = false;
-    };
-  }, [setDataset, autoMapColumns]);
+    api.health().catch(() => {
+      // Handled per-action when user triggers API requests
+    });
+  }, []);
 
   // Hydrate heavy PDF/Image underlays from IndexedDB on startup
   useEffect(() => {
@@ -129,19 +111,41 @@ export const App: React.FC = () => {
         return tag === 'INPUT' || tag === 'TEXTAREA' || Boolean(el?.isContentEditable);
       };
       switch (action) {
+        case 'file:home':
+          setAppView('home');
+          break;
+        case 'file:new-blank':
+          createBlankProject({
+            name: 'Untitled P&ID Flowsheet',
+            discipline: 'pid',
+            initialModule: 'pid',
+          });
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
+          break;
         case 'nav:pid':
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
           setActiveModule('pid');
           break;
         case 'nav:worksheet':
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
           setActiveModule('worksheet');
           break;
         case 'nav:fdd':
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
           setActiveModule('fdd');
           break;
         case 'nav:stats':
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
           setActiveModule('stats');
           break;
         case 'nav:doe':
+          setHasEnteredWorkbench(true);
+          setAppView('workbench');
           setActiveModule('doe');
           break;
         case 'file:open-project':
@@ -174,7 +178,7 @@ export const App: React.FC = () => {
     return () => {
       unsubscribe?.();
     };
-  }, [setActiveModule]);
+  }, [setActiveModule, createBlankProject]);
 
   // Synchronize Ribbon Appearance CSS variables onto documentElement
   useEffect(() => {
@@ -238,6 +242,17 @@ export const App: React.FC = () => {
             setActiveModule(moduleOrder[Number(key) - 1]);
             return;
           }
+          if (key === 'n') {
+            e.preventDefault();
+            createBlankProject({
+              name: 'Untitled P&ID Flowsheet',
+              discipline: 'pid',
+              initialModule: 'pid',
+            });
+            setHasEnteredWorkbench(true);
+            setAppView('workbench');
+            return;
+          }
           if (key === 'o') {
             e.preventDefault();
             setProjectLibraryOpen(true);
@@ -270,10 +285,11 @@ export const App: React.FC = () => {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [setActiveModule]);
+  }, [setActiveModule, createBlankProject]);
 
-  // Unsaved-changes beforeunload guard driven by dirty flag (cleared on project save/import)
+  // Unsaved-changes beforeunload guard for web browsers (in Electron desktop, closing X exits cleanly)
   useEffect(() => {
+    if (isDesktop) return;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       const st = useWorkbenchStore.getState();
       const hasCustomDataset = st.dataset !== null && st.dataset.dataset_id !== 'sample_cstr_v1';
@@ -284,7 +300,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, []);
+  }, [isDesktop]);
 
   const activeModuleLabel = NAV_ITEMS.find((n) => n.id === activeModule)?.label ?? 'Module';
 
@@ -319,10 +335,43 @@ export const App: React.FC = () => {
     }
   };
 
+  if (appView === 'home') {
+    return (
+      <>
+        <StartHomeView
+          canResume={hasEnteredWorkbench}
+          onEnterWorkbench={() => {
+            setHasEnteredWorkbench(true);
+            setAppView('workbench');
+          }}
+          onStartTour={() => {
+            dismissWelcomeStrip();
+            setHasEnteredWorkbench(true);
+            setAppView('workbench');
+            setTourActive(true);
+          }}
+          onNotify={handleNotify}
+        />
+        <ProjectLibraryModal
+          open={projectLibraryOpen}
+          onClose={() => setProjectLibraryOpen(false)}
+          onNotify={(kind, text) => {
+            handleNotify(kind, text);
+            if (kind === 'ok') {
+              setHasEnteredWorkbench(true);
+              setAppView('workbench');
+            }
+          }}
+        />
+      </>
+    );
+  }
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-piw-canvas text-piw-ink">
       {/* EdrawMax-Style 3-Band Engineering Command Ribbon */}
       <WorkbenchRibbon
+        onGoHome={() => setAppView('home')}
         onOpenProjects={() => setProjectLibraryOpen(true)}
         onOpenAuditReport={() => setReportModalOpen(true)}
         onOpenQuickStart={() => setQuickStartOpen(true)}

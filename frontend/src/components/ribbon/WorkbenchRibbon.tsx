@@ -15,6 +15,7 @@ import {
   FileText,
   FlaskConical,
   FolderOpen,
+  Home,
   Image,
   Loader2,
   Maximize2,
@@ -41,6 +42,7 @@ import { BrandMark } from '../common/BrandLogo';
 import { InlineFontControls, InlineStyleControls } from './FontAppearanceGroup';
 
 export interface WorkbenchRibbonProps {
+  onGoHome: () => void;
   onOpenProjects: () => void;
   onOpenAuditReport: () => void;
   onOpenQuickStart: () => void;
@@ -160,12 +162,15 @@ const RibbonPopover: React.FC<{
 };
 
 export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
+  onGoHome,
   onOpenProjects,
   onOpenAuditReport,
   onOpenQuickStart,
   onNotify,
 }) => {
   const activeModule = useWorkbenchStore((s) => s.activeModule);
+  const projectName = useWorkbenchStore((s) => s.projectName);
+  const isDirty = useWorkbenchStore((s) => s.isDirty);
   const setActiveModule = useWorkbenchStore((s) => s.setActiveModule);
   const splitView = useWorkbenchStore((s) => s.splitView);
   const setSplitView = useWorkbenchStore((s) => s.setSplitView);
@@ -336,27 +341,51 @@ export const WorkbenchRibbon: React.FC<WorkbenchRibbonProps> = ({
 
       {/* BAND 1: Unified Clean App Header (46px) — Brand, QAT, Single 5-Workspace Switcher, Status */}
       <div className="flex h-[46px] items-center justify-between gap-3 border-b border-slate-200/80 bg-white px-4">
-        {/* Left: Brand + Quiet Quick Access Toolbar */}
-        <div className="flex items-center gap-2.5 shrink-0">
-          <div className="flex items-center gap-2">
+        {/* Left: Brand (Home button) + Active Project + Quiet Quick Access Toolbar */}
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onGoHome}
+            title="Home / Start Page — New Blank, Templates & Recent Projects"
+            aria-label="Go to Home Start Page"
+            className="group flex items-center gap-2 rounded-lg px-1.5 py-1 transition-colors hover:bg-slate-100"
+          >
             <BrandMark size="sm" />
             <span className="font-display text-[14px] font-bold tracking-tight text-slate-900">
               ProcSense
             </span>
-          </div>
+          </button>
 
           <span className="h-4 w-px bg-slate-200" aria-hidden="true" />
 
           <div className="flex items-center gap-0.5" role="toolbar" aria-label="Quick Actions">
             <button
               type="button"
+              onClick={onGoHome}
+              title="Home / Start Page"
+              aria-label="Home"
+              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
+            >
+              <Home className="h-3.5 w-3.5" />
+              <span className="hidden 2xl:inline">Home</span>
+            </button>
+            <button
+              type="button"
               onClick={onOpenProjects}
-              title="Open or Save Project (Ctrl+O / Ctrl+S)"
+              title={`Project: ${projectName || 'Untitled Project'} — Open or Save (Ctrl+O / Ctrl+S)`}
               aria-label="Projects"
               className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
             >
-              <FolderOpen className="h-3.5 w-3.5" />
-              <span className="hidden xl:inline">Projects</span>
+              <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden xl:inline max-w-[140px] truncate">
+                {projectName || 'Untitled'}
+              </span>
+              {isDirty && (
+                <span
+                  title="Unsaved changes"
+                  className="h-1.5 w-1.5 rounded-full bg-amber-500 shrink-0"
+                />
+              )}
             </button>
             <button
               type="button"

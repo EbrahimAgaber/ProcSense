@@ -9,7 +9,9 @@
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "tsx server.ts",
+    "start": "node electron/dev-start.mjs",
+    "start:prod": "npm run build && npm run build:electron && electron .",
+    "start:web": "tsx server.ts",
     "build": "vite build",
     "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.mjs && esbuild server/computeWorker.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/worker.mjs",
     "build:electron": "tsc -p tsconfig.electron.json && node --input-type=commonjs -e \"require('fs').writeFileSync('dist-electron/package.json', JSON.stringify({type:'commonjs'}))\" && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-electron/server.mjs && esbuild server/computeWorker.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-electron/worker.mjs",

@@ -201,6 +201,8 @@ export async function startApiServer(
       new Promise<void>((resolve, reject) => {
         app.stopLiveStreams?.();
         server.close((err) => (err ? reject(err) : resolve()));
+        server.closeIdleConnections?.();
+        server.closeAllConnections?.();
       }),
   };
 }
