@@ -1079,7 +1079,12 @@ export interface ProjectImportResponse {
 
 // --- Phase 3: Live Real-Time Equipment Monitoring & Streaming FDD ---
 
-export type LiveStreamKind = 'simulator_cstr' | 'simulator_column' | 'http_push';
+export type LiveStreamKind =
+  | 'simulator_cstr'
+  | 'simulator_column'
+  | 'simulator_flowsheet'
+  | 'http_push'
+  | 'modbus_tcp';
 export type ISA182State = 'NORMAL' | 'UNACK_ALARM' | 'ACK_ALARM' | 'RTN_UNACK';
 export type LiveAlarmSeverity = 'normal' | 'lo' | 'hi' | 'lolo' | 'hihi' | 'bad_quality' | 'frozen';
 

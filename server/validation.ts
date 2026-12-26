@@ -600,14 +600,42 @@ export const projectSaveRequestSchema = z.object({
     .default(null),
 });
 
+const customFlowsheetTagSchema = z.object({
+  tagId: z.string().trim().min(1).max(64).refine(assertSafeKey, 'Invalid tagId.'),
+  nominal: z.number().finite(),
+  noiseStd: z.number().finite().nonnegative().optional(),
+  units: z.string().trim().max(32).optional(),
+  kind: z.string().trim().max(32).optional(),
+});
+
+const modbusRegisterTagSchema = z.object({
+  tag: z.string().trim().min(1).max(64).refine(assertSafeKey, 'Invalid register tag.'),
+  address: z.number().int().min(0).max(65535),
+  functionCode: z.union([z.literal(3), z.literal(4)]).optional().default(3),
+  dataType: z.enum(['int16', 'uint16', 'float32']).optional().default('uint16'),
+  scale: z.number().finite().optional().default(1),
+  offset: z.number().finite().optional().default(0),
+});
+
+const modbusTcpConfigSchema = z.object({
+  host: z.string().trim().min(1).max(255),
+  port: z.number().int().min(1).max(65535).optional().default(502),
+  unitId: z.number().int().min(0).max(255).optional().default(1),
+  pollIntervalMs: z.number().int().min(250).max(30000).optional().default(1000),
+  timeoutMs: z.number().int().min(250).max(15000).optional().default(2000),
+  registers: z.array(modbusRegisterTagSchema).min(1).max(100),
+});
+
 export const createLiveStreamSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
-  kind: z.enum(['simulator_cstr', 'simulator_column', 'http_push']),
+  kind: z.enum(['simulator_cstr', 'simulator_column', 'simulator_flowsheet', 'http_push', 'modbus_tcp']),
   interval_ms: z.number().int().min(250).max(30000).optional().default(1000),
   max_buffer: z.number().int().min(100).max(20000).optional().default(2000),
   alarm_limits: z.array(tagAlarmLimitSchema).max(200).optional().default([]),
   pca_model_id: z.string().trim().min(1).max(100).nullable().optional(),
   pls_model_id: z.string().trim().min(1).max(100).nullable().optional(),
+  custom_tags: z.array(customFlowsheetTagSchema).min(1).max(100).optional(),
+  modbus_config: modbusTcpConfigSchema.optional(),
 });
 
 const liveSampleItemSchema = z.object({

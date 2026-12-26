@@ -37,6 +37,77 @@ function buildTagAlarmLimitsFromRegistry() {
     }));
 }
 
+interface CustomTagBaseline {
+  tagId: string;
+  nominal: number;
+  units?: string;
+  lo: number;
+  hi: number;
+}
+
+function buildCustomTagsFromActiveSheet(): CustomTagBaseline[] {
+  const st = useWorkbenchStore.getState();
+  const activeSheet = st.sheets.find((s) => s.id === st.activeSheetId) ?? st.sheets[0];
+  const tags: CustomTagBaseline[] = [];
+  const seen = new Set<string>();
+
+  const pushTag = (tagId: string, nominal: number, units?: string, lo?: number, hi?: number) => {
+    const clean = tagId.trim();
+    if (!clean || seen.has(clean) || !Number.isFinite(nominal)) return;
+    seen.add(clean);
+    const span = Math.max(Math.abs(nominal) * 0.15, 2);
+    tags.push({
+      tagId: clean,
+      nominal: Number(nominal.toFixed(3)),
+      units,
+      lo: lo ?? Number((nominal - span).toFixed(3)),
+      hi: hi ?? Number((nominal + span).toFixed(3)),
+    });
+  };
+
+  // 1. Extract steady-state operating points from active sheet's H&MB streams (e.g. imported Aspen flowsheets)
+  if (activeSheet) {
+    for (const edge of activeSheet.edges) {
+      const s = edge.data?.stream;
+      if (!s) continue;
+      const sid = (s.streamNo || s.name || edge.id).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 18);
+      if (typeof s.temperatureC === 'number' && Number.isFinite(s.temperatureC)) {
+        pushTag(`TT-${sid}`, s.temperatureC, '°C');
+      }
+      if (typeof s.pressureBar === 'number' && Number.isFinite(s.pressureBar)) {
+        pushTag(`PT-${sid}`, s.pressureBar, 'bar');
+      }
+      if (typeof s.massFlowKgH === 'number' && Number.isFinite(s.massFlowKgH)) {
+        pushTag(`FT-${sid}`, s.massFlowKgH, 'kg/h');
+      }
+      if (tags.length >= 16) break;
+    }
+
+    // 2. Include instrumented tags on the active sheet from tagRegistry
+    for (const node of activeSheet.nodes) {
+      const tid = node.data.tagId;
+      const spec = st.tagRegistry[tid];
+      if (!spec) continue;
+      if (spec.normalMin !== undefined && spec.normalMax !== undefined) {
+        const nom = (spec.normalMin + spec.normalMax) / 2;
+        pushTag(tid, nom, spec.units, spec.lo, spec.hi);
+      } else if (spec.lo !== undefined && spec.hi !== undefined) {
+        const nom = (spec.lo + spec.hi) / 2;
+        pushTag(tid, nom, spec.units, spec.lo, spec.hi);
+      }
+      if (tags.length >= 20) break;
+    }
+  }
+
+  // Fallback if sheet has no stream/registry numeric baselines yet
+  if (tags.length === 0) {
+    pushTag('TT-101', 120.0, '°C');
+    pushTag('PT-101', 4.5, 'bar');
+    pushTag('FT-101', 1000.0, 'kg/h');
+  }
+  return tags;
+}
+
 function formatAlarmCsv(alarms: LiveAlarmRecord[]): string {
   const header = 'id,tagId,column,severity,state,value,limit,message,triggeredAt,acknowledgedAt,shelvedUntil';
   const formulaPrefixes = new Set(['=', '+', '-', '@', '\t', '\r']);
@@ -119,6 +190,11 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
   const [savedModels, setSavedModels] = useState<SavedModelMetadata[]>([]);
   const [apiBaseUrl, setApiBaseUrl] = useState<string>('/api');
   const [copiedCurl, setCopiedCurl] = useState(false);
+  const [showModbusForm, setShowModbusForm] = useState(false);
+  const [modbusHost, setModbusHost] = useState('127.0.0.1');
+  const [modbusPort, setModbusPort] = useState('502');
+  const [modbusUnitId, setModbusUnitId] = useState('1');
+  const [modbusRegistersText, setModbusRegistersText] = useState('TT-101:0:float32:1, PT-101:2:float32:1, FT-101:4:uint16:0.1');
 
   // Load saved PCA/PLS models when drawer opens
   useEffect(() => {
@@ -209,16 +285,82 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
         }
 
         const alarmLimits = buildTagAlarmLimitsFromRegistry();
+        let customTags: Array<{ tagId: string; nominal: number; units?: string }> | undefined;
+        let modbusConfig: Parameters<typeof api.createLiveStream>[0]['modbus_config'];
+        let streamName: string | undefined;
+
+        if (kind === 'simulator_flowsheet') {
+          const st = useWorkbenchStore.getState();
+          const activeSheet = st.sheets.find((s) => s.id === st.activeSheetId) ?? st.sheets[0];
+          const baselines = buildCustomTagsFromActiveSheet();
+          customTags = baselines.map((b) => ({
+            tagId: b.tagId,
+            nominal: b.nominal,
+            units: b.units,
+          }));
+          // Add automatic ±15% alarm limits for derived Aspen/flowsheet tags
+          for (const b of baselines) {
+            if (!alarmLimits.some((a) => a.tag_id === b.tagId)) {
+              alarmLimits.push({
+                column: b.tagId,
+                tag_id: b.tagId,
+                lo: b.lo,
+                hi: b.hi,
+                lolo: null,
+                hihi: null,
+              });
+            }
+          }
+          streamName = `Live Twin: ${activeSheet?.name || 'Active Flowsheet'}`;
+        } else if (kind === 'modbus_tcp') {
+          const registers = modbusRegistersText
+            .split(',')
+            .map((part) => part.trim())
+            .filter(Boolean)
+            .map((part) => {
+              const [tag, addrStr, dtype, scaleStr] = part.split(':').map((s) => s.trim());
+              const address = Number(addrStr);
+              const scale = scaleStr ? Number(scaleStr) : 1;
+              const dataType: 'int16' | 'uint16' | 'float32' =
+                dtype === 'int16' || dtype === 'float32' ? dtype : 'uint16';
+              if (!tag || !Number.isInteger(address) || address < 0) {
+                throw new Error(`Invalid Modbus register mapping "${part}". Use TAG:ADDR:TYPE:SCALE.`);
+              }
+              return {
+                tag,
+                address,
+                functionCode: 3 as const,
+                dataType,
+                scale: Number.isFinite(scale) ? scale : 1,
+                offset: 0,
+              };
+            });
+          if (registers.length === 0) {
+            throw new Error('Specify at least one Modbus register mapping (e.g. TT-101:0:float32:1).');
+          }
+          modbusConfig = {
+            host: modbusHost.trim() || '127.0.0.1',
+            port: Math.max(1, Math.min(65535, Number(modbusPort) || 502)),
+            unitId: Math.max(0, Math.min(255, Number(modbusUnitId) || 1)),
+            pollIntervalMs: 1000,
+            registers,
+          };
+        }
+
         const res = await api.createLiveStream({
+          name: streamName,
           kind,
           interval_ms: 1000,
           max_buffer: 2000,
           alarm_limits: alarmLimits,
+          custom_tags: customTags,
+          modbus_config: modbusConfig,
         });
         setLiveBuffer([]);
         setLiveAlarms([]);
         setLiveStream(res.stream);
         setMonitorMode('live');
+        setShowModbusForm(false);
         onNotify?.('ok', `Started ${res.stream.name} (live streaming at 1 Hz).`);
       } catch (err) {
         onNotify?.('err', err instanceof Error ? err.message : 'Failed to start live stream.');
@@ -228,6 +370,10 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
     },
     [
       loadTwoSheetPlantTemplate,
+      modbusHost,
+      modbusPort,
+      modbusRegistersText,
+      modbusUnitId,
       onNotify,
       setActiveSheet,
       setLiveAlarms,
@@ -318,14 +464,13 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
   const handleSendTestPulse = async () => {
     if (!liveStream) return;
     try {
-      await api.ingestLiveSamples(liveStream.streamId, {
-        tags: {
-          'TT-101': +(350.0 + (Math.random() - 0.5) * 3.0).toFixed(2),
-          'PT-201': +(22.4 + (Math.random() - 0.5) * 2.0).toFixed(2),
-          'TT-201': +(68.5 + (Math.random() - 0.5) * 1.2).toFixed(2),
-          'AT-201': +(98.3 + (Math.random() - 0.5) * 0.4).toFixed(2),
-        },
-      });
+      const baselines = buildCustomTagsFromActiveSheet().slice(0, 6);
+      const tags: Record<string, number> = {};
+      for (const b of baselines) {
+        const jitter = Math.max(Math.abs(b.nominal) * 0.02, 0.25);
+        tags[b.tagId] = Number((b.nominal + (Math.random() - 0.5) * 2 * jitter).toFixed(2));
+      }
+      await api.ingestLiveSamples(liveStream.streamId, { tags });
     } catch (err) {
       onNotify?.('err', err instanceof Error ? err.message : 'Test push failed.');
     }
@@ -354,7 +499,9 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
         ? ['PT-201', 'TT-201', 'TT-202', 'TT-203', 'AT-201', 'FT-202']
         : liveStream?.kind === 'simulator_cstr'
           ? ['TT-101', 'TT-102', 'LT-101', 'FT-101', 'AT-101', 'TC-101.OP']
-          : Object.keys(liveLatestTick.tags).filter((k) => k !== 'timestamp' && k !== 'fault_label').slice(0, 6);
+          : Object.keys(liveLatestTick.tags)
+              .filter((k) => k !== 'timestamp' && k !== 'timestamp_min' && k !== 'fault_label')
+              .slice(0, 6);
 
     return preferred
       .filter((k) => k in liveLatestTick.tags)
@@ -374,7 +521,11 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
       typeof window !== 'undefined' && apiBaseUrl.startsWith('/')
         ? `${window.location.origin}${apiBaseUrl}`
         : apiBaseUrl;
-    return `curl -X POST "${origin}/live/streams/${liveStream.streamId}/ingest" \\\n  -H "Content-Type: application/json" \\\n  -H "X-Stream-Key: ${liveStream.streamKey}" \\\n  -d '{"tags":{"TT-201":78.6,"PT-201":0.24,"AT-201":96.4}}'`;
+    const sampleTags: Record<string, number> = {};
+    for (const b of buildCustomTagsFromActiveSheet().slice(0, 3)) {
+      sampleTags[b.tagId] = b.nominal;
+    }
+    return `curl -X POST "${origin}/live/streams/${liveStream.streamId}/ingest" \\\n  -H "Content-Type: application/json" \\\n  -H "X-Stream-Key: ${liveStream.streamKey}" \\\n  -d '${JSON.stringify({ tags: sampleTags })}'`;
   }, [apiBaseUrl, liveStream]);
 
   if (!liveDrawerOpen) return null;
@@ -432,51 +583,136 @@ export const LiveMonitorDrawer: React.FC<LiveMonitorDrawerProps> = ({ onNotify }
 
       {!liveStream ? (
         /* Quick-Start Launchers */
-        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => startStream('simulator_column')}
-            className="flex flex-col items-start rounded-lg border border-slate-200 bg-white p-3 text-left transition hover:border-blue-400 hover:shadow-xs disabled:opacity-50"
-          >
-            <div className="flex items-center gap-1.5 text-[12px] font-semibold text-slate-900">
-              <Activity className="h-4 w-4 text-blue-600" />
-              Live Distillation Column (T-201)
-            </div>
-            <p className="mt-1 text-[11px] text-slate-500">
-              12 coupled column tags (tray temps, ΔP, reflux, purity) with live flooding, fouling &amp; pump trip injection.
-            </p>
-          </button>
+        <div className="space-y-2.5">
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-5">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => startStream('simulator_flowsheet')}
+              className="flex flex-col items-start rounded-lg border border-emerald-300 bg-emerald-50/60 p-2.5 text-left transition hover:border-emerald-500 hover:shadow-xs disabled:opacity-50"
+            >
+              <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-emerald-900">
+                <Radio className="h-3.5 w-3.5 text-emerald-700" />
+                Live Twin: Active Flowsheet
+              </div>
+              <p className="mt-1 text-[10.5px] text-emerald-800/80">
+                Auto-simulates your imported Aspen or custom P&amp;ID H&amp;MB streams with live classroom fault injection.
+              </p>
+            </button>
 
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => startStream('simulator_cstr')}
-            className="flex flex-col items-start rounded-lg border border-slate-200 bg-white p-3 text-left transition hover:border-emerald-400 hover:shadow-xs disabled:opacity-50"
-          >
-            <div className="flex items-center gap-1.5 text-[12px] font-semibold text-slate-900">
-              <Flame className="h-4 w-4 text-emerald-600" />
-              Live Exothermic CSTR (CSTR-101)
-            </div>
-            <p className="mt-1 text-[11px] text-slate-500">
-              9 reactor tags (core/jacket T, level, flows, conversion) with live cooling failure &amp; runaway simulation.
-            </p>
-          </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => startStream('simulator_column')}
+              className="flex flex-col items-start rounded-lg border border-slate-200 bg-white p-2.5 text-left transition hover:border-blue-400 hover:shadow-xs disabled:opacity-50"
+            >
+              <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-900">
+                <Activity className="h-3.5 w-3.5 text-blue-600" />
+                Distillation Column (T-201)
+              </div>
+              <p className="mt-1 text-[10.5px] text-slate-500">
+                12 coupled column tags (tray T, ΔP, reflux, purity) with flooding &amp; fouling faults.
+              </p>
+            </button>
 
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => startStream('http_push')}
-            className="flex flex-col items-start rounded-lg border border-slate-200 bg-white p-3 text-left transition hover:border-violet-400 hover:shadow-xs disabled:opacity-50"
-          >
-            <div className="flex items-center gap-1.5 text-[12px] font-semibold text-slate-900">
-              <Send className="h-4 w-4 text-violet-600" />
-              External HTTP/JSON Push Receiver
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => startStream('simulator_cstr')}
+              className="flex flex-col items-start rounded-lg border border-slate-200 bg-white p-2.5 text-left transition hover:border-emerald-400 hover:shadow-xs disabled:opacity-50"
+            >
+              <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-900">
+                <Flame className="h-3.5 w-3.5 text-emerald-600" />
+                Exothermic CSTR (CSTR-101)
+              </div>
+              <p className="mt-1 text-[10.5px] text-slate-500">
+                9 reactor tags (core/jacket T, level, flows, conversion) with runaway simulation.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => startStream('http_push')}
+              className="flex flex-col items-start rounded-lg border border-slate-200 bg-white p-2.5 text-left transition hover:border-violet-400 hover:shadow-xs disabled:opacity-50"
+            >
+              <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-900">
+                <Send className="h-3.5 w-3.5 text-violet-600" />
+                HTTP/JSON Push Receiver
+              </div>
+              <p className="mt-1 text-[10.5px] text-slate-500">
+                Push live tags from Python, MATLAB, Aspen Dynamics, or Node-RED via local REST.
+              </p>
+            </button>
+
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setShowModbusForm((v) => !v)}
+              className={`flex flex-col items-start rounded-lg border p-2.5 text-left transition hover:border-amber-400 hover:shadow-xs disabled:opacity-50 ${
+                showModbusForm ? 'border-amber-400 bg-amber-50/70' : 'border-slate-200 bg-white'
+              }`}
+            >
+              <div className="flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-900">
+                <Radio className="h-3.5 w-3.5 text-amber-600" />
+                Modbus TCP PLC (Local)
+              </div>
+              <p className="mt-1 text-[10.5px] text-slate-500">
+                Read-only FC03/FC04 polling directly from a local PLC or Modbus simulator.
+              </p>
+            </button>
+          </div>
+
+          {showModbusForm && (
+            <div className="flex flex-wrap items-end gap-2 rounded-lg border border-amber-200 bg-amber-50/50 p-2.5 text-[11px]">
+              <label className="flex flex-col gap-0.5">
+                <span className="font-semibold text-slate-600">PLC Host / IP</span>
+                <input
+                  type="text"
+                  value={modbusHost}
+                  onChange={(e) => setModbusHost(e.target.value)}
+                  className="w-32 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                />
+              </label>
+              <label className="flex flex-col gap-0.5">
+                <span className="font-semibold text-slate-600">Port</span>
+                <input
+                  type="number"
+                  value={modbusPort}
+                  onChange={(e) => setModbusPort(e.target.value)}
+                  className="w-20 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                />
+              </label>
+              <label className="flex flex-col gap-0.5">
+                <span className="font-semibold text-slate-600">Unit ID</span>
+                <input
+                  type="number"
+                  value={modbusUnitId}
+                  onChange={(e) => setModbusUnitId(e.target.value)}
+                  className="w-16 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                />
+              </label>
+              <label className="flex flex-1 min-w-[240px] flex-col gap-0.5">
+                <span className="font-semibold text-slate-600">
+                  Registers (TAG:ADDR:TYPE:SCALE, comma-separated)
+                </span>
+                <input
+                  type="text"
+                  value={modbusRegistersText}
+                  onChange={(e) => setModbusRegistersText(e.target.value)}
+                  className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px]"
+                />
+              </label>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => startStream('modbus_tcp')}
+                className="rounded-md bg-amber-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+              >
+                Connect Modbus TCP
+              </button>
             </div>
-            <p className="mt-1 text-[11px] text-slate-500">
-              Connect PLC, SCADA, Node-RED, or OPC-UA / MQTT edge bridges via authenticated REST push + live SSE.
-            </p>
-          </button>
+          )}
         </div>
       ) : (
         /* Active Live Operations Console */

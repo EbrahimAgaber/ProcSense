@@ -13,8 +13,16 @@ export interface LiveTickSample {
   tags: Record<string, number | string | null>;
 }
 
+export interface CustomFlowsheetTagSpec {
+  tagId: string;
+  nominal: number;
+  noiseStd?: number;
+  units?: string;
+  kind?: string;
+}
+
 export interface DynamicEquipmentSimulator {
-  readonly kind: 'simulator_column' | 'simulator_cstr';
+  readonly kind: 'simulator_column' | 'simulator_cstr' | 'simulator_flowsheet';
   readonly availableFaults: string[];
   setFault(faultName: string): void;
   getFault(): string;
@@ -309,3 +317,128 @@ export class ExothermicCstrLiveSimulator implements DynamicEquipmentSimulator {
     };
   }
 }
+
+/**
+ * Generic Dynamic Equipment Twin Simulator for any imported Aspen Plus / HYSYS
+ * flowsheet or custom P&ID. Uses each tag's steady-state operating point (nominal)
+ * and evolves coupled first-order AR(1) dynamics + classroom fault injection.
+ */
+export class FlowsheetDynamicSimulator implements DynamicEquipmentSimulator {
+  readonly kind = 'simulator_flowsheet' as const;
+  readonly availableFaults = [
+    'Normal',
+    'Feed_Disturbance',
+    'Sensor_Drift',
+    'Valve_Stiction',
+    'Fouling_Ramp',
+    'Sensor_Freeze',
+  ];
+
+  private rng: SeededRandom;
+  private minute = 0;
+  private activeFault = 'Normal';
+  private faultAge = 0;
+  private readonly specs: Array<{
+    tagId: string;
+    nominal: number;
+    noiseStd: number;
+    category: 'temp' | 'pres' | 'flow' | 'other';
+  }>;
+  private stateVals: number[];
+  private frozenPrimaryVal: number | null = null;
+
+  constructor(customTags: CustomFlowsheetTagSpec[], seed = 202615) {
+    this.rng = new SeededRandom(seed);
+    const cleaned = customTags.filter((t) => t.tagId.trim().length > 0 && Number.isFinite(t.nominal));
+    if (cleaned.length === 0) {
+      throw new Error('FlowsheetDynamicSimulator requires at least one valid tag baseline.');
+    }
+    this.specs = cleaned.map((t) => {
+      const idUpper = t.tagId.toUpperCase();
+      const unitsLower = (t.units ?? '').toLowerCase();
+      let category: 'temp' | 'pres' | 'flow' | 'other' = 'other';
+      if (idUpper.startsWith('TT') || idUpper.includes('_T') || unitsLower.includes('c') || unitsLower === 'k') {
+        category = 'temp';
+      } else if (idUpper.startsWith('PT') || idUpper.includes('_P') || unitsLower.includes('bar') || unitsLower.includes('psi')) {
+        category = 'pres';
+      } else if (idUpper.startsWith('FT') || idUpper.includes('_F') || unitsLower.includes('kg/h') || unitsLower.includes('kmol')) {
+        category = 'flow';
+      }
+      const defaultNoise = Math.max(Math.abs(t.nominal) * 0.006, 0.05);
+      return {
+        tagId: t.tagId.trim(),
+        nominal: t.nominal,
+        noiseStd: t.noiseStd !== undefined && t.noiseStd >= 0 ? t.noiseStd : defaultNoise,
+        category,
+      };
+    });
+    this.stateVals = this.specs.map((s) => s.nominal);
+  }
+
+  setFault(faultName: string): void {
+    const clean = this.availableFaults.includes(faultName) ? faultName : 'Normal';
+    if (clean !== this.activeFault) {
+      this.activeFault = clean;
+      this.faultAge = 0;
+      this.frozenPrimaryVal = null;
+    }
+  }
+
+  getFault(): string {
+    return this.activeFault;
+  }
+
+  step(): LiveTickSample {
+    this.minute += 1;
+    this.faultAge += 1;
+
+    const tags: Record<string, number | string | null> = {
+      timestamp_min: this.minute,
+    };
+
+    const tau = 0.25; // first-order relaxation speed
+    const ramp = Math.min(1, this.faultAge / 12);
+
+    for (let i = 0; i < this.specs.length; i++) {
+      const spec = this.specs[i];
+      const scale = Math.max(Math.abs(spec.nominal), 1);
+      let target = spec.nominal;
+
+      if (this.activeFault === 'Feed_Disturbance') {
+        const shift = spec.category === 'flow' ? 0.14 : spec.category === 'temp' ? 0.08 : 0.06;
+        target = spec.nominal + scale * shift * ramp;
+      } else if (this.activeFault === 'Sensor_Drift' && i === 0) {
+        target = spec.nominal + scale * 0.015 * Math.min(this.faultAge, 20);
+      } else if (this.activeFault === 'Valve_Stiction') {
+        const oscAmp = spec.category === 'flow' || spec.category === 'pres' ? 0.1 : 0.04;
+        target = spec.nominal + scale * oscAmp * Math.sin(this.faultAge * 0.65);
+      } else if (this.activeFault === 'Fouling_Ramp') {
+        const foulShift = spec.category === 'temp' ? 0.012 : 0.004;
+        target = spec.nominal + scale * foulShift * Math.min(this.faultAge, 25);
+      }
+
+      const nextVal =
+        this.stateVals[i] +
+        tau * (target - this.stateVals[i]) +
+        this.rng.normal(0, spec.noiseStd);
+      this.stateVals[i] = nextVal;
+
+      let emitted = nextVal;
+      if (this.activeFault === 'Sensor_Freeze' && i === 0) {
+        if (this.frozenPrimaryVal === null) this.frozenPrimaryVal = nextVal;
+        emitted = this.frozenPrimaryVal;
+      }
+      tags[spec.tagId] = roundTo(emitted, 3);
+    }
+
+    tags.fault_label = this.activeFault;
+
+    return {
+      timestamp: new Date().toISOString(),
+      simMinute: this.minute,
+      fault: this.activeFault,
+      tags,
+    };
+  }
+}
+

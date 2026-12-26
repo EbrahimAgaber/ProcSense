@@ -1088,6 +1088,8 @@ export function createApiRouter(options: ApiRouterOptions = {}): ApiRouterWithCl
         alarmLimits: body.alarm_limits,
         pcaModelId: body.pca_model_id,
         plsModelId: body.pls_model_id,
+        customTags: body.custom_tags,
+        modbusConfig: body.modbus_config,
       });
       res.json({ stream: summary });
     } catch (err) {

@@ -1,6 +1,6 @@
 # ProcSense — Process Intelligence Workbench
 
-An integrated chemical engineering and process analytics platform unifying **Interactive ISA-5.1 P&ID Design**, **Historian Data Worksheet & Tag Mapping**, **ML Fault Detection & Diagnosis (FDD)**, **Statistical Process Control (SPC & Capability)**, **Multi-Response DOE & RSM Optimization**, **Persistent Project Snapshots (`.procsense.json`)**, and **Branded Offline Diagnostic Audit Reports (PDF / HTML)**—all synchronized with **Live P&ID Replay** and **Split P&ID View**.
+An **offline-first, 100% local** chemical engineering and process analytics platform with **zero external database dependencies**, **zero cloud API calls**, and **zero Python runtime requirements**. ProcSense unifies **Interactive Multi-Sheet ISA-5.1 P&ID / ISO 10628 PFD Drafting**, **Aspen Plus / HYSYS Flowsheet & PDF Bridge**, **Historian Data Worksheet**, **ML Fault Detection & Process Control Lab**, **JMP/Minitab-Grade Statistical Analytics & Multi-Response DOE/RSM**, **Live Equipment Monitoring & Local Modbus TCP**, and **Branded Offline Diagnostic Audit Reports (HTML / PDF)**.
 
 > **Key Reference Documents**
 > - **Full Technical Documentation & API Reference:** [`DOCUMENTATION.md`](./DOCUMENTATION.md)
@@ -15,49 +15,45 @@ An integrated chemical engineering and process analytics platform unifying **Int
 
 ## Core Modules & Capabilities
 
-1. **P&ID Studio (ISA-5.1):** Drag-and-drop equipment/instrument palette, process piping & instrumentation signal routing, 4-tier alarm thresholds (`LOLO`/`LO`/`HI`/`HIHI`), live telemetry badges, topology fault propagation, and JSON/PNG/PDF export.
-2. **Historian Data Worksheet & Tag Mapping:** CSV/XLSX historian upload (configurable up to `50 MB` via `MAX_UPLOAD_MB` and up to 100,000 rows), automatic SCADA bad-quality token sanitization (`BAD`, `I/O Timeout`, `Calc Failed`, `#VALUE!`, etc.), frozen/flatline sensor flagging, missing-value cleaning (`ffill`, `mean`, `median`, `drop`), automatic tag-to-column mapping, and Live Replay synchronization.
-3. **FDD Lab (Non-Blocking `worker_threads`):**
-   - **PCA Monitoring ($T^2$ & SPE):** Supports labeled normal baselines or unlabeled **Golden-Batch Row Windows** (with one-click **Exclude Frozen Tags** and LTTB visual decimation for >3,000-row series), plus Alcala & Qin (2009) click-to-diagnose contribution plots synced to P&ID Replay.
-   - **Supervised FDD:** Pure TypeScript **Random Forest**, **Gradient Boosted Trees (GBDT/XGBoost-style)**, and **True One-vs-Rest RBF Kernel SVM (Dual L2-Hinge Coordinate Descent)** executed off the main event loop in Node.js `worker_threads` with configurable `TRAINING_TIMEOUT_MS` (HTTP `408` guard) and out-of-sample Detection Delay vs. Plant Alarms benchmarking.
-   - **ISA Sim-to-Real Noise Stress-Testing:** Paired Common Random Numbers (CRN) noise degradation and test-blind augmentation benchmark.
-4. **SPC & Stats:** I-MR, $\bar{X}$-$R$, EWMA, and CUSUM control charts (supporting labeled normal baselines or unlabeled baseline row windows) with Nelson/Western Electric Rules 1–4; Process Capability ($C_p, C_{pk}, P_p, P_{pk}, C_{pm}$, PPM) + Q-Q Normality (Anderson–Darling $A^{2*}$); Multiple Linear Regression (Householder QR OLS) with ANOVA, VIF, Pareto, and Correlation Heatmap.
-5. **DOE & RSM (Single- & Multi-Response):** 2–4 factor design generator (Rotatable/Face-Centered CCD, Box–Behnken, $2^k$ Full & $2^{k-1}$ Fractional Factorial), Mechanistic Exothermic CSTR pilot-plant simulator (Yield, Byproduct Impurity, Cooling Duty), quadratic RSM OLS with PRESS Predicted $R^2$ & Lack-of-Fit ANOVA, interactive 2D Contour & 3D Response Surface plots, **Multi-Response Derringer–Suich Composite Desirability ($D$) & Overlaid Sweet-Spot Contour Plots**, and one-click setpoint push to P&ID tags.
-6. **Persistent Projects & Branded Audit Reports:** Save/export/re-open portable versioned `.procsense.json` (`schemaVersion: "1.0"`) project snapshots (with pluggable local filesystem `DATA_DIR` persistence) and export self-contained, zero-CDN **Offline HTML** or multi-page **Branded PDF** diagnostic audit reports with optional firm logo.
+1. **P&ID / PFD Studio & Aspen Bridge (100% Offline):**
+   - Multi-sheet PFD, ISA-5.1 P&ID, and Lab/Pilot Experimental Setup drafting with orthogonal piping, semicircular line-jumps, Off-Page Connectors, and 4-tier alarm thresholds (`LOLO`/`LO`/`HI`/`HIHI`).
+   - **Aspen Plus `.inp` / `.bkp` Importer:** Parses `IN-UNITS` (`SI`, `ENG`, `MET`, `METCBAR`), multi-line `FLOWSHEET` blocks, heat/work streams, `MOLE-FLOW` & `MASS-FLOW` normalization, `VFRAC` phase inference, and **DFS cycle-aware recycle-loop layout**.
+   - **Aspen PDF / Image P&ID Tracing Underlay & Stream Table Bridge:** Renders Aspen PFD PDFs locally (via bundled `pdfjs-dist` worker) onto a pan/zoom-synced tracing layer with Opacity/Scale controls, extracts Aspen/HYSYS stream summary tables (`.xlsx`, `.csv`, PDF text), and pushes H&MB stream tables directly to the Data Worksheet in 1 click.
+   - **ISA-5.1 Design Rule Checker (DRC), Mass-Balance Closure Check & CAD Export:** Automated per-block mass-balance checks (`PID-MB-01`/`02`), Equipment List, Instrument Index, Line List, AutoCAD R12 `.dxf`, pure geometric Vector `.svg`, and multi-sheet A4–A1/ANSI printable `.pdf`.
+2. **Historian Data Worksheet & Tag Mapping:** CSV/XLSX historian upload (configurable up to `50 MB` via `MAX_UPLOAD_MB`), zip-bomb protection, SCADA bad-quality token sanitization, frozen-sensor detection, safe formula engine, missing-value cleaning, automatic tag mapping, and Linked Row Brushing.
+3. **FDD Lab & Process Control Lab (Non-Blocking `worker_threads`):**
+   - **PCA / DPCA ($T^2$ & SPE), PLS Soft-Sensors, and Batch Multi-Way PCA (MPCA)** with Alcala & Qin (2009) contribution plots synced to Split P&ID Replay.
+   - **Supervised FDD (Random Forest, GBDT, RBF Kernel SVM)** + ISA Sim-to-Real Noise Stress-Testing.
+   - **Process Control Lab:** Step-Test FOPDT identification, SIMC/Lambda/Cohen–Coon/Ziegler–Nichols PID auto-tuning, RK4 closed-loop PID + stiction simulator, Bode margins, CLPM, and ISA-18.2 Alarm Rationalization.
+4. **SPC, Research Statistics & Graph Builder:** I-MR, $\bar{X}$-$R$, $\bar{X}$-$S$, EWMA, CUSUM, Attribute SPC, Capability + Distribution Identification + Box-Cox, Hypothesis Testing (Student/Welch $t$, One/Two-Way & Welch ANOVA, Tukey HSD, Games–Howell, Mann–Whitney, Kruskal–Wallis, Power), Crossed Gage R&R (AIAG ANOVA), Kaplan–Meier / Weibull Reliability, OLS & Logistic Regression, and JMP-style Graph Builder (exact Student-$t$ 95% CIs, LOESS, Linked Brushing, 300-DPI PNG + Vector SVG export, and 1-click CSV / LaTeX `booktabs` table export).
+5. **Multi-Response DOE & RSM Optimization:** Classical (CCD, Box–Behnken, Full/Fractional, Plackett–Burman, DSD), Mixture (Simplex-Centroid), and Custom D/I-Optimal designs; **Multi-Response `.csv` & `.xlsx` run-sheet export/re-import** with graceful blank/failed-run handling; Derringer–Suich Composite Desirability ($D$), 10,000-draw Monte Carlo RSM robustness simulation, and 1-click CSV/LaTeX ANOVA & coefficient export.
+6. **Live Equipment Monitoring & Local OT (Zero External DB):**
+   - **Live Twin from Active Flowsheet:** Automatically generates a dynamic disturbance + fault-injection live twin from any imported Aspen or custom P&ID flowsheet.
+   - Built-in **Exothermic CSTR (`CSTR-101`)** & **Binary Distillation Column (`T-201`)** simulators, dynamic **HTTP/JSON Push Receiver**, and read-only **Local Modbus TCP PLC** polling (`FC03`/`FC04`), all with ISA-18.2 alarm management, online PCA/PLS scoring, and Snapshot-to-Worksheet capture.
+7. **Local Persistence & Branded Offline Audit Reports:** Portable versioned `.procsense.json` snapshots stored strictly on the local filesystem (`DATA_DIR`, zero external DB) and zero-CDN **Offline HTML / Multi-Page PDF** audit reports with embedded P&ID diagrams, Plotly chart snapshots, and SHA-256 provenance stamps.
 
 ---
 
-## Data Privacy & Air-Gapped Self-Hosted Deployment
+## Local-Only Privacy & Air-Gapped Deployment
 
-ProcSense is engineered for chemical engineering consultancies and operating plants working under strict NDAs:
-
-- **Zero Telemetry:** ProcSense collects no usage analytics, crash telemetry, or tracking beacons.
-- **Zero Outbound Network Calls Required:** All numerical linear algebra, ML training, SPC/RSM statistics, project persistence, and HTML/PDF report generation run 100% locally inside the Node.js process and browser with zero Python dependencies and zero cloud API calls.
-- **Local-Only Default Binding:** The included `docker-compose.yml` binds to `127.0.0.1:3000:3000` by default and mounts a local `./data` volume for durable `.procsense.json` project storage.
+- **Zero External Databases:** All project snapshots, saved PCA/PLS models, and optional live NDJSON logs are stored locally under `DATA_DIR` (or in-memory).
+- **Zero Telemetry & Zero Outbound Network Calls:** All numerical linear algebra, ML training, PDF rendering, and report generation execute 100% locally inside Node.js and the browser.
+- **Classroom-Ready Local Hosting:** Supports `CLASSROOM_MODE=true` (and configurable `SESSION_RATE_LIMIT`, `API_RATE_LIMIT`, `SESSION_TTL_HOURS`) in `.env.example` for university computer labs behind a shared NAT IP.
 
 ### Air-Gapped Docker Quickstart
 
 ```bash
-# 1. Build the production multi-stage Alpine image (non-root user, built-in /api/health check)
 docker build -t procsense:local .
-
-# 2. Run locally with zero external network access required at runtime
 docker compose up -d
-
-# 3. Verify liveness
 curl http://127.0.0.1:3000/api/health
 ```
-
-For completely air-gapped networks, build the image on a connected staging host, export it via `docker save procsense:local -o procsense-v0.2.0.tar`, transfer to the offline workstation, and load via `docker load -i procsense-v0.2.0.tar`.
-
-See [`.env.example`](./.env.example) for configurable runtime variables (`PORT`, `DATA_DIR`, `MAX_UPLOAD_MB`, `TRAINING_TIMEOUT_MS`).
 
 ---
 
 ## Local Development Quick Start
 
 ### Prerequisites
-- Node.js `>= 20.x` (no Python runtime required)
+- Node.js `>= 22.x` (no Python runtime or external database required)
 
 ### Run Locally
 ```bash
@@ -65,16 +61,11 @@ npm install
 npm run dev
 ```
 
-Open **`http://localhost:3000`**. The built-in 1,500-minute Exothermic CSTR benchmark dataset (`sample_data/cstr_fault_dataset_ready.csv`) and matching 14-node ISA-5.1 CSTR flowsheet load automatically.
+Open **`http://localhost:3000`**.
 
 ### Verify Tests, Typecheck & Production Build
 ```bash
-# Run all 35 automated unit, API, validation, persistence, worker & report tests (9 suites)
-npx --yes tsx --test server/fdd.test.ts server/stats.test.ts server/doe.test.ts server/routes.test.ts server/validation.test.ts server/projectStore.test.ts server/multiDoe.test.ts server/historianWorker.test.ts server/reportGenerator.test.ts
-
-# Strict TypeScript check (frontend + server)
 npm run lint
-
-# Production bundle
+npm test
 npm run build
 ```

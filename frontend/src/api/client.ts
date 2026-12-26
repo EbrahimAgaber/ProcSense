@@ -971,6 +971,28 @@ export const api = {
       }>;
       pca_model_id?: string | null;
       pls_model_id?: string | null;
+      custom_tags?: Array<{
+        tagId: string;
+        nominal: number;
+        noiseStd?: number;
+        units?: string;
+        kind?: string;
+      }>;
+      modbus_config?: {
+        host: string;
+        port?: number;
+        unitId?: number;
+        pollIntervalMs?: number;
+        timeoutMs?: number;
+        registers: Array<{
+          tag: string;
+          address: number;
+          functionCode?: 3 | 4;
+          dataType?: 'int16' | 'uint16' | 'float32';
+          scale?: number;
+          offset?: number;
+        }>;
+      };
     },
     signal?: AbortSignal
   ): Promise<{ stream: import('../types').LiveStreamSummary }> {

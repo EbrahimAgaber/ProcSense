@@ -16,6 +16,8 @@ import path from 'node:path';
 import {
   BinaryDistillationSimulator,
   ExothermicCstrLiveSimulator,
+  FlowsheetDynamicSimulator,
+  type CustomFlowsheetTagSpec,
   type DynamicEquipmentSimulator,
 } from './distillationSimulator.ts';
 import { NotFoundError, UnauthorizedError, ValidationError } from './errors.ts';
@@ -27,9 +29,15 @@ import {
   type SavedPcaModel,
   type SavedPlsModel,
 } from './modelRegistry.ts';
+import { ModbusTcpTelemetryAdapter, type ModbusTcpConfig } from './otConnectors.ts';
 import type { CellValue, TabularDataset, TagAlarmLimit } from './types.ts';
 
-export type LiveStreamKind = 'simulator_cstr' | 'simulator_column' | 'http_push';
+export type LiveStreamKind =
+  | 'simulator_cstr'
+  | 'simulator_column'
+  | 'simulator_flowsheet'
+  | 'http_push'
+  | 'modbus_tcp';
 
 export interface LiveTelemetrySample {
   timestamp: string;
@@ -113,6 +121,8 @@ export interface CreateLiveStreamParams {
   alarmLimits?: TagAlarmLimit[];
   pcaModelId?: string | null;
   plsModelId?: string | null;
+  customTags?: CustomFlowsheetTagSpec[];
+  modbusConfig?: ModbusTcpConfig;
 }
 
 export interface LiveStreamSummary {
@@ -135,7 +145,7 @@ export interface LiveStreamSummary {
 }
 
 class SimulatorTelemetryAdapter implements ITelemetryAdapter {
-  readonly kind: 'simulator_cstr' | 'simulator_column';
+  readonly kind: 'simulator_cstr' | 'simulator_column' | 'simulator_flowsheet';
   private timer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -350,6 +360,28 @@ export class LiveMonitorHub {
     } else if (params.kind === 'simulator_cstr') {
       adapter = new SimulatorTelemetryAdapter(new ExothermicCstrLiveSimulator(), intervalMs);
       defaultName = 'Live Exothermic CSTR (CSTR-101)';
+    } else if (params.kind === 'simulator_flowsheet') {
+      if (!params.customTags || params.customTags.length === 0) {
+        throw new ValidationError(
+          'simulator_flowsheet requires at least one tag baseline in custom_tags.'
+        );
+      }
+      adapter = new SimulatorTelemetryAdapter(
+        new FlowsheetDynamicSimulator(params.customTags),
+        intervalMs
+      );
+      defaultName = 'Live Flowsheet Twin (Aspen / Custom P&ID)';
+    } else if (params.kind === 'modbus_tcp') {
+      if (!params.modbusConfig) {
+        throw new ValidationError(
+          'modbus_tcp requires a valid modbus_config (host, port, unitId, registers).'
+        );
+      }
+      adapter = new ModbusTcpTelemetryAdapter({
+        ...params.modbusConfig,
+        pollIntervalMs: params.modbusConfig.pollIntervalMs ?? intervalMs,
+      });
+      defaultName = `Modbus TCP (${params.modbusConfig.host}:${params.modbusConfig.port ?? 502})`;
     } else {
       adapter = new HttpPushTelemetryAdapter();
       defaultName = 'External Plant HTTP/JSON Push';
