@@ -1,5 +1,7 @@
 {
   "name": "process-intelligence-workbench",
+  "description": "Offline-first industrial process engineering workbench for PFD/P&ID drafting, statistical DOE/SPC analytics, process control, and Aspen Plus flowsheet import.",
+  "author": "ProcSense",
   "private": true,
   "version": "0.2.0",
   "type": "module",
@@ -10,7 +12,9 @@
     "build": "vite build",
     "build:electron": "tsc -p tsconfig.electron.json && node --input-type=commonjs -e \"require('fs').writeFileSync('dist-electron/package.json', JSON.stringify({type:'commonjs'}))\" && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-electron/server.mjs && esbuild server/computeWorker.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-electron/worker.mjs",
     "dev:electron": "npm run build:electron && electron .",
-    "dist:win": "npm run build && npm run build:electron && electron-builder --win --config electron-builder.yml",
+    "dist:win": "npm run build && npm run build:electron && electron-builder --win --config electron-builder.yml --publish never",
+    "dist:mac": "npm run build && npm run build:electron && electron-builder --mac --config electron-builder.yml --publish never",
+    "dist:linux": "npm run build && npm run build:electron && electron-builder --linux --config electron-builder.yml --publish never",
     "preview": "vite preview --host 0.0.0.0 --port 3000",
     "lint": "tsc --noEmit -p frontend/tsconfig.json && tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p tsconfig.electron.json",
     "test": "node --import tsx --test server/*.test.ts"
