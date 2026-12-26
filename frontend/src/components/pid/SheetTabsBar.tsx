@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import {
+  BookOpen,
   ClipboardCheck,
   Copy,
   Download,
-  Factory,
   FileSpreadsheet,
   FileText,
   Layers,
@@ -21,6 +21,7 @@ interface SheetTabsBarProps {
   onToggleEngineeringDrawer: () => void;
   onExportDxf: () => void;
   onExportVectorSvg: () => void;
+  onOpenExamplesModal: () => void;
   onOpenPrintModal: () => void;
 }
 
@@ -31,6 +32,7 @@ export const SheetTabsBar: React.FC<SheetTabsBarProps> = ({
   onToggleEngineeringDrawer,
   onExportDxf,
   onExportVectorSvg,
+  onOpenExamplesModal,
   onOpenPrintModal,
 }) => {
   const sheets = useWorkbenchStore((s) => s.sheets);
@@ -42,7 +44,6 @@ export const SheetTabsBar: React.FC<SheetTabsBarProps> = ({
   const setSheetDiscipline = useWorkbenchStore((s) => s.setSheetDiscipline);
   const deleteSheet = useWorkbenchStore((s) => s.deleteSheet);
   const updateSheetTitleBlock = useWorkbenchStore((s) => s.updateSheetTitleBlock);
-  const loadTwoSheetPlantTemplate = useWorkbenchStore((s) => s.loadTwoSheetPlantTemplate);
 
   const [titleBlockOpen, setTitleBlockOpen] = useState(false);
   const [editingSheetId, setEditingSheetId] = useState<string | null>(null);
@@ -197,12 +198,12 @@ export const SheetTabsBar: React.FC<SheetTabsBarProps> = ({
 
         <button
           type="button"
-          onClick={loadTwoSheetPlantTemplate}
-          title="Load 2-Sheet Plant Complex (Unit 100 CSTR + Unit 200 Distillation Column T-201)"
-          className="inline-flex h-6 items-center gap-1 rounded border border-slate-200 bg-white px-2 text-[10.5px] font-medium text-slate-700 hover:border-piw-accent hover:text-piw-accent whitespace-nowrap"
+          onClick={onOpenExamplesModal}
+          title="Open Built-In Industry Examples Gallery & Aspen Plus (.inp/.bkp) Importer"
+          className="inline-flex h-6 items-center gap-1 rounded border border-emerald-300 bg-emerald-50/80 px-2 text-[10.5px] font-semibold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap"
         >
-          <Factory className="h-3 w-3 text-piw-accent" />
-          <span className="hidden lg:inline">2-Sheet Plant</span>
+          <BookOpen className="h-3 w-3 text-emerald-700" />
+          <span>Examples &amp; Aspen</span>
         </button>
 
         <button

@@ -22,6 +22,7 @@ import { exportFlowsheetToDxf, exportFlowsheetToVectorSvg } from '../../utils/pi
 import { exportPlantFlowsheetPdf } from '../../utils/pidPdfExporter';
 import { PID_NODE_TYPES } from './ISAEquipmentNodes';
 import { PID_EDGE_TYPES } from './OrthogonalJumpEdge';
+import { ExamplesGalleryModal } from './ExamplesGalleryModal';
 import { PIDEngineeringDrawer } from './PIDEngineeringDrawer';
 import { PIDExportModal } from './PIDExportModal';
 import { PIDPalette } from './PIDPalette';
@@ -56,6 +57,7 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [streamTableOpen, setStreamTableOpen] = useState(false);
   const [engineeringDrawerOpen, setEngineeringDrawerOpen] = useState(false);
+  const [examplesModalOpen, setExamplesModalOpen] = useState(false);
   const [pdfModalOpen, setPdfModalOpen] = useState(false);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -459,12 +461,19 @@ const PIDCanvasInner: React.FC<{ compact?: boolean }> = ({ compact = false }) =>
               a.click();
               URL.revokeObjectURL(url);
             }}
+            onOpenExamplesModal={() => setExamplesModalOpen(true)}
             onOpenPrintModal={() => setPdfModalOpen(true)}
           />
         )}
       </div>
 
       {!compact && showInspector && <TagInspector />}
+
+      {/* Examples Gallery & Aspen Plus .inp/.bkp Importer Modal */}
+      <ExamplesGalleryModal
+        open={examplesModalOpen}
+        onClose={() => setExamplesModalOpen(false)}
+      />
 
       {/* Printable Engineering PDF Export Modal (A4/A3/A2/A1/ANSI/Custom) */}
       <PIDExportModal
